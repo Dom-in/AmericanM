@@ -728,6 +728,22 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
             }
         });
         let mut names: std::collections::HashMap<u32, String> = s.players.iter().map(|p| (p.id, p.name.clone())).collect();
+        // Control messages are read in their own task and handed over on a
+        // channel: a frame read is not cancel-safe, so it must never be a
+        // `select!` branch that another branch can interrupt mid-frame.
+        let control = s.control_sender();
+        let conn = s.conn.clone();
+        let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            loop {
+                let m = s.next().await;
+                let last = !matches!(m, Ok(Some(_)));
+                if mtx.send(m).is_err() || last {
+                    break;
+                }
+            }
+            s
+        });
         loop {
             tokio::select! {
                 line = rx.recv() => {
@@ -739,10 +755,11 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
                         Some(cmd) => am_protocol::ClientMsg::Command { line: cmd.to_owned() },
                         None => am_protocol::ClientMsg::Chat { text: line },
                     };
-                    s.send(&msg).await?;
+                    control.send(&msg).await?;
                 }
-                msg = s.next() => {
+                msg = mrx.recv() => {
                     use am_protocol::ServerMsg as M;
+                    let Some(msg) = msg else { println!("disconnected"); break };
                     match msg? {
                         None => { println!("disconnected"); break }
                         Some(M::Chat { from, text }) => {
@@ -757,7 +774,7 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
                         Some(M::ResourceStarted(r)) => {
                             println!("resource {} started", r.name);
                             for f in &r.files {
-                                am_client_core::fetch_file(&s.conn, &ctx.paths.resource_cache(), &f.blake3, f.size, &f.path).await?;
+                                am_client_core::fetch_file(&conn, &ctx.paths.resource_cache(), &f.blake3, f.size, &f.path).await?;
                             }
                         }
                         Some(M::ResourceStopped { name }) => println!("resource {name} stopped"),
@@ -766,7 +783,10 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
                 }
             }
         }
-        s.close("bye").await;
+        conn.close(0u32.into(), b"bye");
+        if let Ok(s) = reader.await {
+            s.close("bye").await;
+        }
         Ok(())
     })
 }
