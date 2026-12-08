@@ -26,7 +26,8 @@
   }
   /* A random picture from the player's backgrounds folder, dimmed. */
   .photo { position: fixed; inset: 0; background-size: cover; background-position: center; opacity: 0; transition: opacity 1s ease; }
-  .photo.on { opacity: .45; }
+  .photo.on { opacity: .55; }
+  .photo::after { content: ""; position: absolute; inset: 0; background: linear-gradient(0deg, var(--bg) 0%, rgba(0, 0, 0, .55) 45%, rgba(0, 0, 0, .15) 100%); }
   /* A slow light drifting across the backdrop; one composited layer, no
      repaint of the text above it. */
   .glow {
