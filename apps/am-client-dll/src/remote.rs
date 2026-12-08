@@ -702,3 +702,12 @@ mod tests {
         assert!(v < crate::anim::MOVING, "{v}");
     }
 }
+
+/// The pool index of the model whose info is at `info`.
+pub fn model_index_of(image: usize, info: usize) -> Option<u32> {
+    let mut notes = Vec::new();
+    models(image, &mut notes)
+        .into_iter()
+        .find(|(_, i)| *i == info)
+        .map(|(i, _)| i)
+}

@@ -250,6 +250,16 @@ fn tick() {
                 }
             });
         }
+        crate::vehicles::test_tick(
+            IMAGE.load(Ordering::Acquire),
+            settled(),
+            Some(spawn_point()),
+            |veh, [x, y, z]| {
+                let pos = Pos([x, y, z, 0.0]);
+                // SAFETY: a vehicle the vehicles module made, on the main thread.
+                unsafe { f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(veh, &pos) };
+            },
+        );
         crate::remote::tick(settled(), |ped, [x, y, z]| {
             let pos = Pos([x, y, z, 0.0]);
             // SAFETY: a character the remote module made, on the main thread.

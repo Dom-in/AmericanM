@@ -58,6 +58,8 @@ mod remote;
 pub mod scripts;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod vehicles;
 mod world;
 
 /// larp's file name for its prepared copy of the title
@@ -527,6 +529,9 @@ pub fn run() {
                                 loop {
                                     for n in remote::take_notes() {
                                         notes_log.line(&format!("remote: {n}"));
+                                    }
+                                    for n in vehicles::take_notes() {
+                                        notes_log.line(&format!("vehicles: {n}"));
                                     }
                                     for n in world::take_notes() {
                                         notes_log.line(&format!("world: {n}"));
