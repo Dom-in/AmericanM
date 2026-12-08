@@ -54,10 +54,12 @@ pub fn fingerprint(cert_der: &[u8]) -> Fingerprint {
     *blake3::hash(cert_der).as_bytes()
 }
 
+/// Keep-alives every 2 s; a peer silent for 15 s is gone (a player
+/// sees "the server stopped responding" that long after it did).
 fn transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.keep_alive_interval(Some(Duration::from_secs(5)));
-    t.max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("fits")));
+    t.keep_alive_interval(Some(Duration::from_secs(2)));
+    t.max_idle_timeout(Some(Duration::from_secs(15).try_into().expect("fits")));
     t
 }
 

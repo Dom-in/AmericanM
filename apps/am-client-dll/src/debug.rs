@@ -1,5 +1,5 @@
-//! The debug menu: F9 in the game window opens it (Up/Down pick a row,
-//! Left/Right change a value, Enter does a row's action, F9 or Backspace
+//! The debug menu: F5 in the game window opens it (Up/Down pick a row,
+//! Left/Right change a value, Enter does a row's action, F5 or Backspace
 //! closes). It tests what the client can do in one game: moving the
 //! player, stand-in characters (other players' characters without a
 //! second game) with their walk and model, and this game's time and
@@ -340,7 +340,7 @@ impl Menu {
 }
 
 /// A menu key script: one `<seconds> <key>` a line (seconds since the
-/// world settled; keys: f9, up, down, left, right, enter, back), `#`
+/// world settled; keys: f5 (or f9), up, down, left, right, enter, back), `#`
 /// starts a comment. Bad lines are skipped. In time order.
 pub fn parse_script(text: &str) -> Vec<(f32, Key)> {
     let mut steps: Vec<(f32, Key)> = text
@@ -350,7 +350,7 @@ pub fn parse_script(text: &str) -> Vec<(f32, Key)> {
             let (t, k) = l.split_once(char::is_whitespace)?;
             let t: f32 = t.trim_end_matches('s').parse().ok()?;
             let k = match k.trim().to_ascii_lowercase().as_str() {
-                "f9" => Key::Toggle,
+                "f5" | "f9" => Key::Toggle,
                 "up" => Key::Up,
                 "down" => Key::Down,
                 "left" => Key::Left,
@@ -417,9 +417,9 @@ mod game {
     const VK_UP: u16 = 0x26;
     const VK_RIGHT: u16 = 0x27;
     const VK_DOWN: u16 = 0x28;
-    const VK_F9: u16 = 0x78;
+    const VK_F5: u16 = 0x74;
     const KEYS: [(u16, Key); 7] = [
-        (VK_F9, Key::Toggle),
+        (VK_F5, Key::Toggle),
         (VK_UP, Key::Up),
         (VK_DOWN, Key::Down),
         (VK_LEFT, Key::Left),

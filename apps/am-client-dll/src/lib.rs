@@ -30,7 +30,11 @@ mod anim;
 #[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]
+mod console;
+#[cfg(windows)]
 mod debug;
+#[cfg(windows)]
+mod frontend;
 pub mod game_state;
 #[cfg(windows)]
 pub mod hook;
@@ -96,6 +100,8 @@ impl Log {
             let _ = writeln!(f, "{t} {text}");
             let _ = f.flush();
         }
+        #[cfg(windows)]
+        console::push(console::Kind::Log, text);
     }
 }
 
@@ -341,13 +347,104 @@ pub fn run() {
             _ => log.line("probe mode asked for, but the title image or AMERICANM_HOME is missing"),
         }
     }
-    let Some(server) = std::env::var("AMERICANM_SERVER").ok() else {
-        log.line("no server given; sandbox without a connection");
+    #[cfg(windows)]
+    front(&mut log, image, &build);
+    #[cfg(not(windows))]
+    if let Some(server) = std::env::var("AMERICANM_SERVER").ok() {
+        let _ = session(&server, &mut log, image, &build);
+    }
+}
+
+/// The main menu and the sessions it starts, for the rest of the game's
+/// life: the server the launcher gave first (if any), then whatever the
+/// player picks; every session's end brings the menu back with why.
+#[cfg(windows)]
+fn front(log: &mut Log, image: Option<usize>, build: &str) {
+    use frontend::{End, Request, Screen};
+    // Without the title (a test host) there is no window for a menu: just
+    // join the server the launcher gave, once.
+    if !boot::installed() {
+        if let Ok(server) = std::env::var("AMERICANM_SERVER") {
+            let _ = session(&server, log, image, build);
+        }
+        return;
+    }
+    let Some(home) = std::env::var_os("AMERICANM_HOME").map(PathBuf::from) else {
+        log.line("no AMERICANM_HOME: no menu");
         return;
     };
-    if let Err(e) = session(&server, &mut log, image, &build) {
-        log.line(&format!("session ended: {e}"));
+    // The menu comes once the boot is over (the loading screen has gone).
+    while !loading::is_ready() {
+        std::thread::sleep(Duration::from_millis(200));
     }
+    std::thread::sleep(Duration::from_millis(1600));
+    {
+        let dir = home.join("nui");
+        let _ = std::thread::Builder::new()
+            .name("americanm-front".into())
+            .spawn(move || frontend::ui_loop(dir, am_shared::VERSION));
+    }
+    let mut next = std::env::var("AMERICANM_SERVER").ok();
+    loop {
+        let server = match next.take() {
+            Some(s) => s,
+            None => {
+                frontend::with(|f| f.show(Screen::Menu));
+                frontend::refresh();
+                let mut asked = Instant::now();
+                loop {
+                    match frontend::with(|f| f.next_request()) {
+                        Some(Request::Connect(a)) => break a,
+                        Some(Request::Refresh) => {
+                            frontend::refresh();
+                            asked = Instant::now();
+                        }
+                        Some(Request::Quit) => quit(log),
+                        Some(_) => {}
+                        None => {
+                            if asked.elapsed() >= Duration::from_secs(30) {
+                                frontend::refresh();
+                                asked = Instant::now();
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
+        };
+        frontend::with(|f| {
+            f.show(Screen::Connecting {
+                server: server.clone(),
+                step: "Connecting".into(),
+                files: None,
+            })
+        });
+        let end = match session(&server, log, image, build) {
+            Ok((end, then)) => {
+                next = then;
+                end
+            }
+            Err(e) => End::Failed(e.to_string()),
+        };
+        frontend::CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
+        log.line(&format!("session ended: {end:?}"));
+        // Nobody left in the world from that server.
+        remote::set(std::iter::empty());
+        world::clear();
+        frontend::with(|f| {
+            if let Some((title, text)) = frontend::ended_popup(&end)
+                && next.is_none()
+            {
+                f.popup(title, &text);
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+fn quit(log: &mut Log) -> ! {
+    log.line("quit from the menu");
+    std::process::exit(0)
 }
 
 fn session(
@@ -355,13 +452,24 @@ fn session(
     log: &mut Log,
     image: Option<usize>,
     build: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(SessionEnd, Option<String>), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("AMERICANM_HOME").ok_or("no AMERICANM_HOME")?);
     let paths = am_shared::Paths::at(home);
-    let addr: std::net::SocketAddr = server.parse()?;
+    let addr: std::net::SocketAddr = {
+        use std::net::ToSocketAddrs;
+        server
+            .to_socket_addrs()
+            .map_err(|e| format!("{server}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("{server}: no address"))?
+    };
     let identity = am_net::identity::Identity::load_or_create(&paths.identity_file())?;
     let mut known = am_net::known::KnownServers::load(&paths.known_servers_file())?;
-    let name = std::env::var("AMERICANM_NAME").unwrap_or_else(|_| "Player".into());
+    let fallback = std::env::var("AMERICANM_NAME").unwrap_or_else(|_| "Player".into());
+    #[cfg(windows)]
+    let name = frontend::with(|f| f.name_or(&fallback).to_owned());
+    #[cfg(not(windows))]
+    let name = fallback;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -393,7 +501,43 @@ fn session(
             "server",
             format!("Joined {}; downloading resources", s.info.name),
         );
-        let n = s.sync_resources(&paths.resource_cache()).await?;
+        #[cfg(windows)]
+        frontend::with(|f| f.joined(server, &s.info.name));
+        // Every file of every resource, from the cache or the server.
+        let total: usize = s.resources.iter().map(|r| r.files.len()).sum();
+        let mut n = 0;
+        let mut done = 0;
+        for r in &s.resources {
+            for f in &r.files {
+                #[cfg(windows)]
+                frontend::with(|fr| {
+                    fr.show(frontend::Screen::Connecting {
+                        server: s.info.name.clone(),
+                        step: format!("Downloading {} ({})", r.name, f.path),
+                        files: Some((done as u32, total as u32)),
+                    })
+                });
+                let label = format!("{}/{}", r.name, f.path);
+                if am_client_core::fetch_file(&s.conn, &paths.resource_cache(), &f.blake3, f.size, &label)
+                    .await?
+                {
+                    n += 1;
+                }
+                done += 1;
+                #[cfg(windows)]
+                if left_by_request() {
+                    return Ok((SessionEnd::Left, None));
+                }
+            }
+        }
+        #[cfg(windows)]
+        frontend::with(|fr| {
+            fr.show(frontend::Screen::Connecting {
+                server: s.info.name.clone(),
+                step: "Starting resources".into(),
+                files: Some((done as u32, total as u32)),
+            })
+        });
         log.line(&format!(
             "{} resources ready ({n} files downloaded)",
             s.resources.len()
@@ -523,8 +667,60 @@ fn session(
                 });
         }
 
+        #[cfg(windows)]
+        {
+            frontend::CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            frontend::with(|f| f.show(frontend::Screen::Hidden));
+        }
         let cache = paths.resource_cache();
-        while let Some(msg) = s.next().await? {
+        let conn = s.conn.clone();
+        let control = s.control_sender();
+        // Control messages are read in their own task: a frame read is not
+        // cancel-safe, so it is never a `select!` branch.
+        let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let m = s.next().await;
+                let last = !matches!(m, Ok(Some(_)));
+                if mtx.send(m).is_err() || last {
+                    break;
+                }
+            }
+        });
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut then = None;
+        let end = loop {
+            let msg = tokio::select! {
+                m = mrx.recv() => match m {
+                    Some(Ok(Some(msg))) => msg,
+                    Some(Ok(None)) | None => break SessionEnd::Closed,
+                    Some(Err(e)) => {
+                        log.line(&format!("connection: {e}"));
+                        break SessionEnd::Lost;
+                    }
+                },
+                _ = tick.tick() => {
+                    #[cfg(windows)]
+                    {
+                        let cmds = std::mem::take(
+                            &mut *frontend::SERVER_COMMANDS.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        for line in cmds {
+                            let _ = control.send(&ClientMsg::Command { line }).await;
+                        }
+                        match frontend::with(|f| f.next_request()) {
+                            Some(frontend::Request::Disconnect) => break SessionEnd::Left,
+                            Some(frontend::Request::Connect(a)) => {
+                                then = Some(a);
+                                break SessionEnd::Left;
+                            }
+                            Some(frontend::Request::Quit) => quit(log),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+            };
             match msg {
                 ServerMsg::Event { name, args } => match am_protocol::value::decode_list(&args) {
                     Ok(args) => {
@@ -538,7 +734,7 @@ fn session(
                     for f in &r.files {
                         let label = format!("{}/{}", r.name, f.path);
                         if let Err(e) =
-                            am_client_core::fetch_file(&s.conn, &cache, &f.blake3, f.size, &label)
+                            am_client_core::fetch_file(&conn, &cache, &f.blake3, f.size, &label)
                                 .await
                         {
                             log.line(&format!("{label}: {e}"));
@@ -571,13 +767,43 @@ fn session(
                 }
                 ServerMsg::Kicked { reason } => {
                     log.line(&format!("kicked: {reason}"));
-                    break;
+                    break SessionEnd::Kicked(reason);
                 }
                 other => log.line(&format!("{other:?}")),
             }
-        }
-        Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        // Closed for every thread that holds it (state sending ends too).
+        conn.close(0u32.into(), b"left");
+        Ok::<_, Box<dyn std::error::Error>>((end, then))
     })
+}
+
+/// Whether the player asked to leave (menu Cancel, console `disconnect`)
+/// while joining; a connect request is put back for the menu.
+#[cfg(windows)]
+fn left_by_request() -> bool {
+    frontend::with(|f| match f.next_request() {
+        Some(frontend::Request::Disconnect) => true,
+        Some(frontend::Request::Connect(a)) => {
+            f.request(frontend::Request::Connect(a));
+            true
+        }
+        _ => false,
+    })
+}
+
+/// How a session ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEnd {
+    /// The player left (menu, console).
+    Left,
+    Kicked(String),
+    /// The server ended it cleanly.
+    Closed,
+    /// The connection timed out or broke.
+    Lost,
+    /// It never got going.
+    Failed(String),
 }
 
 enum ToScripts {
@@ -625,7 +851,13 @@ fn script_loop(
                 }
                 Ok(ToScripts::PlayerLeft(id)) => host.player_left(id),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => {
+                    // The session ended: its pages go with it.
+                    for e in host.stop_all() {
+                        ui.apply(e, log);
+                    }
+                    return;
+                }
             }
         }
         let v = view.lock().map(|v| v.clone()).unwrap_or_default();

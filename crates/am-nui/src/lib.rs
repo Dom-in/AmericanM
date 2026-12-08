@@ -34,7 +34,17 @@ pub enum Command {
     Close {
         resource: String,
     },
+    /// Gives the mouse and keyboard to one page (a menu, a console) or,
+    /// with `None`, back to the game. While a page has them the overlay
+    /// takes clicks and keys instead of letting them through.
+    Focus {
+        resource: Option<String>,
+    },
 }
+
+/// What a page sent with `window.ipc.postMessage(text)`: called with the
+/// page's resource and the text, on the overlay thread.
+pub type Inbox = std::sync::Arc<dyn Fn(&str, String) + Send + Sync>;
 
 /// The script delivered to a page for a message.
 pub fn message_script(json: &str) -> String {

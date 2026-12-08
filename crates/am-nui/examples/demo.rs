@@ -38,7 +38,13 @@ fn main() {
         }
     });
     let tmp = std::env::temp_dir().join("americanm-nui-demo");
-    let nui = am_nui::start(tmp, files, target).expect("overlay");
+    let nui = am_nui::start(
+        tmp,
+        files,
+        target,
+        std::sync::Arc::new(|res, text| println!("{res}: {text}")),
+    )
+    .expect("overlay");
     nui.send(am_nui::Command::Open {
         resource: name.clone(),
         path: page,

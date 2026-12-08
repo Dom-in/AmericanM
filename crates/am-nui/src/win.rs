@@ -24,7 +24,7 @@ use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::{Response, StatusCode, header::CONTENT_TYPE};
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
-use crate::{Command, Files, Target, message_script, mime, split_request};
+use crate::{Command, Files, Inbox, Target, message_script, mime, split_request};
 
 /// How often the window follows the game.
 const FOLLOW: Duration = Duration::from_millis(100);
@@ -45,11 +45,11 @@ impl Nui {
 /// Starts the overlay thread. `data_dir` holds WebView2's profile (cache,
 /// local storage). Returns once the window exists, or with the reason it
 /// could not be made (for example, no WebView2 runtime).
-pub fn start(data_dir: PathBuf, files: Files, target: Target) -> Result<Nui, String> {
+pub fn start(data_dir: PathBuf, files: Files, target: Target, inbox: Inbox) -> Result<Nui, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("americanm-nui".into())
-        .spawn(move || run(data_dir, files, target, tx))
+        .spawn(move || run(data_dir, files, target, inbox, tx))
         .map_err(|e| e.to_string())?;
     rx.recv().map_err(|_| "the UI thread ended".to_owned())?
 }
@@ -69,6 +69,18 @@ fn embed(ours: HWND, game: isize) -> bool {
         SetWindowLongPtrW(ours, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW.0 as isize));
         SetParent(ours, Some(game)).is_ok()
     }
+}
+
+/// Lets clicks and keys reach the overlay (`on`), or makes it see-through
+/// to them again so they go to the game.
+fn set_input(hwnd: HWND, window: &tao::window::Window, on: bool) {
+    let flags = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) as isize;
+    // SAFETY: our own window's extended style.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { ex & !flags } else { ex | flags });
+    }
+    let _ = window.set_ignore_cursor_events(!on);
 }
 
 /// Whether `ours` is above `game` in the z-order.
@@ -112,6 +124,7 @@ fn run(
     data_dir: PathBuf,
     files: Files,
     target: Target,
+    inbox: Inbox,
     ready: std::sync::mpsc::Sender<Result<Nui, String>>,
 ) {
     let mut event_loop = EventLoopBuilder::<Command>::with_user_event()
@@ -166,6 +179,8 @@ fn run(
     }));
 
     let mut pages: HashMap<String, WebView> = HashMap::new();
+    // The page that has the mouse and keyboard, if one does.
+    let mut focused: Option<String> = None;
     let mut size = PhysicalSize::new(800u32, 600u32);
     let mut shown = false;
     let mut placed: Option<(i32, i32, u32, u32)> = None;
@@ -184,6 +199,7 @@ fn run(
             Event::UserEvent(Command::Open { resource, path }) => {
                 pages.remove(&resource);
                 let files = files.clone();
+                let (inbox, from) = (inbox.clone(), resource.clone());
                 let url = format!("http://nui.localhost/{resource}/{path}");
                 let built = WebViewBuilder::new_with_web_context(&mut context)
                     .with_transparent(true)
@@ -201,9 +217,13 @@ fn run(
                         }
                         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
                     })
+                    .with_ipc_handler(move |req| inbox(&from, req.into_body()))
                     .with_url(url)
                     .build_as_child(&window);
                 if let Ok(w) = built {
+                    if focused.as_ref() == Some(&resource) {
+                        let _ = w.focus();
+                    }
                     pages.insert(resource, w);
                 }
             }
@@ -214,6 +234,24 @@ fn run(
             }
             Event::UserEvent(Command::Close { resource }) => {
                 pages.remove(&resource);
+                if focused.as_ref() == Some(&resource) {
+                    focused = None;
+                    set_input(hwnd, &window, false);
+                }
+            }
+            Event::UserEvent(Command::Focus { resource }) => {
+                set_input(hwnd, &window, resource.is_some());
+                match resource.as_ref().and_then(|r| pages.get(r)) {
+                    Some(w) => {
+                        let _ = w.focus();
+                    }
+                    None => {
+                        if let Some(w) = focused.as_ref().and_then(|r| pages.get(r)) {
+                            let _ = w.focus_parent();
+                        }
+                    }
+                }
+                focused = resource;
             }
             _ => {}
         }

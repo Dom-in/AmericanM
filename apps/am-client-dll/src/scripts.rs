@@ -182,6 +182,17 @@ impl Host {
         fx
     }
 
+    /// Stops every resource (the session ended).
+    pub fn stop_all(&mut self) -> Vec<Effect> {
+        let names: Vec<String> = self
+            .running
+            .iter()
+            .map(|(n, _)| n.clone())
+            .chain(self.ui.iter().cloned())
+            .collect();
+        names.iter().flat_map(|n| self.stop(n)).collect()
+    }
+
     pub fn running(&self) -> impl Iterator<Item = &str> {
         self.running.iter().map(|(n, _)| n.as_str())
     }

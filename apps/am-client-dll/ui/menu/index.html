@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AmericanM</title>
+<style>
+  :root {
+    --ink: #ece9e2;
+    --muted: #9a978f;
+    --faint: #5b5e63;
+    --panel: rgba(13, 15, 18, .78);
+    --panel-hi: rgba(26, 29, 34, .9);
+    --line: rgba(255, 255, 255, .07);
+    --accent: #e0a53e;
+    --accent-ink: #1a1408;
+    --ok: #7fb685;
+    --bad: #d9715f;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    color: var(--ink);
+    font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    overflow: hidden; user-select: none; cursor: default;
+  }
+  /* The live world shows through, darkened toward the left where the list is. */
+  body { background: linear-gradient(90deg, rgba(8, 9, 11, .92) 0%, rgba(8, 9, 11, .72) 55%, rgba(8, 9, 11, .45) 100%); }
+  body.hidden { display: none; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; }
+  input { user-select: text; }
+
+  .shell { height: 100%; display: grid; grid-template-rows: auto 1fr auto; padding: 3.2vh 3.4vw; gap: 2.6vh; }
+
+  header { display: flex; align-items: center; gap: 28px; }
+  .brand { font: 600 22px/1 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -.01em; }
+  .brand span { color: var(--accent); }
+  .who { margin-left: auto; display: flex; align-items: center; gap: 10px; color: var(--muted); }
+  .who input {
+    width: 180px; padding: 7px 10px; border-radius: 6px;
+    background: rgba(255, 255, 255, .05); border: 1px solid var(--line); color: var(--ink);
+  }
+  .who input:focus { outline: none; border-color: rgba(224, 165, 62, .6); }
+  .icon-btn { padding: 8px 12px; border-radius: 6px; color: var(--muted); }
+  .icon-btn:hover { background: rgba(255, 255, 255, .06); color: var(--ink); }
+
+  .main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 22px; min-height: 0; }
+
+  /* Server list */
+  .list { display: grid; grid-template-rows: auto auto 1fr; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .list-head { display: flex; align-items: center; gap: 14px; padding: 18px 20px 12px; }
+  .list-head h2 { margin: 0; font: 600 18px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-serif; }
+  .tabs { display: flex; gap: 4px; margin-left: 8px; }
+  .tabs button { padding: 5px 11px; border-radius: 999px; color: var(--muted); }
+  .tabs button.on { background: rgba(255, 255, 255, .08); color: var(--ink); }
+  .search { margin-left: auto; width: 240px; padding: 7px 10px; border-radius: 6px; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); }
+  .search:focus { outline: none; border-color: rgba(224, 165, 62, .6); }
+  .cols, .row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 90px 70px 110px; align-items: center; gap: 12px; padding: 0 20px; }
+  .cols { color: var(--faint); font-size: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .rows { overflow-y: auto; min-height: 0; }
+  .row { height: 58px; border-bottom: 1px solid var(--line); }
+  .row:hover, .row.sel { background: rgba(255, 255, 255, .04); }
+  .row.sel { box-shadow: inset 3px 0 0 var(--accent); }
+  .row .name { min-width: 0; }
+  .row .name b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .name small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+  .row .num { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .row .num.good { color: var(--ok); }
+  .row .num.bad { color: var(--bad); }
+  .star { color: var(--faint); font-size: 16px; }
+  .star.on { color: var(--accent); }
+  .empty { padding: 40px 20px; color: var(--muted); }
+  .rows::-webkit-scrollbar { width: 8px; }
+  .rows::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .1); border-radius: 4px; }
+
+  /* Right column */
+  .side { display: grid; grid-template-rows: auto auto 1fr; gap: 16px; min-height: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
+  .card h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }
+  .pick-name { font: 600 22px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-serif; margin: 6px 0 4px; word-break: break-word; }
+  .pick-desc { color: var(--muted); min-height: 1.4em; }
+  .pick-meta { display: flex; gap: 18px; margin: 14px 0 18px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .pick-meta b { color: var(--ink); font-weight: 600; }
+  .primary {
+    width: 100%; padding: 12px 16px; border-radius: 8px;
+    background: var(--accent); color: var(--accent-ink); font-weight: 600; font-size: 15px;
+  }
+  .primary:hover { filter: brightness(1.08); }
+  .primary:disabled { background: rgba(255, 255, 255, .08); color: var(--faint); cursor: default; filter: none; }
+  .direct { display: flex; gap: 8px; margin-top: 8px; }
+  .direct input { flex: 1; padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); }
+  .direct input:focus { outline: none; border-color: rgba(224, 165, 62, .6); }
+  .direct button { padding: 0 16px; border-radius: 8px; background: rgba(255, 255, 255, .08); font-weight: 600; }
+  .direct button:hover { background: rgba(255, 255, 255, .14); }
+  .hint { color: var(--faint); font-size: 12px; margin-top: 8px; }
+
+  footer { display: flex; align-items: center; gap: 16px; color: var(--faint); font-size: 12px; }
+  footer .right { margin-left: auto; display: flex; gap: 6px; }
+  kbd { font: 11px/1 ui-monospace, Consolas, monospace; padding: 3px 6px; border-radius: 4px; background: rgba(255, 255, 255, .07); color: var(--muted); }
+
+  /* Connecting and popups: centred over everything */
+  .overlay { position: fixed; inset: 0; display: none; place-items: center; background: rgba(5, 6, 8, .62); }
+  .overlay.on { display: grid; }
+  .dialog { width: min(460px, 90vw); background: var(--panel-hi); border: 1px solid var(--line); border-radius: 12px; padding: 26px 28px; box-shadow: 0 24px 60px rgba(0, 0, 0, .45); }
+  .dialog h2 { margin: 0 0 8px; font: 600 20px/1.25 "Segoe UI Variable Display", "Segoe UI", sans-serif; }
+  .dialog p { margin: 0 0 20px; color: var(--muted); }
+  .bar { height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .08); overflow: hidden; margin: 18px 0 20px; }
+  .bar i { display: block; height: 100%; width: 30%; background: var(--accent); border-radius: 2px; transition: width .25s ease; }
+  .bar.busy i { width: 30%; animation: busy 1.1s ease-in-out infinite; }
+  @keyframes busy { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  .dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .ghost { padding: 9px 16px; border-radius: 8px; background: rgba(255, 255, 255, .07); font-weight: 600; }
+  .ghost:hover { background: rgba(255, 255, 255, .12); }
+  .bad-mark { color: var(--bad); }
+</style>
+</head>
+<body class="hidden">
+<div class="shell">
+  <header>
+    <div class="brand">American<span>M</span></div>
+    <div class="who">
+      <label for="name">Playing as</label>
+      <input id="name" maxlength="32" spellcheck="false" placeholder="Your name">
+    </div>
+    <button class="icon-btn" id="quit" title="Close the game">Quit</button>
+  </header>
+
+  <div class="main">
+    <section class="list">
+      <div class="list-head">
+        <h2>Servers</h2>
+        <div class="tabs" id="tabs">
+          <button data-tab="all" class="on">All</button>
+          <button data-tab="fav">Favorites</button>
+          <button data-tab="recent">Recent</button>
+        </div>
+        <input class="search" id="search" placeholder="Search" spellcheck="false">
+        <button class="icon-btn" id="refresh" title="Ask every server again">Refresh</button>
+      </div>
+      <div class="cols"><span></span><span>Server</span><span>Players</span><span>Ping</span><span>Last played</span></div>
+      <div class="rows" id="rows"></div>
+    </section>
+
+    <aside class="side">
+      <div class="card">
+        <h3>Selected</h3>
+        <div class="pick-name" id="pick-name">Pick a server</div>
+        <div class="pick-desc" id="pick-desc"></div>
+        <div class="pick-meta" id="pick-meta"></div>
+        <button class="primary" id="connect" disabled>Connect</button>
+      </div>
+      <div class="card">
+        <h3>Direct connect</h3>
+        <div class="direct">
+          <input id="addr" placeholder="address:port" spellcheck="false">
+          <button id="go">Join</button>
+        </div>
+        <div class="hint">A server on this PC listens on 127.0.0.1:30199.</div>
+      </div>
+      <div></div>
+    </aside>
+  </div>
+
+  <footer>
+    <span id="version"></span>
+    <div class="right"><kbd>F8</kbd> console <kbd>F5</kbd> debug menu</div>
+  </footer>
+</div>
+
+<div class="overlay" id="connecting">
+  <div class="dialog">
+    <h2 id="c-title">Connecting</h2>
+    <p id="c-step"></p>
+    <div class="bar busy" id="c-bar"><i></i></div>
+    <div class="actions"><button class="ghost" id="cancel">Cancel</button></div>
+  </div>
+</div>
+
+<div class="overlay" id="popup">
+  <div class="dialog">
+    <h2 id="p-title"></h2>
+    <p id="p-text"></p>
+    <div class="actions"><button class="primary" style="width:auto;padding:9px 22px" id="ok">OK</button></div>
+  </div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const post = (m) => window.ipc && window.ipc.postMessage(JSON.stringify(m));
+  let state = null, tab = "all", query = "", selected = null, nameFocused = false;
+
+  function ago(secs) {
+    if (!secs) return "never";
+    const d = Date.now() / 1000 - secs;
+    if (d < 90) return "just now";
+    if (d < 3600) return Math.round(d / 60) + " min ago";
+    if (d < 86400) return Math.round(d / 3600) + " h ago";
+    return Math.round(d / 86400) + " days ago";
+  }
+
+  function visible() {
+    if (!state) return [];
+    const q = query.toLowerCase();
+    return state.servers.filter((s) =>
+      (tab === "all" || (tab === "fav" && s.favorite) || (tab === "recent" && s.last)) &&
+      (!q || (s.name || "").toLowerCase().includes(q) || s.addr.includes(q)));
+  }
+
+  function renderList() {
+    const rows = $("rows");
+    const list = visible();
+    rows.textContent = "";
+    if (!list.length) {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = tab === "fav" ? "No favorites yet: star a server to keep it here." : "No servers here. Join one by address on the right.";
+      rows.append(e);
+    }
+    for (const s of list) {
+      const r = document.createElement("div");
+      r.className = "row" + (s.addr === selected ? " sel" : "");
+      const star = document.createElement("button");
+      star.className = "star" + (s.favorite ? " on" : "");
+      star.textContent = s.favorite ? "★" : "☆";
+      star.title = s.favorite ? "Remove from favorites" : "Add to favorites";
+      star.onclick = (ev) => { ev.stopPropagation(); post({ op: "favorite", addr: s.addr, on: !s.favorite }); };
+      const name = document.createElement("div");
+      name.className = "name";
+      const b = document.createElement("b");
+      b.textContent = s.name || s.addr;
+      const small = document.createElement("small");
+      small.textContent = s.online === false ? s.addr + " · not answering" : (s.description ? s.description + " · " : "") + s.addr;
+      name.append(b, small);
+      const players = document.createElement("span");
+      players.className = "num";
+      players.textContent = s.online ? `${s.players} / ${s.max}${s.locked ? " 🔒" : ""}` : s.online === false ? "offline" : "…";
+      const ping = document.createElement("span");
+      ping.className = "num" + (s.online ? (s.ping < 80 ? " good" : s.ping > 200 ? " bad" : "") : "");
+      ping.textContent = s.online ? s.ping + " ms" : "–";
+      const last = document.createElement("span");
+      last.className = "num";
+      last.textContent = ago(s.last);
+      r.append(star, name, players, ping, last);
+      r.onclick = () => { selected = s.addr; renderList(); renderPick(); };
+      r.ondblclick = () => connect(s.addr);
+      rows.append(r);
+    }
+  }
+
+  function renderPick() {
+    const s = state && state.servers.find((x) => x.addr === selected);
+    $("connect").disabled = !s;
+    if (!s) { $("pick-name").textContent = "Pick a server"; $("pick-desc").textContent = ""; $("pick-meta").textContent = ""; return; }
+    $("pick-name").textContent = s.name || s.addr;
+    $("pick-desc").textContent = s.description || s.addr;
+    $("pick-meta").innerHTML = "";
+    const add = (label, value) => { const d = document.createElement("span"); d.textContent = label + " "; const b = document.createElement("b"); b.textContent = value; d.append(b); $("pick-meta").append(d); };
+    if (s.online) { add("Players", `${s.players}/${s.max}`); add("Ping", s.ping + " ms"); }
+    else add("Status", s.online === false ? "not answering" : "asking…");
+  }
+
+  function connect(addr) { if (addr) post({ op: "connect", addr }); }
+
+  function render() {
+    document.body.classList.toggle("hidden", state.screen === "hidden");
+    if (!nameFocused) $("name").value = state.name || "";
+    $("version").textContent = "AmericanM " + state.version;
+    if (!selected && state.servers.length) selected = (state.servers.find((s) => s.last) || state.servers[0]).addr;
+    renderList();
+    renderPick();
+    const c = state.connecting;
+    $("connecting").classList.toggle("on", state.screen === "connecting");
+    if (c) {
+      $("c-title").textContent = "Joining " + c.server;
+      $("c-step").textContent = c.step;
+      const bar = $("c-bar");
+      bar.classList.toggle("busy", !c.total);
+      bar.firstElementChild.style.width = c.total ? Math.round(100 * c.done / c.total) + "%" : "";
+    }
+    $("popup").classList.toggle("on", !!state.popup);
+    if (state.popup) { $("p-title").textContent = state.popup.title; $("p-text").textContent = state.popup.text; }
+  }
+
+  window.addEventListener("message", (e) => {
+    if (!e.data || e.data.type !== "americanm:menu") return;
+    state = e.data;
+    render();
+  });
+
+  $("tabs").onclick = (e) => {
+    const t = e.target.dataset && e.target.dataset.tab;
+    if (!t) return;
+    tab = t;
+    for (const b of $("tabs").children) b.classList.toggle("on", b.dataset.tab === t);
+    renderList();
+  };
+  $("search").oninput = (e) => { query = e.target.value; renderList(); };
+  $("refresh").onclick = () => post({ op: "refresh" });
+  $("connect").onclick = () => connect(selected);
+  $("go").onclick = () => connect($("addr").value.trim());
+  $("addr").onkeydown = (e) => { if (e.key === "Enter") connect($("addr").value.trim()); };
+  $("cancel").onclick = () => post({ op: "disconnect" });
+  $("ok").onclick = () => post({ op: "dismiss" });
+  $("quit").onclick = () => post({ op: "quit" });
+  $("name").onfocus = () => { nameFocused = true; };
+  $("name").onblur = () => { nameFocused = false; post({ op: "name", name: $("name").value }); };
+  $("name").onkeydown = (e) => { if (e.key === "Enter") e.target.blur(); };
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state && state.popup) post({ op: "dismiss" });
+  });
+  post({ op: "ready" });
+</script>
+</body>
+</html>

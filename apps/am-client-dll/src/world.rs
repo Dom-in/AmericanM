@@ -67,6 +67,14 @@ pub unsafe fn tick(image: usize) {
 }
 
 /// A new shared state from the server.
+/// Forgets the shared world (the session ended): the game's own clock
+/// and weather carry on from where they are.
+pub fn clear() {
+    if let Ok(mut s) = STATE.lock() {
+        *s = None;
+    }
+}
+
 pub fn set(world: WorldState) {
     if !world.valid() {
         return;

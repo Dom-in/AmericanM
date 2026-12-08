@@ -84,6 +84,11 @@ pub fn use_page(resource: &str, path: &str) {
     });
 }
 
+/// Whether the world was ready (the boot is over).
+pub fn is_ready() -> bool {
+    with(|s| s.ready).unwrap_or(false)
+}
+
 /// The world is ready: the page is told and closed shortly after.
 pub fn world_ready() {
     with(|s| {
