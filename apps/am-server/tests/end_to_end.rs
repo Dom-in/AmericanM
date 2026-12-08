@@ -262,3 +262,25 @@ async fn password_ban_and_flood() {
     assert!(ended.is_ok(), "flooding client was not disconnected");
     h.shutdown();
 }
+
+#[tokio::test]
+async fn reconnecting_replaces_the_old_session() {
+    let (_dir, h) = server(None);
+    let o = opts(&h, "Dana");
+    let id = Identity::generate();
+    let mut old = join(&o, &id).await.unwrap();
+    // The same key joins again before the old connection timed out (the
+    // game was closed or crashed): the new session wins.
+    let new = join(&o, &id).await.unwrap();
+    assert_ne!(new.player_id, old.player_id);
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match old.next().await {
+                Ok(Some(_)) => continue,
+                _ => return,
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the old session was not closed");
+}

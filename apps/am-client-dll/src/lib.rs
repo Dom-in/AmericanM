@@ -37,6 +37,8 @@ mod natives;
 pub mod player;
 #[cfg(windows)]
 mod probe;
+#[cfg(windows)]
+mod remote;
 pub mod scripts;
 #[cfg(windows)]
 mod ui;
@@ -105,6 +107,7 @@ fn boot_watch(log: &mut Log, image: usize) {
     let t0 = Instant::now();
     let mut last = (u32::MAX, u32::MAX, false, false);
     let mut paired = 0;
+    let mut spawns = 0;
     let mut spied = None;
     let mut load_seen = false;
     let mut load_last = u32::MAX;
@@ -130,6 +133,14 @@ fn boot_watch(log: &mut Log, image: usize) {
                     t0.elapsed().as_secs_f32()
                 ));
             }
+        }
+        if boot::spawns().0 != spawns {
+            let (n, off) = boot::spawns();
+            spawns = n;
+            log.line(&format!(
+                "boot {:.1} s: player put at the spawn ({n} times; it was {off:.1} m away)",
+                t0.elapsed().as_secs_f32()
+            ));
         }
         if boot::pads_paired() != paired {
             paired = boot::pads_paired();
@@ -248,6 +259,18 @@ pub fn run() {
                 match boot::install(base) {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
+                        remote::install(base);
+                        let mut notes_log = log.try_clone();
+                        let _ = std::thread::Builder::new()
+                            .name("americanm-remote-log".into())
+                            .spawn(move || {
+                                loop {
+                                    for n in remote::take_notes() {
+                                        notes_log.line(&format!("remote: {n}"));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(500));
+                                }
+                            });
                         if std::env::var_os("AMERICANM_NATIVE_LOG").is_some_and(|v| v == "1") {
                             match natives::install(base) {
                                 Ok(()) => {
@@ -349,6 +372,8 @@ fn session(
         }
         log.line(&format!("joined {} as player {}", s.info.name, s.player_id));
         #[cfg(windows)]
+        boot::set_spawn_slot(s.player_id as usize);
+        #[cfg(windows)]
         loading::server(&s.info.name);
         #[cfg(windows)]
         loading::step(
@@ -400,6 +425,18 @@ fn session(
                 else {
                     continue;
                 };
+                #[cfg(windows)]
+                {
+                    remote::set(players.iter().filter(|(id, _)| *id != me).map(|(id, st)| {
+                        (
+                            *id,
+                            remote::Target {
+                                pos: st.pos,
+                                heading: st.heading,
+                            },
+                        )
+                    }));
+                }
                 if last_log.elapsed() >= Duration::from_secs(2) {
                     last_log = Instant::now();
                     let text: Vec<String> = players

@@ -194,7 +194,11 @@ impl Sim {
 
     /// `name`, or `name (2)`, `name (3)`, ... if it is in use.
     fn free_name(&self, name: String) -> String {
-        let taken = |n: &str| self.players.values().any(|p| p.name.eq_ignore_ascii_case(n));
+        let taken = |n: &str| {
+            self.players
+                .values()
+                .any(|p| p.name.eq_ignore_ascii_case(n))
+        };
         if !taken(&name) {
             return name;
         }
@@ -215,11 +219,21 @@ impl Sim {
         if self.bans.bans.contains(&principal) {
             return Err("you are banned from this server".into());
         }
+        // The same key again is the same player reconnecting (a game that
+        // crashed or was closed is only noticed when its connection times
+        // out): the old session makes way for the new one.
+        let stale: Vec<PlayerId> = self
+            .players
+            .iter()
+            .filter(|(_, p)| p.principal == principal)
+            .map(|(id, _)| *id)
+            .collect();
+        for old in stale {
+            self.kick(old, "connected again");
+            self.leave(old, "connected again");
+        }
         if self.players.len() >= usize::from(self.cfg.max_players) {
             return Err("the server is full".into());
-        }
-        if self.players.values().any(|p| p.principal == principal) {
-            return Err("already connected".into());
         }
         // Names are labels (players are told apart by their keys): a name
         // already in use gets a number, as two players on one PC with the

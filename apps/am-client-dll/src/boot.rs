@@ -94,10 +94,12 @@ const START_FADE: usize = 0x01d8_7eb0;
 /// aligned world x, y, z (the entity's cell is worked out from them).
 const TELEPORT: usize = 0x05cb_faf0;
 /// The local player's entity (pointer).
-const LOCAL_PLAYER: usize = 0x0ab5_6e38;
-/// Where a sandbox player starts until a spawn resource says otherwise: a
-/// spot on land recorded with the probe (cell-local x, y, z; cell word).
-const SPAWN: ([f32; 3], u32) = ([-26.52, -1.94, 12.29], 0xffa5_ffaa);
+pub const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+/// Where a sandbox player starts until a spawn resource says otherwise
+/// (world x, y, z): an outdoor sidewalk, where the title's own system
+/// programs place the player. (Characters outside are not drawn while the
+/// camera is in an interior, so a spawn indoors hides the others.)
+const SPAWN: [f32; 3] = [-1820.5, -2004.5, 5.0];
 #[repr(C, align(16))]
 struct Pos([f32; 4]);
 /// The title's loading screen type (u32): 0 while none is shown.
@@ -180,17 +182,19 @@ fn tick() {
         // SAFETY: as the fade node calls them, on the main thread.
         unsafe {
             let image = IMAGE.load(Ordering::Acquire);
-            let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
-            if ped != 0 {
-                let ([x, y, z], cell) = SPAWN;
-                let [x, y, z] = crate::player::world([x, y, z], cell, 32.0);
-                let pos = Pos([x, y, z, 0.0]);
-                f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
-            }
+            hold_spawn(image, true);
             let black: u32 = 0xff00_0000;
             f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(1000, &black, 2, 0);
             f::<extern "C" fn()>(LOAD_REQUEST_END)();
         }
+    }
+    if LOAD_ENDED.load(Ordering::Relaxed) {
+        hold_spawn(IMAGE.load(Ordering::Acquire), false);
+        crate::remote::tick(|ped, [x, y, z]| {
+            let pos = Pos([x, y, z, 0.0]);
+            // SAFETY: a character the remote module made, on the main thread.
+            unsafe { f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos) };
+        });
     }
 }
 
@@ -205,6 +209,20 @@ extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
     }
     if !allowed {
         return 0;
+    }
+    // The title's system programs put the player at their own start when
+    // they begin: the spawn hold lasts until well after the last one.
+    static STARTED_ONCE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let first = STARTED_ONCE.lock().is_ok_and(|mut s| {
+        let new = !s.contains(&hash);
+        if new {
+            s.push(hash);
+        }
+        new
+    });
+    if first && LOAD_ENDED.load(Ordering::Relaxed) {
+        *HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now() + HOLD);
     }
     // SAFETY: the original, with the caller's two arguments.
     unsafe { f::<extern "C" fn(u32, usize) -> u32>(CREATE_THREAD)(hash, params) }
@@ -412,4 +430,80 @@ fn check_sites(image: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Which spawn spot is ours (the server's player id): players stand apart instead
+/// of inside each other.
+static SPAWN_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Until when the local player is held at the spawn: the title places its
+/// player at its own start a few seconds after the world opens.
+static HOLD_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+const HOLD: std::time::Duration = std::time::Duration::from_secs(20);
+/// Times the local player was put (back) at the spawn.
+static SPAWNS: AtomicUsize = AtomicUsize::new(0);
+/// When the hold last put the player back, and how far away it was (m, f32 bits).
+static LAST_PUT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static LAST_OFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_spawn_slot(slot: usize) {
+    SPAWN_SLOT.store(slot, Ordering::Relaxed);
+}
+
+/// Times the local player was put (back) at the spawn.
+pub fn spawns() -> (usize, f32) {
+    (
+        SPAWNS.load(Ordering::Relaxed),
+        f32::from_bits(LAST_OFF.load(Ordering::Relaxed)),
+    )
+}
+
+fn spawn_point() -> [f32; 3] {
+    let [x, y, z] = SPAWN;
+    // The spawn is on a raised surface: players stand on a small ring
+    // around it, not in a line that runs off its edge.
+    let slot = SPAWN_SLOT.load(Ordering::Relaxed);
+    if slot == 0 {
+        return [x, y, z];
+    }
+    let a = (slot % 8) as f32 * std::f32::consts::FRAC_PI_4;
+    [x + 1.5 * a.cos(), y + 1.5 * a.sin(), z]
+}
+
+/// Puts the local player at the spawn (`start`), then while the hold lasts
+/// puts it back whenever the title moves it away.
+fn hold_spawn(image: usize, start: bool) {
+    let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if start {
+        *until = Some(std::time::Instant::now() + HOLD);
+    }
+    let Some(t) = *until else { return };
+    if std::time::Instant::now() >= t {
+        *until = None;
+        return;
+    }
+    // SAFETY: this build's global and the record it points at (matrix at
+    // +0x40), on the main thread.
+    unsafe {
+        let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
+        if ped == 0 {
+            return;
+        }
+        let Some(here) =
+            crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+        else {
+            return;
+        };
+        let here = here.pos;
+        let want = spawn_point();
+        let d2 = (0..3).map(|i| (here[i] - want[i]).powi(2)).sum::<f32>();
+        let mut last = LAST_PUT.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if start || (d2 > 9.0 && due) {
+            *last = Some(std::time::Instant::now());
+            LAST_OFF.store(d2.sqrt().to_bits(), Ordering::Relaxed);
+            let pos = Pos([want[0], want[1], want[2], 0.0]);
+            f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+            SPAWNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
