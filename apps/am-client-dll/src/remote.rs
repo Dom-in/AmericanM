@@ -95,6 +95,8 @@ struct State {
     /// When the last states came, and when the last frame was.
     received: std::time::Instant,
     last_frame: Option<std::time::Instant>,
+    /// When the characters' state was last logged.
+    last_status: Option<std::time::Instant>,
     /// The local player's model index, once found (`NO_MODEL`: not found).
     model: Option<u32>,
     notes: Vec<String>,
@@ -113,6 +115,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         tries: HashMap::new(),
         received: std::time::Instant::now(),
         last_frame: None,
+        last_status: None,
         model: None,
         notes: Vec::new(),
     });
@@ -341,6 +344,12 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             .map_or(0.0, |f| now.duration_since(f).as_secs_f32().min(0.1));
         s.last_frame = Some(now);
         let age = now.duration_since(s.received).as_secs_f32();
+        let due_status = s
+            .last_status
+            .is_none_or(|l| now.duration_since(l) >= std::time::Duration::from_secs(5));
+        if due_status {
+            s.last_status = Some(now);
+        }
         let wanted: Vec<(u32, Target)> = s.wanted.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, t) in wanted {
             match s.peds.get(&id) {
@@ -354,6 +363,19 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     if (0..3).any(|i| (to[i] - shown[i]).abs() > 0.002) {
                         teleport(ped, to);
                         s.placed.insert(id, to);
+                    }
+                    if due_status {
+                        // The heading the game has now (atan2(-fwd.x, fwd.y)).
+                        let fx = read::<f32>(ped + 0x50).unwrap_or(0.0);
+                        let fy = read::<f32>(ped + 0x54).unwrap_or(0.0);
+                        s.notes.push(format!(
+                            "player {id} shown at ({:.1}, {:.1}, {:.1}) facing {:.2} (wanted {:.2})",
+                            to[0],
+                            to[1],
+                            to[2],
+                            (-fx).atan2(fy),
+                            t.heading
+                        ));
                     }
                     // SAFETY: a character we made, on the main thread.
                     unsafe { face(ped, t.heading) };
