@@ -50,7 +50,32 @@ const REMOTE_MODEL_NAME: u32 = 0x3f95_9856;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
     pub pos: [f32; 3],
+    /// Metres per second, as the player's own client measured it.
+    pub vel: [f32; 3],
     pub heading: f32,
+}
+
+/// How far ahead (s) a character is carried by its player's velocity
+/// after the last state: past that it waits for the next one.
+const AHEAD: f32 = 0.25;
+/// Per second, the share of the way to where its player should be that
+/// a character covers (higher: snappier, lower: smoother).
+const FOLLOW: f32 = 12.0;
+/// Farther than this (m) from where it should be, a character jumps there.
+const SNAP: f32 = 8.0;
+
+/// Where a character shown at `shown` goes this frame: toward its
+/// player's last position carried on by its velocity for `age` seconds
+/// (at most `AHEAD`), `dt` seconds after the last frame.
+fn follow(shown: [f32; 3], t: &Target, age: f32, dt: f32) -> [f32; 3] {
+    let ahead = age.clamp(0.0, AHEAD);
+    let goal: [f32; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * ahead);
+    let d2: f32 = (0..3).map(|i| (goal[i] - shown[i]).powi(2)).sum();
+    if d2 > SNAP * SNAP {
+        return goal;
+    }
+    let k = (dt * FOLLOW).clamp(0.0, 1.0);
+    std::array::from_fn(|i| shown[i] + (goal[i] - shown[i]) * k)
 }
 
 struct State {
@@ -58,14 +83,18 @@ struct State {
     wanted: HashMap<u32, Target>,
     /// Characters we made, per remote player.
     peds: HashMap<u32, usize>,
-    /// Where each character was last put (teleporting every frame keeps a
-    /// character from being drawn, so it moves only when its player did).
+    /// Where each character was last put. Characters are not moved until
+    /// they are seen drawn (moving one every frame from the start keeps it
+    /// from ever being drawn).
     placed: HashMap<u32, [f32; 3]>,
     /// Characters whose state is yet to be checked (whether they are drawn),
     /// with their player and when they were made.
     fresh: Vec<(u32, usize, std::time::Instant)>,
     /// Characters made per remote player (one that isn't drawn is made again).
     tries: HashMap<u32, u32>,
+    /// When the last states came, and when the last frame was.
+    received: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
     /// The local player's model index, once found (`NO_MODEL`: not found).
     model: Option<u32>,
     notes: Vec<String>,
@@ -82,6 +111,8 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         placed: HashMap::new(),
         fresh: Vec::new(),
         tries: HashMap::new(),
+        received: std::time::Instant::now(),
+        last_frame: None,
         model: None,
         notes: Vec::new(),
     });
@@ -91,7 +122,10 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 /// The remote players the server listed, replacing the last list.
 pub fn set(players: impl IntoIterator<Item = (u32, Target)>) {
     let list: HashMap<u32, Target> = players.into_iter().collect();
-    with(|s| s.wanted = list);
+    with(|s| {
+        s.wanted = list;
+        s.received = std::time::Instant::now();
+    });
 }
 
 /// What happened since the last call, for the log.
@@ -224,6 +258,22 @@ unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
     }
 }
 
+/// Turns the character at `ped` to `heading` (radians): the rotation rows
+/// of its matrix at +0x40 (right, then forward).
+///
+/// # Safety
+/// `ped` is a live character record, on the main thread.
+unsafe fn face(ped: usize, heading: f32) {
+    let (s, c) = heading.sin_cos();
+    let m = (ped + 0x40) as *mut f32;
+    // SAFETY: the caller's promise; the matrix is 16 floats at +0x40.
+    unsafe {
+        for (i, v) in [c, s, 0.0, -s, c, 0.0].into_iter().enumerate() {
+            m.add(if i < 3 { i } else { i + 1 }).write_volatile(v);
+        }
+    }
+}
+
 /// How near the local player (m) another player has to be to get a
 /// character: farther out the world isn't streamed in and it isn't drawn.
 const NEAR: f32 = 120.0;
@@ -254,6 +304,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     TEST_ID - i as u32,
                     Target {
                         pos,
+                        vel: [0.0; 3],
                         heading: r.heading,
                     },
                 );
@@ -284,20 +335,28 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         let near = |p: [f32; 3]| {
             here.is_some_and(|h| (0..3).map(|i| (h[i] - p[i]).powi(2)).sum::<f32>() < NEAR * NEAR)
         };
+        let now = std::time::Instant::now();
+        let dt = s
+            .last_frame
+            .map_or(0.0, |f| now.duration_since(f).as_secs_f32().min(0.1));
+        s.last_frame = Some(now);
+        let age = now.duration_since(s.received).as_secs_f32();
         let wanted: Vec<(u32, Target)> = s.wanted.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, t) in wanted {
             match s.peds.get(&id) {
                 // Stand-ins stay where they were made (AMERICANM_TEST_PED).
                 Some(_) if id > TEST_ID - 4 => {}
+                // Not moved until seen drawn.
+                Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
                 Some(&ped) => {
-                    let moved = s
-                        .placed
-                        .get(&id)
-                        .is_none_or(|p| (0..3).any(|i| (p[i] - t.pos[i]).abs() > 0.05));
-                    if moved {
-                        teleport(ped, t.pos);
-                        s.placed.insert(id, t.pos);
+                    let shown = s.placed.get(&id).copied().unwrap_or(t.pos);
+                    let to = follow(shown, &t, age, dt);
+                    if (0..3).any(|i| (to[i] - shown[i]).abs() > 0.002) {
+                        teleport(ped, to);
+                        s.placed.insert(id, to);
                     }
+                    // SAFETY: a character we made, on the main thread.
+                    unsafe { face(ped, t.heading) };
                 }
                 // Not before the world around the player has streamed in,
                 // not out of it, and not past the tries.
@@ -382,12 +441,50 @@ mod tests {
     fn matrix_faces_the_heading() {
         let m = matrix(&Target {
             pos: [1.0, 2.0, 3.0],
+            vel: [0.0; 3],
             heading: std::f32::consts::FRAC_PI_2,
         });
         // Heading is read back as atan2(-forward.x, forward.y).
         let h = (-m.0[4]).atan2(m.0[5]);
         assert!((h - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
         assert_eq!(&m.0[12..15], &[1.0, 2.0, 3.0]);
+    }
+
+    fn at(pos: [f32; 3], vel: [f32; 3]) -> Target {
+        Target {
+            pos,
+            vel,
+            heading: 0.0,
+        }
+    }
+
+    #[test]
+    fn follow_closes_in_without_overshooting() {
+        let t = at([10.0, 0.0, 0.0], [0.0; 3]);
+        let mut p = [8.0, 0.0, 0.0];
+        for _ in 0..120 {
+            let n = follow(p, &t, 1.0, 1.0 / 60.0);
+            assert!(n[0] >= p[0] && n[0] <= 10.0);
+            p = n;
+        }
+        assert!((p[0] - 10.0).abs() < 0.01, "{p:?}");
+    }
+
+    #[test]
+    fn follow_leads_by_velocity_for_a_while_only() {
+        let t = at([0.0; 3], [4.0, 0.0, 0.0]);
+        // Long after the last state: no farther than AHEAD seconds on.
+        let mut p = [0.0; 3];
+        for _ in 0..600 {
+            p = follow(p, &t, 5.0, 1.0 / 60.0);
+        }
+        assert!((p[0] - 4.0 * AHEAD).abs() < 0.01, "{p:?}");
+    }
+
+    #[test]
+    fn follow_jumps_when_far_behind() {
+        let t = at([100.0, 0.0, 0.0], [0.0; 3]);
+        assert_eq!(follow([0.0; 3], &t, 0.0, 1.0 / 60.0), [100.0, 0.0, 0.0]);
     }
 }
 

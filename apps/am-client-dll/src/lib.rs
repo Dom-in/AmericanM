@@ -432,6 +432,7 @@ fn session(
                             *id,
                             remote::Target {
                                 pos: st.pos,
+                                vel: st.vel,
                                 heading: st.heading,
                             },
                         )
