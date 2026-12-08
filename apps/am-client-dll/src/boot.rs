@@ -86,6 +86,20 @@ pub const RUN_STATE: usize = 0x0712_75b8;
 /// Asks the title to end its loading screen: `fn()`. Normally only its
 /// story scripts (or a UI flow) do; a sandbox blocks those, so we do.
 const LOAD_REQUEST_END: usize = 0x01cd_70a0;
+/// Starts a screen fade: `fn(ms: u32, argb: *const u32, mode: u32, extra: u32)`.
+/// The UI flow's fade node calls it with mode 2 and extra 0 as it leaves,
+/// right before it asks for the end of the loading screen.
+const START_FADE: usize = 0x01d8_7eb0;
+/// Moves an entity: `fn(entity, pos: *const [f32; 4])`, `pos` 16-byte
+/// aligned world x, y, z (the entity's cell is worked out from them).
+const TELEPORT: usize = 0x05cb_faf0;
+/// The local player's entity (pointer).
+const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+/// Where a sandbox player starts until a spawn resource says otherwise: a
+/// spot on land recorded with the probe (cell-local x, y, z; cell word).
+const SPAWN: ([f32; 3], u32) = ([-26.52, -1.94, 12.29], 0xffa5_ffaa);
+#[repr(C, align(16))]
+struct Pos([f32; 4]);
 /// The title's loading screen type (u32): 0 while none is shown.
 pub const LOAD_SCREEN_TYPE: usize = 0x0745_3ed0;
 
@@ -160,7 +174,20 @@ fn tick() {
         && !LOAD_ENDED.swap(true, Ordering::Relaxed)
     {
         // SAFETY: this build's function, no arguments, on the main thread.
-        unsafe { f::<extern "C" fn()>(LOAD_REQUEST_END)() };
+        // SAFETY: as the fade node calls them, on the main thread.
+        unsafe {
+            let image = IMAGE.load(Ordering::Acquire);
+            let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
+            if ped != 0 {
+                let ([x, y, z], cell) = SPAWN;
+                let [x, y, z] = crate::player::world([x, y, z], cell, 32.0);
+                let pos = Pos([x, y, z, 0.0]);
+                f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+            }
+            let black: u32 = 0xff00_0000;
+            f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(1000, &black, 2, 0);
+            f::<extern "C" fn()>(LOAD_REQUEST_END)();
+        }
     }
 }
 
