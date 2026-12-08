@@ -282,6 +282,17 @@ fn is_aircraft(r: &R, veh: usize) -> bool {
     check().unwrap_or(false)
 }
 
+/// The vehicle the local player drives (the driver's seat), if any.
+pub fn driven_vehicle(mem: &dyn Memory, base: usize) -> Option<usize> {
+    let r = R(mem);
+    let player = r.ptr(base + LOCAL_PLAYER)?;
+    if r.u8(player + 0x30)? != ENTITY_TYPE_PED {
+        return None;
+    }
+    let veh = vehicle_ped_is_in(&r, base, r.u32(player + 0x9c)?)?;
+    is_driver(&r, base, veh, player).then_some(veh)
+}
+
 /// The local player's seat, or `None` on foot (or if anything is unreadable).
 pub fn seat(mem: &dyn Memory, base: usize) -> Option<Seat> {
     let r = R(mem);

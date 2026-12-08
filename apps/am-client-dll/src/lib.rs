@@ -38,6 +38,10 @@ mod frontend;
 pub mod game_state;
 #[cfg(windows)]
 pub mod hook;
+#[cfg(windows)]
+mod horn_find;
+#[cfg(windows)]
+pub mod input;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod interp;
 #[cfg(windows)]
@@ -199,6 +203,49 @@ fn boot_watch(log: &mut Log, image: usize) {
     }
 }
 
+/// Our keyboard controls: bindings from `keybinds.txt` (written with every
+/// action commented out when missing), the pad hook, and the horn finder
+/// when asked for.
+#[cfg(windows)]
+fn install_input(log: &mut Log, base: usize) {
+    let home = std::env::var_os("AMERICANM_HOME").map(PathBuf::from);
+    if let Some(home) = &home {
+        let file = home.join("keybinds.txt");
+        if !file.is_file() {
+            let _ = std::fs::write(&file, input::reference());
+        }
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for p in input::load_bindings(&text) {
+            log.line(&format!("keybinds.txt {p}"));
+        }
+    }
+    match input::install(base) {
+        Ok(()) => {
+            log.line("keyboard controls on (keybinds.txt)");
+            let mut l = log.try_clone();
+            let _ = std::thread::Builder::new()
+                .name("americanm-input-log".into())
+                .spawn(move || {
+                    // Proof the hook is live: pad readings pass through it.
+                    std::thread::sleep(Duration::from_secs(30));
+                    l.line(&format!("pad readings so far: {}", input::readings()));
+                });
+            let _ = std::thread::Builder::new()
+                .name("americanm-input".into())
+                .spawn(move || input::track(base));
+        }
+        Err(e) => log.line(&format!("keyboard controls off: {e}")),
+    }
+    if let Some(home) = home
+        && std::env::var_os("AMERICANM_HORN_FIND").is_some_and(|v| v == "1")
+    {
+        log.line("horn finder on: drive and honk with H a few times (logs/horn-find.txt)");
+        let _ = std::thread::Builder::new()
+            .name("americanm-horn-find".into())
+            .spawn(move || horn_find::run(&home, base));
+    }
+}
+
 /// Writes the recorded native calls to logs/natives.log, one per line:
 /// seconds, hash, handler RVA, argument count, arguments (hex).
 #[cfg(windows)]
@@ -273,6 +320,7 @@ pub fn run() {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
                         remote::install(base);
+                        install_input(&mut log, base);
                         let mut notes_log = log.try_clone();
                         let _ = std::thread::Builder::new()
                             .name("americanm-remote-log".into())
@@ -286,6 +334,9 @@ pub fn run() {
                                     }
                                     for n in debug::take_notes() {
                                         notes_log.line(&format!("debug menu: {n}"));
+                                    }
+                                    for n in frontend::take_notes() {
+                                        notes_log.line(&format!("main menu: {n}"));
                                     }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
@@ -374,9 +425,11 @@ fn front(log: &mut Log, image: Option<usize>, build: &str) {
         return;
     };
     // The menu comes once the boot is over (the loading screen has gone).
+    log.line("main menu: waiting for the world");
     while !loading::is_ready() {
         std::thread::sleep(Duration::from_millis(200));
     }
+    log.line("main menu: world ready");
     std::thread::sleep(Duration::from_millis(1600));
     {
         let dir = home.join("nui");
@@ -860,6 +913,10 @@ fn script_loop(
                 }
             }
         }
+        #[cfg(windows)]
+        if let Ok(mut v) = view.lock() {
+            v.pressed = input::pressed().into_iter().map(str::to_owned).collect();
+        }
         let v = view.lock().map(|v| v.clone()).unwrap_or_default();
         fx.extend(host.tick(now, &v));
         for e in fx {
@@ -899,6 +956,23 @@ impl Overlay {
     #[cfg(windows)]
     fn apply(&mut self, e: Effect, log: &mut Log) {
         use am_nui::Command;
+        match &e {
+            Effect::Control {
+                resource,
+                name,
+                enabled,
+            } => {
+                if !input::set_enabled(resource, name, *enabled) {
+                    log.line(&format!("{resource}: no control {name:?}"));
+                }
+                return;
+            }
+            Effect::ControlsReset { resource } => {
+                input::resource_stopped(resource);
+                return;
+            }
+            _ => {}
+        }
         if self.off {
             return;
         }

@@ -53,6 +53,30 @@ struct Entry {
     last: u64,
 }
 
+static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note(text: String) {
+    if let Ok(mut n) = NOTES.lock() {
+        n.push(text);
+    }
+}
+
+/// What happened to the menu since the last call, for the log.
+pub fn take_notes() -> Vec<String> {
+    NOTES
+        .lock()
+        .map(|mut n| std::mem::take(&mut *n))
+        .unwrap_or_default()
+}
+
+fn screen_name(s: &Screen) -> &'static str {
+    match s {
+        Screen::Hidden => "hidden",
+        Screen::Menu => "menu",
+        Screen::Connecting { .. } => "connecting",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
     /// Nothing shown (playing).
@@ -211,7 +235,19 @@ impl Front {
             "name" => v["name"].as_str().map(|n| Request::Name(n.to_owned())),
             "dismiss" => Some(Request::DismissPopup),
             // A page that just loaded wants the whole state.
+            "seen" => {
+                note(format!(
+                    "page shows {}",
+                    v["screen"].as_str().unwrap_or("?")
+                ));
+                None
+            }
+            "error" => {
+                note(format!("page error: {}", v["text"].as_str().unwrap_or("?")));
+                None
+            }
             "ready" => {
+                note("menu page loaded".into());
                 self.changed = true;
                 None
             }
@@ -293,6 +329,9 @@ impl Front {
 
     pub fn show(&mut self, screen: Screen) {
         if self.screen != screen {
+            if std::mem::discriminant(&self.screen) != std::mem::discriminant(&screen) {
+                note(format!("screen: {}", screen_name(&screen)));
+            }
             self.screen = screen;
             self.changed = true;
         }
@@ -474,7 +513,7 @@ fn console_line(line: &str) {
     }
 }
 
-fn in_front() -> bool {
+pub fn in_front() -> bool {
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     // SAFETY: queries only.
@@ -496,7 +535,8 @@ fn f8_down() -> bool {
 pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
     use am_nui::Command as C;
     use std::time::{Duration, Instant};
-    if crate::ui::start(data_dir).is_err() {
+    if let Err(e) = crate::ui::start(data_dir) {
+        note(format!("overlay did not start: {e}"));
         return;
     }
     let mut menu_open = false;
@@ -550,6 +590,10 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
         });
         if shown != menu_open {
             menu_open = shown;
+            note(format!(
+                "menu page {}",
+                if shown { "opened" } else { "closed" }
+            ));
             if shown {
                 crate::ui::send(C::Open {
                     resource: RESOURCE.into(),
@@ -579,6 +623,7 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
         };
         if focus != Some(want) {
             focus = Some(want);
+            crate::input::set_page_has_keys(want.is_some());
             crate::ui::send(C::Focus {
                 resource: want.map(str::to_owned),
             });

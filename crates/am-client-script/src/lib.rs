@@ -68,6 +68,8 @@ pub struct GameView {
     pub seat: Option<Seat>,
     /// Pause menu, front end or another full-screen menu is up.
     pub paused: bool,
+    /// Controls (key actions) held at the last pad reading, by name.
+    pub pressed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +81,11 @@ pub enum Output {
         args: Vec<Value>,
     },
     Log(String),
+    /// `SetControlEnabled`: a control (key action) turned off or back on.
+    Control {
+        name: String,
+        enabled: bool,
+    },
 }
 
 struct Shared {
@@ -218,6 +225,22 @@ impl ClientScript {
         g.set(
             "GetPlayerVehicleSeat",
             lua.create_function(move |_, ()| Ok(view(&s).seat.map(Seat::name)))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetControlEnabled",
+            lua.create_function(move |_, (name, enabled): (String, bool)| {
+                if name.len() > 64 {
+                    return Err(mlua::Error::runtime("control name too long"));
+                }
+                s.push(Output::Control { name, enabled });
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "IsControlPressed",
+            lua.create_function(move |_, name: String| Ok(view(&s).pressed.contains(&name)))?,
         )?;
         let s = self.shared.clone();
         g.set(
@@ -476,6 +499,7 @@ mod tests {
             speed: 25.0,
             seat: Some(Seat::Driver),
             paused: false,
+            pressed: vec!["horn".into()],
         }
     }
 
@@ -621,5 +645,29 @@ mod tests {
                 args: vec![Value::Int(1), Value::Str("two".into())]
             }]
         );
+    }
+
+    #[test]
+    fn controls_turn_off_and_read_pressed() {
+        let mut s = ClientScript::new("keys").unwrap();
+        let out = s
+            .exec("a.lua", r#"SetControlEnabled("horn", false)"#)
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![Output::Control {
+                name: "horn".into(),
+                enabled: false
+            }]
+        );
+        s.exec(
+            "b.lua",
+            r#"CreateThread(function() Wait(0) honk = IsControlPressed("horn") jump = IsControlPressed("jump") end)"#,
+        )
+        .unwrap();
+        s.tick(Instant::now(), &driving());
+        s.tick(Instant::now() + Duration::from_millis(5), &driving());
+        let r: (bool, bool) = s.lua.load("return honk, jump").eval().unwrap();
+        assert_eq!(r, (true, false));
     }
 }

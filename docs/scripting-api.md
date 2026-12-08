@@ -29,7 +29,7 @@ again whenever the resource restarts. A full example is in
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
 - [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags
 - [Server functions](#server-functions)
-- [Client functions](#client-functions)
+- [Client functions](#client-functions), controls
 - [Events](#events)
 - [Values](#values)
 - [Not available yet](#not-available-yet)
@@ -183,6 +183,8 @@ after the call.
 | `TriggerServerEvent(name, ...)` | Delivered only if a server resource called `RegisterNetEvent(name)` |
 | `RegisterNetEvent(name, fn?)` | Lets the server's `TriggerClientEvent(name, …)` reach this script |
 | `AddEventHandler(name, fn(...))` | |
+| `SetControlEnabled(name, enabled)` | Turns a control (see [Controls](#controls)) off or back on. Off, its keys do nothing and its pad button is held back too; it comes back on when the resource stops |
+| `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
 
 ```lua
 -- client.lua: a speedometer
@@ -192,6 +194,31 @@ CreateThread(function()
         Wait(100)
     end
 end)
+```
+
+### Controls
+
+AmericanM reads the keyboard itself and gives every key a meaning by
+situation, as PC open-world games do: on foot, driving, flying, as a
+passenger, and in menus. `W` walks on foot and accelerates when driving;
+`H` is the horn only when driving; `Ctrl` crouches only on foot. The mouse
+(camera, fire, aim) is the translation layer's and is not a control here.
+
+Players change keys in `keybinds.txt` in the AmericanM folder (written on
+the first start with every control and its default keys, commented out).
+The names are the controls scripts use:
+
+| Situation | Controls (default keys) |
+|---|---|
+| On foot | `move_forward` W, `move_back` S, `move_left` A, `move_right` D, `sprint` Shift, `jump` Space, `reload` R, `cover` Q, `crouch` Ctrl |
+| Driving | `accelerate` W, `brake` S, `steer_left` A, `steer_right` D, `handbrake` Space, `horn` H, `vehicle_aim` (none) |
+| Flying | `throttle_up` W, `throttle_down` S, `yaw_left` A, `yaw_right` D, `pitch_down` Num8, `pitch_up` Num5, `roll_left` Num4, `roll_right` Num6 |
+| Playing | `enter_vehicle` F, `look_behind` C, `weapon_wheel` Tab, `interact` E, `phone` Up, `dpad_down` Down, `dpad_left` Left, `dpad_right` Right, `pause` Esc or P, `map` M |
+| Menus | `menu_accept` Enter, `menu_back` Backspace or Esc, `menu_up`/`menu_down`/`menu_left`/`menu_right` arrows or WASD, `menu_tab_left` Q, `menu_tab_right` E, `menu_option` Space |
+
+```lua
+-- No horn on this server, from the keyboard or a pad.
+SetControlEnabled("horn", false)
 ```
 
 ## Events

@@ -16,9 +16,10 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, HWND_TOP, HWND_TOPMOST, IsIconic, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW,
+    SetWindowPos, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::{Response, StatusCode, header::CONTENT_TYPE};
@@ -73,14 +74,17 @@ fn embed(ours: HWND, game: isize) -> bool {
 
 /// Lets clicks and keys reach the overlay (`on`), or makes it see-through
 /// to them again so they go to the game.
-fn set_input(hwnd: HWND, window: &tao::window::Window, on: bool) {
+fn set_input(hwnd: HWND, on: bool) {
+    // Our own bits only: tao's `set_ignore_cursor_events` would rewrite
+    // the whole style from its own record, which says "not visible" (we
+    // show the window ourselves) and knows nothing of the child setup, so
+    // the window went hidden for good.
     let flags = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) as isize;
     // SAFETY: our own window's extended style.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { ex & !flags } else { ex | flags });
     }
-    let _ = window.set_ignore_cursor_events(!on);
 }
 
 /// Whether `ours` is above `game` in the z-order.
@@ -236,11 +240,11 @@ fn run(
                 pages.remove(&resource);
                 if focused.as_ref() == Some(&resource) {
                     focused = None;
-                    set_input(hwnd, &window, false);
+                    set_input(hwnd, false);
                 }
             }
             Event::UserEvent(Command::Focus { resource }) => {
-                set_input(hwnd, &window, resource.is_some());
+                set_input(hwnd, resource.is_some());
                 match resource.as_ref().and_then(|r| pages.get(r)) {
                     Some(w) => {
                         let _ = w.focus();
@@ -283,7 +287,9 @@ fn run(
                         let _ = p.set_bounds(full(size));
                     }
                 }
-                if placed != Some((0, 0, w, h)) || !shown {
+                // SAFETY: a query on our own window.
+                let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                if placed != Some((0, 0, w, h)) || !shown || !visible {
                     placed = Some((0, 0, w, h));
                     // SAFETY: our child window, placed over the parent's client area.
                     unsafe {
@@ -338,7 +344,9 @@ fn run(
                 // topmost window and makes both flicker.
                 let moved = placed != Some((x, y, w, h));
                 let game = game.unwrap_or_default();
-                if !moved && shown && above(hwnd, game) {
+                // SAFETY: a query on our own window.
+                let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                if !moved && shown && visible && above(hwnd, game) {
                     return;
                 }
                 placed = Some((x, y, w, h));

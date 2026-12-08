@@ -187,6 +187,8 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const post = (m) => window.ipc && window.ipc.postMessage(JSON.stringify(m));
+  window.addEventListener("error", (e) => post({ op: "error", text: String(e.message) + " @" + e.lineno }));
+  let seen = null;
   let state = null, tab = "all", query = "", selected = null, nameFocused = false;
 
   function ago(secs) {
@@ -284,7 +286,8 @@
   window.addEventListener("message", (e) => {
     if (!e.data || e.data.type !== "americanm:menu") return;
     state = e.data;
-    render();
+    if (state.screen !== seen) { seen = state.screen; post({ op: "seen", screen: seen }); }
+    try { render(); } catch (err) { post({ op: "error", text: String(err) }); }
   });
 
   $("tabs").onclick = (e) => {
