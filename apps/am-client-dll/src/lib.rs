@@ -203,6 +203,84 @@ fn boot_watch(log: &mut Log, image: usize) {
     }
 }
 
+/// Reverse-engineering aid (`AMERICANM_HUD_DUMP=1`): every HUD component and
+/// its state to `logs/hud.txt`, named where a string in the title's image
+/// hashes to it; written every 20 s so states can be compared.
+#[cfg(windows)]
+fn hud_dump(home: PathBuf, base: usize) {
+    use am_memscan::Memory;
+    use std::collections::HashMap;
+    use std::io::Write;
+    let mem = am_memscan::SelfProcess;
+    let mut names: HashMap<u32, String> = HashMap::new();
+    let mut scanned = false;
+    for round in 0.. {
+        std::thread::sleep(Duration::from_secs(20));
+        let comps = game_state::hud_components(&mem, base);
+        if comps.is_empty() {
+            continue;
+        }
+        if !scanned {
+            scanned = true;
+            let wanted: std::collections::HashSet<u32> = comps.iter().map(|c| c.hash).collect();
+            let mut pe = [0u8; 0x400];
+            let size = mem
+                .read(base, &mut pe)
+                .then(|| u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize)
+                .filter(|&nt| nt + 0x54 <= pe.len())
+                .map_or(0, |nt| {
+                    u32::from_le_bytes(pe[nt + 0x50..nt + 0x54].try_into().unwrap())
+                });
+            let mut chunk = vec![0u8; 1 << 20];
+            let mut at = 0usize;
+            while at < size as usize {
+                let n = chunk.len().min(size as usize - at);
+                if mem.read(base + at, &mut chunk[..n]) {
+                    let ident = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+                    let mut start = None;
+                    for (i, &b) in chunk[..n].iter().enumerate() {
+                        match (ident(b), start) {
+                            (true, None) => start = Some(i),
+                            (false, Some(s)) => {
+                                if (3..=48).contains(&(i - s)) {
+                                    let w = std::str::from_utf8(&chunk[s..i]).unwrap_or("");
+                                    let h = world::joaat(w);
+                                    if wanted.contains(&h) {
+                                        names.entry(h).or_insert_with(|| w.to_owned());
+                                    }
+                                }
+                                start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                at += n;
+            }
+        }
+        let Ok(mut f) = std::fs::File::create(home.join("logs").join("hud.txt")) else {
+            return;
+        };
+        let _ = writeln!(
+            f,
+            "round {round}: {} components (hash name std flags state word)",
+            comps.len()
+        );
+        for c in &comps {
+            let _ = writeln!(
+                f,
+                "{:08x}\t{}\t{}\t{:#x}\t{}\t{}",
+                c.hash,
+                names.get(&c.hash).map_or("?", String::as_str),
+                c.standard,
+                c.flags,
+                c.state,
+                c.word
+            );
+        }
+    }
+}
+
 /// Our keyboard controls: bindings from `keybinds.txt` (written with every
 /// action commented out when missing), the pad hook, and the horn finder
 /// when asked for.
@@ -235,6 +313,14 @@ fn install_input(log: &mut Log, base: usize) {
                 .spawn(move || input::track(base));
         }
         Err(e) => log.line(&format!("keyboard controls off: {e}")),
+    }
+    if let Some(home) = home.clone()
+        && std::env::var_os("AMERICANM_HUD_DUMP").is_some_and(|v| v == "1")
+    {
+        log.line("HUD dump on (logs/hud.txt every 20 s)");
+        let _ = std::thread::Builder::new()
+            .name("americanm-hud-dump".into())
+            .spawn(move || hud_dump(home, base));
     }
     if let Some(home) = home
         && std::env::var_os("AMERICANM_HORN_FIND").is_some_and(|v| v == "1")
