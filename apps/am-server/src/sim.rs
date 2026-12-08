@@ -443,6 +443,7 @@ impl Sim {
 
     fn step(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.run_threads();
         if self.world_sent.elapsed() >= WORLD_RESEND {
             self.send_world();
         }
@@ -572,6 +573,29 @@ impl Sim {
             for local in self.apply(actions) {
                 queue.push_back(local);
             }
+        }
+    }
+
+    /// Resumes every resource's threads and timers that are due, then
+    /// carries out what they asked for.
+    fn run_threads(&mut self) {
+        let now = Instant::now();
+        let world = self.world();
+        let mut actions = Vec::new();
+        for r in &self.order {
+            let res = &self.running[r];
+            if res.lua.threads() == 0 {
+                continue;
+            }
+            res.lua.set_world(world.clone());
+            let (acts, errs) = res.lua.tick(now);
+            for e in errs {
+                warn!(resource = %r, "script thread stopped: {e}");
+            }
+            actions.extend(acts);
+        }
+        for (name, source, args, from_net) in self.apply(actions) {
+            self.emit(&name, source, args, from_net);
         }
     }
 

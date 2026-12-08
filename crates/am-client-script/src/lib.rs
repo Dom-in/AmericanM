@@ -18,14 +18,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use am_protocol::Value;
-use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, VmState};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, VmState};
 
 pub const MEMORY_LIMIT: usize = 32 << 20;
 /// Longest a single resume (or the top-level chunk) may run.
 pub const CALL_BUDGET: Duration = Duration::from_millis(100);
 /// Largest UI message, as JSON.
 pub const UI_MESSAGE_MAX: usize = 64 * 1024;
-pub const MAX_THREADS: usize = 256;
+pub use am_script_lua::sched::MAX_THREADS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -86,8 +86,6 @@ struct Shared {
     view: Mutex<GameView>,
     deadline: Mutex<Instant>,
     started: Instant,
-    /// New threads, picked up by the next tick.
-    spawned: Mutex<Vec<mlua::RegistryKey>>,
     handlers: Mutex<HashMap<String, Vec<mlua::RegistryKey>>>,
     net_events: Mutex<HashSet<String>>,
 }
@@ -98,15 +96,10 @@ impl Shared {
     }
 }
 
-struct Running {
-    thread: Thread,
-    wake: Instant,
-}
-
 pub struct ClientScript {
     lua: Lua,
     shared: Arc<Shared>,
-    threads: Vec<Running>,
+    threads: am_script_lua::sched::Scheduler,
 }
 
 impl ClientScript {
@@ -120,7 +113,6 @@ impl ClientScript {
             view: Mutex::new(GameView::default()),
             deadline: Mutex::new(Instant::now() + CALL_BUDGET),
             started: Instant::now(),
-            spawned: Mutex::new(Vec::new()),
             handlers: Mutex::new(HashMap::new()),
             net_events: Mutex::new(HashSet::new()),
         });
@@ -139,10 +131,11 @@ impl ClientScript {
                 },
             )?;
         }
+        let threads = am_script_lua::sched::Scheduler::install(&lua)?;
         let s = Self {
             lua,
             shared,
-            threads: Vec::new(),
+            threads,
         };
         s.install_api()?;
         Ok(s)
@@ -177,36 +170,6 @@ impl ClientScript {
             "GetGameTimer",
             lua.create_function(move |_, ()| Ok(s.started.elapsed().as_millis() as i64))?,
         )?;
-
-        // Threads.
-        let s = self.shared.clone();
-        g.set(
-            "CreateThread",
-            lua.create_function(move |lua, f: Function| {
-                let t = lua.create_thread(f)?;
-                let mut spawned = s.spawned.lock().unwrap();
-                if spawned.len() >= MAX_THREADS {
-                    return Err(mlua::Error::RuntimeError("too many threads".into()));
-                }
-                spawned.push(lua.create_registry_value(t)?);
-                Ok(())
-            })?,
-        )?;
-        // `coroutine.yield` from Lua: the tick loop reads the milliseconds.
-        lua.load(
-            r#"
-            local yield, yieldable, floor = coroutine.yield, coroutine.isyieldable, math.floor
-            function Wait(ms)
-                if not yieldable() then
-                    error("Wait is only allowed inside CreateThread", 2)
-                end
-                ms = tonumber(ms) or 0
-                yield(ms > 0 and floor(ms) or 0)
-            end
-            "#,
-        )
-        .set_name("=wait")
-        .exec()?;
 
         // Game reads.
         let view = |s: &Arc<Shared>| s.view.lock().unwrap().clone();
@@ -334,34 +297,18 @@ impl ClientScript {
     /// Resumes every thread that is due, with `view` as the game state.
     pub fn tick(&mut self, now: Instant, view: &GameView) -> Vec<Output> {
         *self.shared.view.lock().unwrap() = view.clone();
-        let spawned: Vec<_> = std::mem::take(&mut *self.shared.spawned.lock().unwrap());
-        for key in spawned {
-            if let Ok(thread) = self.lua.registry_value::<Thread>(&key) {
-                self.threads.push(Running { thread, wake: now });
-            }
-            let _ = self.lua.remove_registry_value(key);
-        }
-        let mut keep = Vec::with_capacity(self.threads.len());
-        for mut r in std::mem::take(&mut self.threads) {
-            if r.wake > now {
-                keep.push(r);
-                continue;
-            }
-            self.arm();
-            match r.thread.resume::<Option<i64>>(()) {
-                Ok(ms) if r.thread.status() == mlua::ThreadStatus::Resumable => {
-                    r.wake = now + Duration::from_millis(ms.unwrap_or(0).max(0) as u64);
-                    keep.push(r);
-                }
-                Ok(_) => {}
-                Err(e) => self.shared.push(Output::Log(format!(
+        let shared = self.shared.clone();
+        self.threads.resume_due(
+            &self.lua,
+            now,
+            || *shared.deadline.lock().unwrap() = Instant::now() + CALL_BUDGET,
+            |e| {
+                shared.push(Output::Log(format!(
                     "[{}] thread stopped: {e}",
-                    self.shared.resource
-                ))),
-            }
-        }
-        // Threads started during this tick run from the next one.
-        self.threads = keep;
+                    shared.resource
+                )))
+            },
+        );
         self.take()
     }
 
@@ -401,7 +348,7 @@ impl ClientScript {
     }
 
     pub fn threads(&self) -> usize {
-        self.threads.len() + self.shared.spawned.lock().unwrap().len()
+        self.threads.count()
     }
 
     pub fn memory_used(&self) -> usize {

@@ -20,6 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod sched;
+
 use am_protocol::{PlayerId, Value, limits};
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table,
@@ -99,6 +101,7 @@ struct Shared {
 pub struct LuaResource {
     lua: Lua,
     shared: Arc<Shared>,
+    threads: Mutex<sched::Scheduler>,
 }
 
 /// A command a resource registered: name and whether it is restricted
@@ -138,7 +141,12 @@ impl LuaResource {
                 },
             )?;
         }
-        let r = Self { lua, shared };
+        let threads = Mutex::new(sched::Scheduler::install(&lua)?);
+        let r = Self {
+            lua,
+            shared,
+            threads,
+        };
         r.install_api()?;
         Ok(r)
     }
@@ -454,6 +462,24 @@ impl LuaResource {
         std::mem::take(&mut *self.shared.actions.lock().unwrap())
     }
 
+    /// Resumes the threads and timers due at `now` (every server tick).
+    /// A failing thread stops; its error is returned with the actions.
+    pub fn tick(&self, now: Instant) -> (Vec<Action>, Vec<Error>) {
+        let mut errors = Vec::new();
+        self.threads.lock().unwrap().resume_due(
+            &self.lua,
+            now,
+            || self.arm(),
+            |e| errors.push(Error::Lua(e)),
+        );
+        (self.take_actions(), errors)
+    }
+
+    /// Threads running or about to start.
+    pub fn threads(&self) -> usize {
+        self.threads.lock().unwrap().count()
+    }
+
     pub fn memory_used(&self) -> usize {
         self.lua.used_memory()
     }
@@ -602,6 +628,31 @@ mod tests {
             }]
         );
         assert!(r.run_command("nope", None, &[], "nope").is_none());
+    }
+
+    #[test]
+    fn server_timers_run_on_ticks() {
+        let r = LuaResource::new("timers").unwrap();
+        r.exec(
+            "server.lua",
+            r#"SetTimeout(50, function() print("later") end)
+               CreateThread(function() Wait(0) error("oops") end)"#,
+        )
+        .unwrap();
+        assert_eq!(r.threads(), 2);
+        let t0 = Instant::now();
+        let (acts, errs) = r.tick(t0);
+        assert!(acts.is_empty() && errs.is_empty());
+        let (acts, errs) = r.tick(t0 + Duration::from_millis(60));
+        assert_eq!(
+            acts,
+            [Action::Log {
+                resource: "timers".into(),
+                text: "later".into()
+            }]
+        );
+        assert_eq!(errs.len(), 1);
+        assert_eq!(r.threads(), 0);
     }
 
     #[test]
