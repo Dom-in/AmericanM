@@ -1,3 +1,40 @@
+| `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
+
+### Entities and routing buckets
+
+The server keeps a registry of networked entities, in the style of
+OneSync. Each entity has an owner: the client that simulates it and sends
+its state. The server takes state only from the owner and passes it to
+the players that can see it.
+
+- **Ownership.** A new entity has no owner until a player is within 424 m
+  in its routing bucket; then the nearest one owns it. When the owner
+  leaves, goes out of range or changes bucket, the nearest fitting player
+  takes over. Script-made entities nobody can own are kept where they
+  are, without an owner.
+- **Scope.** A player sees the entities within 424 m in its own routing
+  bucket. Entering and leaving that range creates and removes them on
+  that client.
+- **Routing buckets.** Players and entities only see others in the same
+  bucket (0 by default).
+
+| Function | Notes |
+|---|---|
+| `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
+| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored |
+| `CreateObject(model, x, y, z)` | |
+| `DeleteEntity(id)` | true if it existed |
+| `DoesEntityExist(id)` | |
+| `GetEntityCoords(id)` | x, y, z, or nils |
+| `GetEntityHeading(id)`, `GetEntityModel(id)` | |
+| `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
+| `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
+| `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
+| `SetEntityRoutingBucket(id, bucket)`, `GetEntityRoutingBucket(id)` | |
+| `SetPlayerRoutingBucket(id, bucket)`, `GetPlayerRoutingBucket(id)` | |
+
+The registry and its network messages work; the game client does not yet
+make these entities in the game (vehicles are being worked on).
 # Scripting API (Lua, API version 1)
 
 AmericanM is a sandbox: the game gives the map and the players, and
@@ -242,7 +279,9 @@ Functions can't be sent.
 
 ## Not available yet
 
-Anything that acts on the game world, such as spawning vehicles or peds,
+Anything that acts on the game world on the client, such as spawning
+vehicles or peds in the game (the server already tracks them, see
+[Entities and routing buckets](#entities-and-routing-buckets)),
 setting the weather from a script, or playing animations. The game's own
 gameplay systems are switched off in the sandbox. Functions for these
 arrive as the matching game functions are found and tested, never as

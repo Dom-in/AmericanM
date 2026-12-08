@@ -176,9 +176,12 @@ async fn read_states(conn: &Connection, player: u32, inbound: &Sender<Inbound>) 
         if count > STATE_RATE {
             continue;
         }
-        if let Ok(ClientDatagram::State(state)) = am_protocol::decode(&d)
-            && inbound.send(Inbound::State { player, state }).is_err()
-        {
+        let msg = match am_protocol::decode(&d) {
+            Ok(ClientDatagram::State(state)) => Inbound::State { player, state },
+            Ok(ClientDatagram::Entity(id, state)) => Inbound::EntityState { player, id, state },
+            Err(_) => continue,
+        };
+        if inbound.send(msg).is_err() {
             return "server shutting down".into();
         }
     }

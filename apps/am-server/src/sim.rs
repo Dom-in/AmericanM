@@ -18,12 +18,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
 
+use crate::entities::{self, Host, Scope, SharedHub, Viewer};
 use crate::grid::Grid;
 use crate::{Inbound, Out, ServerConfig, Shared, perms};
 
 /// Players listed per state datagram: ~30 bytes each stays well under a
 /// QUIC datagram's ~1200-byte budget.
 const STATES_PER_DATAGRAM: usize = 32;
+/// Entity states per datagram: ~45 bytes each.
+const ENTITIES_PER_DATAGRAM: usize = 20;
 /// Most other players one player hears about.
 const MAX_VISIBLE: usize = 128;
 /// Events one call may set off through TriggerEvent before the chain is cut.
@@ -38,6 +41,8 @@ struct Player {
     out: Sender<Out>,
     state: Option<(PlayerState, Instant)>,
     suspicious_moves: u32,
+    /// The entities this player was told about.
+    scope: Scope,
 }
 
 struct Running {
@@ -84,6 +89,11 @@ pub struct Sim {
     quit: bool,
     /// ConVars and state bags, shared by every resource.
     store: SharedStore,
+    /// Networked entities (vehicles, peds, objects) and routing buckets,
+    /// shared with the scripts.
+    hub: SharedHub,
+    /// The entities scripts were last told about (entityCreated/Removed).
+    entity_ids: BTreeSet<am_protocol::EntityId>,
 }
 
 fn split_command(line: &str) -> (String, Vec<String>) {
@@ -148,6 +158,8 @@ impl Sim {
             },
             quit: false,
             store,
+            hub: SharedHub::default(),
+            entity_ids: BTreeSet::new(),
         })
     }
 
@@ -216,6 +228,9 @@ impl Sim {
             }
             Inbound::Msg { player, msg } => self.player_msg(player, msg),
             Inbound::State { player, state } => self.player_state(player, state),
+            Inbound::EntityState { player, id, state } => {
+                self.hub().registry.update(id, player, state);
+            }
             Inbound::Left { player, reason } => self.leave(player, &reason),
             Inbound::Console(line) => self.console(&line),
             Inbound::Shutdown => self.quit = true,
@@ -294,8 +309,10 @@ impl Sim {
                 out,
                 state: None,
                 suspicious_moves: 0,
+                scope: Scope::default(),
             },
         );
+        self.hub().joined(id);
         self.world_dirty = true;
         self.shared.info.write().unwrap().players = self.players.len() as u16;
         info!(id, %name, %principal, build = game_build.as_deref().map(|b| &b[..16.min(b.len())]).unwrap_or("none"), "player joined");
@@ -341,6 +358,7 @@ impl Sim {
         self.shared.info.write().unwrap().players = self.players.len() as u16;
         info!(id, name = %p.name, reason, "player left");
         self.store.lock().unwrap().drop_bag(&format!("player:{id}"));
+        self.hub().left(id);
         self.broadcast(
             &ServerMsg::PlayerLeft {
                 id,
@@ -482,6 +500,8 @@ impl Sim {
         if self.world_sent.elapsed() >= WORLD_RESEND {
             self.send_world();
         }
+        self.entity_events();
+        self.sync_entities();
         if self.players.len() < 2 {
             return;
         }
@@ -512,6 +532,119 @@ impl Sim {
         for (id, d) in sends {
             // Dropped if the queue is full: the next tick has newer data.
             let _ = self.players[&id].out.try_send(Out::Datagram(d));
+        }
+    }
+
+    // ----- entities -----
+
+    fn hub(&self) -> std::sync::MutexGuard<'_, entities::Hub> {
+        self.hub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `entityCreated(id)` and `entityRemoved(id)` for what scripts made or
+    /// deleted (or the registry orphaned) since the last tick.
+    fn entity_events(&mut self) {
+        let now: BTreeSet<_> = self.hub().registry.iter().map(|(id, _)| id).collect();
+        if now == self.entity_ids {
+            return;
+        }
+        let old = std::mem::replace(&mut self.entity_ids, now);
+        let created: Vec<_> = self.entity_ids.difference(&old).copied().collect();
+        let removed: Vec<_> = old.difference(&self.entity_ids).copied().collect();
+        for id in created {
+            self.emit(
+                "entityCreated",
+                None,
+                vec![Value::Int(i64::from(id))],
+                false,
+            );
+        }
+        for id in removed {
+            self.emit(
+                "entityRemoved",
+                None,
+                vec![Value::Int(i64::from(id))],
+                false,
+            );
+        }
+    }
+
+    /// Owners, scope and entity states, once a tick: ownership goes to a
+    /// fitting player (see [`entities::Registry::rebalance`]); every player
+    /// is told what entered and left its scope (a deleted entity leaves it)
+    /// and who owns what it sees; and gets the states of the entities in
+    /// scope that others own.
+    fn sync_entities(&mut self) {
+        let hub = self.hub.clone();
+        let mut hub = hub.lock().unwrap_or_else(|e| e.into_inner());
+        if hub.registry.is_empty() && self.players.values().all(|p| p.scope.is_empty()) {
+            return;
+        }
+        let viewers: Vec<Viewer> = self
+            .players
+            .iter()
+            .filter_map(|(id, p)| {
+                p.state.map(|(s, _)| Viewer {
+                    id: *id,
+                    pos: s.pos,
+                    bucket: hub.bucket(*id),
+                })
+            })
+            .collect();
+        let mut msgs: Vec<(PlayerId, ServerMsg)> = Vec::new();
+        for c in hub.registry.rebalance(&viewers, entities::FOCUS_RADIUS) {
+            if let entities::Change::Owner(id, owner) = c {
+                for (pid, p) in &self.players {
+                    if p.scope.knows(id) {
+                        msgs.push((*pid, ServerMsg::EntityOwner { id, owner }));
+                    }
+                }
+            }
+        }
+        let mut datagrams = Vec::new();
+        for (pid, p) in &mut self.players {
+            // A player not placed yet sees nothing.
+            let now = viewers
+                .iter()
+                .find(|v| v.id == *pid)
+                .map(|v| hub.registry.in_scope(v, entities::FOCUS_RADIUS))
+                .unwrap_or_default();
+            let (entered, left) = p.scope.diff(now);
+            for id in left {
+                msgs.push((*pid, ServerMsg::EntityRemoved { id }));
+            }
+            for id in entered {
+                if let Some(info) = hub.registry.info(id) {
+                    msgs.push((*pid, ServerMsg::EntityCreated(info)));
+                }
+            }
+            let mut states: Vec<_> = p
+                .scope
+                .known()
+                .filter_map(|id| {
+                    let e = hub.registry.get(id)?;
+                    (e.owner != Some(*pid)).then_some((id, e.state))
+                })
+                .collect();
+            states.sort_unstable_by_key(|(id, _)| *id);
+            for chunk in states.chunks(ENTITIES_PER_DATAGRAM) {
+                datagrams.push((
+                    *pid,
+                    ServerDatagram::Entities {
+                        tick: self.tick,
+                        entities: chunk.to_vec(),
+                    },
+                ));
+            }
+        }
+        drop(hub);
+        for (id, m) in msgs {
+            self.send(id, m);
+        }
+        for (id, d) in datagrams {
+            if let Some(p) = self.players.get(&id) {
+                let _ = p.out.try_send(Out::Datagram(d));
+            }
         }
     }
 
@@ -805,6 +938,8 @@ impl Sim {
             .ok_or_else(|| format!("no resource named {name}"))?
             .clone();
         let lua = LuaResource::with_store(name, self.store.clone()).map_err(|e| e.to_string())?;
+        lua.install_entities(Arc::new(Host(self.hub.clone())))
+            .map_err(|e| e.to_string())?;
         lua.open_kvp(
             self.dir
                 .join("data")

@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -47,6 +47,20 @@ pub mod limits {
     pub const CONVAR_VALUE_MAX: usize = 256;
     /// A state bag value, encoded.
     pub const STATE_VALUE_MAX: usize = 16 << 10;
+}
+
+/// The game's name hash (Jenkins one-at-a-time over the lower-cased name):
+/// models, weather types and more are named by it.
+pub fn joaat(name: &str) -> u32 {
+    let mut h: u32 = 0;
+    for b in name.bytes() {
+        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
 }
 
 pub type PlayerId = u32;
@@ -179,6 +193,65 @@ pub enum ServerMsg {
         key: String,
         value: Vec<u8>,
     },
+    /// A networked entity came into the receiver's scope (or was made in
+    /// it). `owner` simulates it and sends its state; `None`: nobody yet.
+    EntityCreated(EntityInfo),
+    /// An entity left the receiver's scope or was deleted.
+    EntityRemoved {
+        id: EntityId,
+    },
+    /// Who simulates an entity now. The new owner starts sending its state;
+    /// the old one stops.
+    EntityOwner {
+        id: EntityId,
+        owner: Option<PlayerId>,
+    },
+}
+
+/// A networked entity: its server id, valid while it exists. Players are
+/// not entities on the wire (they have [`PlayerId`]s).
+pub type EntityId = u16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EntityKind {
+    Vehicle,
+    Ped,
+    Object,
+}
+
+/// What a client needs to make an entity in its game.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityInfo {
+    pub id: EntityId,
+    pub kind: EntityKind,
+    /// The model's name hash (joaat).
+    pub model: u32,
+    pub state: EntityState,
+    pub owner: Option<PlayerId>,
+}
+
+/// An entity's state as its owner reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct EntityState {
+    /// Increases with every update from the same owner; older ones are
+    /// dropped.
+    pub seq: u32,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    /// Pitch, roll, yaw in degrees.
+    pub rot: [f32; 3],
+}
+
+impl EntityState {
+    /// Finite numbers inside the world.
+    pub fn plausible(&self) -> bool {
+        self.pos
+            .iter()
+            .chain(&self.vel)
+            .chain(&self.rot)
+            .all(|v| v.is_finite())
+            && self.pos.iter().all(|v| v.abs() <= limits::WORLD_EXTENT)
+    }
 }
 
 /// The clock and weather every player shares. The server owns it; clients
@@ -292,6 +365,8 @@ pub struct PlayerState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientDatagram {
     State(PlayerState),
+    /// The state of an entity the sender owns.
+    Entity(EntityId, EntityState),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,6 +375,11 @@ pub enum ServerDatagram {
     States {
         tick: u32,
         players: Vec<(PlayerId, PlayerState)>,
+    },
+    /// The entities in the receiver's scope that others own.
+    Entities {
+        tick: u32,
+        entities: Vec<(EntityId, EntityState)>,
     },
 }
 

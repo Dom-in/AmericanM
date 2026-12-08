@@ -172,18 +172,7 @@ pub unsafe fn weather_local(image: usize, name: &str) {
     }
 }
 
-/// The lower-case joaat hash the game names weather types with.
-pub fn joaat(name: &str) -> u32 {
-    let mut h: u32 = 0;
-    for b in name.bytes() {
-        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
-        h = h.wrapping_add(h << 10);
-        h ^= h >> 6;
-    }
-    h = h.wrapping_add(h << 3);
-    h ^= h >> 11;
-    h.wrapping_add(h << 15)
-}
+pub use am_protocol::joaat;
 
 /// The game clock's six fields for a time: day, month (0-11), year, hour,
 /// minute, second.
