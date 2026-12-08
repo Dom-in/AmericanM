@@ -56,3 +56,6 @@ only starts loading once you connect, under the server's loading screen
 and the built-in loading screen show a random picture from the `backgrounds`
 folder in the AmericanM data folder (`.jpg`, `.png`, `.webp`; your own
 screenshots — nothing ships there).
+
+The pause map is fully open from the start: no fog over unexplored areas and
+no story chapter border (`AMERICANM_MAP_AS_GAME=1` keeps the game's own map).

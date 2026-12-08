@@ -110,6 +110,18 @@ pub fn parse_force(text: &str) -> Vec<(usize, u64)> {
         .collect()
 }
 static RECORDED: AtomicUsize = AtomicUsize::new(0);
+/// With `AMERICANM_NATIVE_LOG=new`: only the first call of each handler is
+/// recorded, so the log is a timeline of when the game starts using each
+/// native (a popup appearing shows up as the handlers it needs).
+static FIRSTS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Whether this is the first call of `rva` (and remembers it).
+fn first_call(rva: usize) -> bool {
+    SEEN.lock()
+        .map(|mut s| s.get_or_insert_with(Default::default).insert(rva))
+        .unwrap_or(false)
+}
 
 /// The calls recorded since the last call.
 pub fn take() -> Vec<Call> {
@@ -163,6 +175,39 @@ pub fn call(rva: usize, args: &[u64]) -> Option<[u64; 4]> {
     });
     PENDING.store(true, Ordering::Release);
     rx.recv_timeout(std::time::Duration::from_secs(2)).ok()
+}
+
+/// Calls the native at `rva` once per argument list, all on one script
+/// thread visit (in chunks, so no single native call is held up long).
+/// Returns how many calls ran.
+pub fn call_each(rva: usize, calls: &[Vec<u64>]) -> usize {
+    const CHUNK: usize = 512;
+    let mut ran = 0;
+    for chunk in calls.chunks(CHUNK) {
+        if IMAGE.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let mut waits = Vec::with_capacity(chunk.len());
+        if let Ok(mut jobs) = JOBS.lock() {
+            for args in chunk.iter().filter(|a| a.len() <= 32) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                jobs.push(Job {
+                    rva,
+                    args: args.clone(),
+                    done: tx,
+                });
+                waits.push(rx);
+            }
+        }
+        PENDING.store(true, Ordering::Release);
+        for rx in waits {
+            if rx.recv_timeout(std::time::Duration::from_secs(2)).is_err() {
+                return ran;
+            }
+            ran += 1;
+        }
+    }
+    ran
 }
 
 /// An argument of an experiment call (`AMERICANM_NATIVE_CALL`).
@@ -287,8 +332,13 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
     }
     let rva = handler.wrapping_sub(IMAGE.load(Ordering::Acquire));
     let watched = WATCH.get().is_some_and(|w| w.contains(&rva));
-    if watched || RECORD.load(Ordering::Relaxed) && RECORDED.fetch_add(1, Ordering::Relaxed) < KEEP
-    {
+    let recording = RECORD.load(Ordering::Relaxed)
+        && if FIRSTS_ONLY.load(Ordering::Relaxed) {
+            first_call(rva)
+        } else {
+            RECORDED.fetch_add(1, Ordering::Relaxed) < KEEP
+        };
+    if watched || recording {
         let (argc, args, derefs) = capture(ctx);
         let derefs = if watched { derefs } else { Vec::new() };
         if let Ok(mut c) = CALLS.lock() {
@@ -326,9 +376,15 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
 }
 
 /// Sends the interpreter's native calls through [`on_native`].
-pub fn install(image: usize, record: bool, force: Vec<(usize, u64)>) -> Result<(), String> {
+pub fn install(
+    image: usize,
+    record: bool,
+    firsts_only: bool,
+    force: Vec<(usize, u64)>,
+) -> Result<(), String> {
     IMAGE.store(image, Ordering::Release);
     RECORD.store(record, Ordering::Relaxed);
+    FIRSTS_ONLY.store(firsts_only, Ordering::Relaxed);
     let _ = FORCE.set(force);
     let site = image + SITE;
     // SAFETY: this build's code, read before it is changed.
