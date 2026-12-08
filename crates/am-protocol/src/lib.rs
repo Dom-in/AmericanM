@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -42,6 +42,11 @@ pub mod limits {
     pub const MAX_SPEED: f32 = 200.0;
     /// World time stays within this many years after 1970.
     pub const WORLD_YEARS: i64 = 200;
+    /// ConVar names and state bag keys.
+    pub const KEY_MAX: usize = 64;
+    pub const CONVAR_VALUE_MAX: usize = 256;
+    /// A state bag value, encoded.
+    pub const STATE_VALUE_MAX: usize = 16 << 10;
 }
 
 pub type PlayerId = u32;
@@ -163,6 +168,17 @@ pub enum ServerMsg {
     },
     /// The shared clock or weather changed (a command, a script).
     World(WorldState),
+    /// Every replicated ConVar (`setr`), name and value: on joining and
+    /// whenever one changes.
+    Convars(Vec<(String, String)>),
+    /// A state bag key changed (`GlobalState`, `Player(id).state`). `bag` is
+    /// `global` or `player:<id>`; `value` is one [`Value`] encoded with
+    /// [`value::encode_list`], nil when the key was removed.
+    StateBag {
+        bag: String,
+        key: String,
+        value: Vec<u8>,
+    },
 }
 
 /// The clock and weather every player shares. The server owns it; clients
@@ -344,6 +360,29 @@ pub fn valid_text(text: &str, max: usize) -> Result<()> {
         return Err(Error::Invalid("control characters"));
     }
     Ok(())
+}
+
+/// A ConVar name or state bag key: the characters event names may have.
+pub fn valid_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > limits::KEY_MAX {
+        return Err(Error::Invalid("key length"));
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+    {
+        return Err(Error::Invalid("key characters"));
+    }
+    Ok(())
+}
+
+/// A state bag's name: `global` or `player:<id>`.
+pub fn valid_bag(bag: &str) -> Result<()> {
+    match bag.strip_prefix("player:") {
+        _ if bag == "global" => Ok(()),
+        Some(id) if id.parse::<PlayerId>().is_ok_and(|i| i > 0) => Ok(()),
+        _ => Err(Error::Invalid("state bag name")),
+    }
 }
 
 pub fn valid_event_name(name: &str) -> Result<()> {

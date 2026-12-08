@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use am_protocol::Value;
+pub use am_script_lua::store::SharedStore;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, VmState};
 
 pub const MEMORY_LIMIT: usize = 32 << 20;
@@ -100,10 +101,18 @@ pub struct ClientScript {
     lua: Lua,
     shared: Arc<Shared>,
     threads: am_script_lua::sched::Scheduler,
+    state_handlers: mlua::RegistryKey,
 }
 
 impl ClientScript {
+    /// A resource with a store of its own (tests).
     pub fn new(resource: &str) -> Result<Self> {
+        Self::with_store(resource, SharedStore::default())
+    }
+
+    /// A resource reading the ConVars and state bags the server sent
+    /// (`store`, shared by every resource of this client).
+    pub fn with_store(resource: &str, store: SharedStore) -> Result<Self> {
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
         let lua = Lua::new_with(libs, LuaOptions::default())?;
         lua.set_memory_limit(MEMORY_LIMIT)?;
@@ -132,10 +141,12 @@ impl ClientScript {
             )?;
         }
         let threads = am_script_lua::sched::Scheduler::install(&lua)?;
+        let state_handlers = am_script_lua::store::install(&lua, store, false)?;
         let s = Self {
             lua,
             shared,
             threads,
+            state_handlers,
         };
         s.install_api()?;
         Ok(s)
@@ -213,6 +224,24 @@ impl ClientScript {
             "IsPauseMenuActive",
             lua.create_function(move |_, ()| Ok(view(&s).paused))?,
         )?;
+        // `LocalPlayer.state`: this player's bag (nil before joining).
+        lua.load(
+            r#"
+            local GetPlayerServerId, Player = GetPlayerServerId, Player
+            LocalPlayer = setmetatable({}, {
+                __index = function(_, key)
+                    if key == "state" then
+                        local id = GetPlayerServerId()
+                        if id and id > 0 then
+                            return Player(id).state
+                        end
+                    end
+                end,
+            })
+            "#,
+        )
+        .set_name("=localplayer")
+        .exec()?;
 
         // UI.
         let s = self.shared.clone();
@@ -343,6 +372,21 @@ impl ClientScript {
                     self.shared.resource
                 )));
             }
+        }
+        self.take()
+    }
+
+    /// Runs the state bag change handlers for one change the server sent
+    /// (already in the store).
+    pub fn state_changed(&mut self, bag: &str, key: &str, value: &Value) -> Vec<Output> {
+        self.arm();
+        if let Err(e) =
+            am_script_lua::store::notify(&self.lua, &self.state_handlers, bag, key, value)
+        {
+            self.shared.push(Output::Log(format!(
+                "[{}] state bag handler: {e}",
+                self.shared.resource
+            )));
         }
         self.take()
     }
@@ -526,6 +570,42 @@ mod tests {
         let out = s.server_event("hud:color", &[Value::Str("red".into())]);
         assert_eq!(out, vec![Output::Ui(r#"{"color":"red"}"#.into())]);
         assert!(s.server_event("local:only", &[]).is_empty());
+    }
+
+    #[test]
+    fn state_bags_are_read_only_and_handlers_run() {
+        let store = SharedStore::default();
+        {
+            let mut st = store.lock().unwrap();
+            st.replace_convars(&[("game_mode".into(), "race".into())]);
+            st.set("player:5", "job", Value::Str("taxi".into()))
+                .unwrap();
+        }
+        let mut s = ClientScript::with_store("hud", store.clone()).unwrap();
+        s.exec(
+            "c.lua",
+            r#"assert(GetConvar("game_mode", "") == "race")
+               assert(LocalPlayer.state == nil)
+               ok = pcall(function() GlobalState.x = 1 end)
+               assert(not ok)
+               AddStateBagChangeHandler(nil, "global", function(bag, key, value)
+                   print(bag, key, value)
+               end)"#,
+        )
+        .unwrap();
+        let mut view = driving();
+        view.server_id = 5;
+        s.tick(Instant::now(), &view);
+        let out = s.exec("d.lua", r#"print(LocalPlayer.state.job)"#).unwrap();
+        assert_eq!(out, [Output::Log("[hud] taxi".into())]);
+        store
+            .lock()
+            .unwrap()
+            .set("global", "round", Value::Int(2))
+            .unwrap();
+        let out = s.state_changed("global", "round", &Value::Int(2));
+        assert_eq!(out, [Output::Log("[hud] global\tround\t2".into())]);
+        assert!(s.state_changed("player:5", "job", &Value::Nil).is_empty());
     }
 
     #[test]

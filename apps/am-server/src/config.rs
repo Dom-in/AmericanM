@@ -25,6 +25,10 @@ pub struct ServerConfig {
     pub stream_radius: f32,
     pub world: WorldConfig,
     pub permissions: Permissions,
+    /// ConVars scripts read with `GetConvar` (like `set` in the console).
+    pub convars: BTreeMap<String, String>,
+    /// ConVars clients' scripts can read too (like `setr`).
+    pub replicated_convars: BTreeMap<String, String>,
 }
 
 /// The clock and weather all players share at start.
@@ -102,6 +106,8 @@ impl Default for ServerConfig {
             stream_radius: 400.0,
             world: WorldConfig::default(),
             permissions: Permissions::default(),
+            convars: BTreeMap::new(),
+            replicated_convars: BTreeMap::new(),
         }
     }
 }

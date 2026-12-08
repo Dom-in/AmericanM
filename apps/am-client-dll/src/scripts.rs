@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use am_client_script::SharedStore;
 use am_client_script::{ClientScript, GameView, Output};
 use am_protocol::{ClientResource, Value};
 
@@ -31,6 +32,8 @@ pub type FileIndex = Arc<RwLock<HashMap<(String, String), [u8; 32]>>>;
 pub struct Host {
     cache: PathBuf,
     files: FileIndex,
+    /// The ConVars and state bags the server sent, read by every resource.
+    store: SharedStore,
     running: Vec<(String, ClientScript)>,
     /// Resources whose UI page is open.
     ui: HashSet<String>,
@@ -56,6 +59,7 @@ impl Host {
         Self {
             cache,
             files,
+            store: SharedStore::default(),
             running: Vec::new(),
             ui: HashSet::new(),
         }
@@ -90,7 +94,7 @@ impl Host {
         if r.scripts.is_empty() {
             return fx;
         }
-        let mut script = match ClientScript::new(&r.name) {
+        let mut script = match ClientScript::with_store(&r.name, self.store.clone()) {
             Ok(s) => s,
             Err(e) => {
                 fx.push(Effect::Log(format!("[{}] could not start: {e}", r.name)));
@@ -141,6 +145,33 @@ impl Host {
             fx.extend(map(res, s.server_event(name, args)));
         }
         fx
+    }
+
+    /// The replicated ConVars the server sent (all of them).
+    pub fn convars(&mut self, list: &[(String, String)]) {
+        self.store.lock().unwrap().replace_convars(list);
+    }
+
+    /// A state bag key the server set (nil: removed); runs the change
+    /// handlers.
+    pub fn state(&mut self, bag: &str, key: &str, value: Value) -> Vec<Effect> {
+        {
+            let mut st = self.store.lock().unwrap();
+            if let Err(e) = st.set(bag, key, value.clone()) {
+                return vec![Effect::Log(format!("state {bag}.{key}: {e}"))];
+            }
+            st.take_changes();
+        }
+        let mut fx = Vec::new();
+        for (res, s) in &mut self.running {
+            fx.extend(map(res, s.state_changed(bag, key, &value)));
+        }
+        fx
+    }
+
+    /// A player left: their bag goes.
+    pub fn player_left(&mut self, id: am_protocol::PlayerId) {
+        self.store.lock().unwrap().drop_bag(&format!("player:{id}"));
     }
 
     pub fn tick(&mut self, now: Instant, view: &GameView) -> Vec<Effect> {

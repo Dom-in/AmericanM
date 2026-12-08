@@ -284,3 +284,84 @@ async fn reconnecting_replaces_the_old_session() {
     .await;
     assert!(ended.is_ok(), "the old session was not closed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn convars_state_bags_and_timers_reach_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/rp/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/rp/s.lua",
+        r#"
+        GlobalState.round = GetConvarInt("start_round", 0)
+        AddEventHandler("playerJoining", function()
+            local id = source
+            SetTimeout(100, function()
+                Player(id).state:set("job", "taxi")
+            end)
+        end)
+        AddStateBagChangeHandler("job", nil, function(bag, key, value)
+            GlobalState.lastJob = bag .. "=" .. value
+        end)
+        "#,
+    );
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["rp".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    cfg.convars.insert("start_round".into(), "4".into());
+    cfg.replicated_convars
+        .insert("game_mode".into(), "race".into());
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let me = a.player_id;
+    let ServerMsg::Convars(list) = wait_for(&mut a, |m| matches!(m, ServerMsg::Convars(_))).await
+    else {
+        unreachable!()
+    };
+    // Server-only ConVars stay on the server.
+    assert_eq!(list, [("game_mode".to_string(), "race".to_string())]);
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        if let ServerMsg::StateBag { bag, key, value } =
+            wait_for(&mut a, |m| matches!(m, ServerMsg::StateBag { .. })).await
+        {
+            got.push((bag, key, decode_list(&value).unwrap().remove(0)));
+        }
+    }
+    assert_eq!(
+        got,
+        [
+            ("global".into(), "round".into(), Value::Int(4)),
+            (
+                format!("player:{me}"),
+                "job".into(),
+                Value::Str("taxi".into())
+            ),
+            (
+                "global".into(),
+                "lastJob".into(),
+                Value::Str(format!("player:{me}=taxi"))
+            ),
+        ]
+    );
+
+    h.inbound
+        .send(Inbound::Console("setr game_mode deathmatch".into()))
+        .unwrap();
+    let ServerMsg::Convars(list) = wait_for(&mut a, |m| matches!(m, ServerMsg::Convars(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(list, [("game_mode".to_string(), "deathmatch".to_string())]);
+}

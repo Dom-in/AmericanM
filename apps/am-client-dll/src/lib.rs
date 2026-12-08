@@ -552,6 +552,21 @@ fn session(
                     let _ = to_scripts.send(ToScripts::Stop(name));
                 }
                 ServerMsg::World(w) => world::set(w),
+                ServerMsg::Convars(list) => {
+                    let _ = to_scripts.send(ToScripts::Convars(list));
+                }
+                ServerMsg::StateBag { bag, key, value } => {
+                    match am_protocol::value::decode_list(&value).map(|mut v| v.pop()) {
+                        Ok(Some(value)) => {
+                            let _ = to_scripts.send(ToScripts::State { bag, key, value });
+                        }
+                        _ => log.line(&format!("state {bag}.{key}: bad value")),
+                    }
+                }
+                ServerMsg::PlayerLeft { id, reason } => {
+                    log.line(&format!("player {id} left: {reason}"));
+                    let _ = to_scripts.send(ToScripts::PlayerLeft(id));
+                }
                 ServerMsg::Kicked { reason } => {
                     log.line(&format!("kicked: {reason}"));
                     break;
@@ -570,6 +585,13 @@ enum ToScripts {
         name: String,
         args: Vec<am_protocol::Value>,
     },
+    Convars(Vec<(String, String)>),
+    State {
+        bag: String,
+        key: String,
+        value: am_protocol::Value,
+    },
+    PlayerLeft(am_protocol::PlayerId),
 }
 
 /// Ticks every resource's scripts about 100 times a second and carries out
@@ -595,6 +617,11 @@ fn script_loop(
                 Ok(ToScripts::Start(r)) => fx.extend(host.start(&r)),
                 Ok(ToScripts::Stop(name)) => fx.extend(host.stop(&name)),
                 Ok(ToScripts::Event { name, args }) => fx.extend(host.event(&name, &args)),
+                Ok(ToScripts::Convars(list)) => host.convars(&list),
+                Ok(ToScripts::State { bag, key, value }) => {
+                    fx.extend(host.state(&bag, &key, value))
+                }
+                Ok(ToScripts::PlayerLeft(id)) => host.player_left(id),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
