@@ -26,6 +26,8 @@ use am_protocol::{ClientMsg, ServerMsg};
 use scripts::Effect;
 
 #[cfg(windows)]
+mod anim;
+#[cfg(windows)]
 pub mod boot;
 pub mod game_state;
 #[cfg(windows)]

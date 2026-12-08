@@ -78,6 +78,18 @@ fn follow(shown: [f32; 3], t: &Target, age: f32, dt: f32) -> [f32; 3] {
     std::array::from_fn(|i| shown[i] + (goal[i] - shown[i]) * k)
 }
 
+/// After this long (s) without a state, a character stops walking.
+const STALE: f32 = 1.0;
+
+/// How fast (m/s, horizontal) a character's walk plays: its player's
+/// speed, or none once the states have stopped coming.
+fn walk_speed(t: &Target, age: f32) -> f32 {
+    if age > STALE {
+        return 0.0;
+    }
+    t.vel[0].hypot(t.vel[1])
+}
+
 struct State {
     /// Latest state of every remote player the server listed last.
     wanted: HashMap<u32, Target>,
@@ -294,28 +306,65 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
     with(|s| {
         // AMERICANM_TEST_PED=1: four stand-in remote players around the local
         // one (3 m north, east, south, west), to see characters with one game.
-        // AMERICANM_TEST_PED=walk: one stand-in walking a 4 m circle around
-        // where the local player first was, at 1.5 m/s.
-        if test_walk()
+        // AMERICANM_TEST_PED=walk: one stand-in walking a 4 m circle 7 m in
+        // front of where the local player first was, at 1.5 m/s.
+        // AMERICANM_TEST_PED=lead: one stand-in 3 m ahead of the local player,
+        // moving as it does (to see the walk from behind a walking player).
+        if let Some(mode) = test_moving()
             && let Some(r) =
                 crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
         {
-            static CENTRE: Mutex<Option<([f32; 3], std::time::Instant)>> = Mutex::new(None);
-            let (c, t0) = *CENTRE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert((r.pos, std::time::Instant::now()));
-            let (radius, speed) = (4.0f32, 1.5f32);
-            let a = t0.elapsed().as_secs_f32() * speed / radius;
-            let (sa, ca) = a.sin_cos();
-            s.wanted.insert(
-                TEST_ID,
-                Target {
-                    pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
-                    vel: [-speed * sa, speed * ca, 0.0],
-                    heading: a,
-                },
-            );
+            let now = std::time::Instant::now();
+            let target = match mode {
+                TestMode::Walk => {
+                    static CENTRE: Mutex<Option<([f32; 3], std::time::Instant)>> = Mutex::new(None);
+                    let (c, t0) = *CENTRE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(|| {
+                            // In front of the player (heading = atan2(-fwd.x, fwd.y)).
+                            let (sh, ch) = r.heading.sin_cos();
+                            ([r.pos[0] - sh * 7.0, r.pos[1] + ch * 7.0, r.pos[2]], now)
+                        });
+                    let (radius, speed) = (4.0f32, 1.5f32);
+                    let a = now.duration_since(t0).as_secs_f32() * speed / radius;
+                    let (sa, ca) = a.sin_cos();
+                    Target {
+                        pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
+                        vel: [-speed * sa, speed * ca, 0.0],
+                        heading: a,
+                    }
+                }
+                TestMode::Lead => {
+                    // The local player's velocity, from its positions 0.1 s+ apart.
+                    static LAST: Mutex<Option<Sample>> = Mutex::new(None);
+                    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                    let vel = match *last {
+                        Some((p, t, v)) => {
+                            let dt = now.duration_since(t).as_secs_f32();
+                            if dt >= 0.1 {
+                                std::array::from_fn(|i| {
+                                    if i < 2 { (r.pos[i] - p[i]) / dt } else { 0.0 }
+                                })
+                            } else {
+                                v
+                            }
+                        }
+                        None => [0.0; 3],
+                    };
+                    if last.is_none_or(|(_, t, _)| now.duration_since(t).as_secs_f32() >= 0.1) {
+                        *last = Some((r.pos, now, vel));
+                    }
+                    let (sh, ch) = r.heading.sin_cos();
+                    Target {
+                        pos: [r.pos[0] - sh * 3.0, r.pos[1] + ch * 3.0, r.pos[2]],
+                        vel,
+                        heading: r.heading,
+                    }
+                }
+            };
+            s.wanted.insert(TEST_ID, target);
+            s.received = now;
         }
         if test_ped()
             && let Some(r) =
@@ -402,6 +451,10 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     }
                     // SAFETY: a character we made, on the main thread.
                     unsafe { face(ped, t.heading) };
+                    // The game's own walk at the player's speed (standing once
+                    // its states stop coming).
+                    // SAFETY: as above.
+                    unsafe { crate::anim::walk(ped, walk_speed(&t, age)) };
                 }
                 // Not before the world around the player has streamed in,
                 // not out of it, and not past the tries.
@@ -481,8 +534,22 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
 /// The first stand-in player's id (counting down; no server gives these out).
 const TEST_ID: u32 = u32::MAX;
 
-fn test_walk() -> bool {
-    std::env::var_os("AMERICANM_TEST_PED").is_some_and(|v| v == "walk")
+/// A position, when it was read, and the velocity worked out then.
+type Sample = ([f32; 3], std::time::Instant, [f32; 3]);
+
+#[derive(Clone, Copy)]
+enum TestMode {
+    Walk,
+    Lead,
+}
+
+/// The moving stand-in asked for (AMERICANM_TEST_PED=walk or lead), if any.
+fn test_moving() -> Option<TestMode> {
+    match std::env::var("AMERICANM_TEST_PED").as_deref() {
+        Ok("walk") => Some(TestMode::Walk),
+        Ok("lead") => Some(TestMode::Lead),
+        _ => None,
+    }
 }
 
 fn test_ped() -> bool {
