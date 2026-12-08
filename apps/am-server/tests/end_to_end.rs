@@ -399,6 +399,8 @@ async fn entities_owners_scope_and_buckets() {
         RegisterCommand("del", function(src)
             SendChatMessage(src, "deleted " .. tostring(DeleteEntity(CAR)) .. " " .. #GetAllVehicles())
         end)
+        AddEventHandler("entityCreated", function(id) SendChatMessage(-1, "created " .. id) end)
+        AddEventHandler("entityRemoved", function(id) SendChatMessage(-1, "removed " .. id) end)
         "#,
     );
     let cfg = ServerConfig {
@@ -433,6 +435,11 @@ async fn entities_owners_scope_and_buckets() {
         format!("car 1 2 {:08x}", am_protocol::joaat("adder")),
         "{said}"
     );
+    wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::Chat { text, .. } if text == "created 1"),
+    )
+    .await;
 
     // Both see it; Alice, the nearest, owns it.
     let alice = a.player_id;
@@ -503,5 +510,10 @@ async fn entities_owners_scope_and_buckets() {
         .await
         .unwrap();
     assert_eq!(text(wait_for(&mut a, chat).await), "deleted true 0");
+    wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::Chat { text, .. } if text == "removed 1"),
+    )
+    .await;
     wait_for(&mut a, |m| matches!(m, ServerMsg::EntityRemoved { id: 1 })).await;
 }

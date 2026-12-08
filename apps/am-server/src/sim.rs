@@ -92,6 +92,8 @@ pub struct Sim {
     /// Networked entities (vehicles, peds, objects) and routing buckets,
     /// shared with the scripts.
     hub: SharedHub,
+    /// The entities scripts were last told about (entityCreated/Removed).
+    entity_ids: BTreeSet<am_protocol::EntityId>,
 }
 
 fn split_command(line: &str) -> (String, Vec<String>) {
@@ -157,6 +159,7 @@ impl Sim {
             quit: false,
             store,
             hub: SharedHub::default(),
+            entity_ids: BTreeSet::new(),
         })
     }
 
@@ -497,6 +500,7 @@ impl Sim {
         if self.world_sent.elapsed() >= WORLD_RESEND {
             self.send_world();
         }
+        self.entity_events();
         self.sync_entities();
         if self.players.len() < 2 {
             return;
@@ -535,6 +539,34 @@ impl Sim {
 
     fn hub(&self) -> std::sync::MutexGuard<'_, entities::Hub> {
         self.hub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `entityCreated(id)` and `entityRemoved(id)` for what scripts made or
+    /// deleted (or the registry orphaned) since the last tick.
+    fn entity_events(&mut self) {
+        let now: BTreeSet<_> = self.hub().registry.iter().map(|(id, _)| id).collect();
+        if now == self.entity_ids {
+            return;
+        }
+        let old = std::mem::replace(&mut self.entity_ids, now);
+        let created: Vec<_> = self.entity_ids.difference(&old).copied().collect();
+        let removed: Vec<_> = old.difference(&self.entity_ids).copied().collect();
+        for id in created {
+            self.emit(
+                "entityCreated",
+                None,
+                vec![Value::Int(i64::from(id))],
+                false,
+            );
+        }
+        for id in removed {
+            self.emit(
+                "entityRemoved",
+                None,
+                vec![Value::Int(i64::from(id))],
+                false,
+            );
+        }
     }
 
     /// Owners, scope and entity states, once a tick: ownership goes to a

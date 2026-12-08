@@ -1,3 +1,4 @@
+| `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
 
 ### Entities and routing buckets
 
