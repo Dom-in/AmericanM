@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>carhud</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="hud" class="hidden" aria-hidden="true">
+    <svg class="gauge" viewBox="0 0 200 200">
+      <path class="track" d="M 34 150 A 80 80 0 1 1 166 150" />
+      <path id="arc" class="value" d="M 34 150 A 80 80 0 1 1 166 150" />
+    </svg>
+    <div class="readout">
+      <div id="speed" class="speed">0</div>
+      <div id="units" class="units">km/h</div>
+    </div>
+    <div class="footer">
+      <span id="dir" class="dir">N</span>
+      <span id="deg" class="deg">0°</span>
+      <span id="seat" class="seat">driver</span>
+    </div>
+  </div>
+  <script src="hud.js"></script>
+</body>
+</html>

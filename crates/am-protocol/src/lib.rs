@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -102,6 +102,10 @@ pub struct ClientResource {
     pub name: String,
     pub version: String,
     pub files: Vec<ResourceFile>,
+    /// Scripts to run on the client, in order (paths among `files`).
+    pub scripts: Vec<String>,
+    /// The HTML page shown over the game, if any (a path among `files`).
+    pub ui_page: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

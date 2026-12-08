@@ -87,7 +87,7 @@ pub struct Session {
     // Kept so the socket lives as long as the session.
     _endpoint: Endpoint,
     pub conn: Connection,
-    send: SendStream,
+    send: std::sync::Arc<tokio::sync::Mutex<SendStream>>,
     recv: RecvStream,
     pub connected: Connected,
     pub player_id: PlayerId,
@@ -137,7 +137,7 @@ pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
             } => Ok(Session {
                 _endpoint: endpoint,
                 conn,
-                send,
+                send: std::sync::Arc::new(tokio::sync::Mutex::new(send)),
                 recv,
                 connected,
                 player_id,
@@ -151,6 +151,20 @@ pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
         }
     })
     .await
+}
+
+/// Sends control messages (chat, commands, events) from any task while the
+/// session reads; cheap to clone. Messages from all clones keep their order
+/// per sender.
+#[derive(Clone)]
+pub struct ControlSender {
+    send: std::sync::Arc<tokio::sync::Mutex<SendStream>>,
+}
+
+impl ControlSender {
+    pub async fn send(&self, msg: &ClientMsg) -> Result<()> {
+        Ok(write_frame(&mut *self.send.lock().await, msg).await?)
+    }
 }
 
 /// Sends this player's state as datagrams; cheap to clone, usable from any
@@ -186,7 +200,7 @@ impl StateSender {
 
 impl Session {
     pub async fn send(&mut self, msg: &ClientMsg) -> Result<()> {
-        Ok(write_frame(&mut self.send, msg).await?)
+        Ok(write_frame(&mut *self.send.lock().await, msg).await?)
     }
 
     /// The next control message; `None` once the server ends the session.
@@ -204,6 +218,13 @@ impl Session {
         StateSender {
             conn: self.conn.clone(),
             seq: self.seq.clone(),
+        }
+    }
+
+    /// A handle for sending control messages while this session reads them.
+    pub fn control_sender(&self) -> ControlSender {
+        ControlSender {
+            send: self.send.clone(),
         }
     }
 

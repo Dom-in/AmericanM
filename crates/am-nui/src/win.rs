@@ -1,0 +1,191 @@
+//! The overlay window and its pages (Windows, WebView2).
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use tao::event::Event;
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::run_return::EventLoopExtRunReturn;
+use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::WindowBuilder;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsIconic,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW,
+    SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
+use wry::http::{Response, StatusCode, header::CONTENT_TYPE};
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
+
+use crate::{Command, Files, Target, message_script, mime, split_request};
+
+/// How often the window follows the game.
+const FOLLOW: Duration = Duration::from_millis(100);
+
+/// Handle to the overlay thread.
+#[derive(Clone)]
+pub struct Nui {
+    proxy: EventLoopProxy<Command>,
+}
+
+impl Nui {
+    /// False once the overlay thread has ended.
+    pub fn send(&self, c: Command) -> bool {
+        self.proxy.send_event(c).is_ok()
+    }
+}
+
+/// Starts the overlay thread. `data_dir` holds WebView2's profile (cache,
+/// local storage). Returns once the window exists, or with the reason it
+/// could not be made (for example, no WebView2 runtime).
+pub fn start(data_dir: PathBuf, files: Files, target: Target) -> Result<Nui, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("americanm-nui".into())
+        .spawn(move || run(data_dir, files, target, tx))
+        .map_err(|e| e.to_string())?;
+    rx.recv().map_err(|_| "the UI thread ended".to_owned())?
+}
+
+fn client_rect(hwnd: isize) -> Option<(i32, i32, u32, u32)> {
+    let h = HWND(hwnd as *mut _);
+    let mut r = RECT::default();
+    let mut p = POINT::default();
+    // SAFETY: plain queries on a window handle; a stale handle just fails.
+    unsafe {
+        if IsIconic(h).as_bool() || GetClientRect(h, &mut r).is_err() || !ClientToScreen(h, &mut p).as_bool() {
+            return None;
+        }
+    }
+    let (w, ht) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+    (w > 0 && ht > 0).then_some((p.x, p.y, w, ht))
+}
+
+fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::Sender<Result<Nui, String>>) {
+    let mut event_loop = EventLoopBuilder::<Command>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let window = match WindowBuilder::new()
+        .with_title("AmericanM UI")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top(true)
+        .with_visible(false)
+        .with_focused(false)
+        .with_skip_taskbar(true)
+        .with_undecorated_shadow(false)
+        .with_inner_size(tao::dpi::PhysicalSize::new(800, 600))
+        .build(&event_loop)
+    {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = ready.send(Err(format!("window: {e}")));
+            return;
+        }
+    };
+    let hwnd = HWND(window.hwnd() as *mut _);
+    // Never activated, invisible to the mouse, not in Alt+Tab.
+    // SAFETY: our own window's extended style.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | add);
+    }
+    let _ = window.set_ignore_cursor_events(true);
+    let mut context = WebContext::new(Some(data_dir));
+    let _ = ready.send(Ok(Nui {
+        proxy: event_loop.create_proxy(),
+    }));
+
+    let mut pages: HashMap<String, WebView> = HashMap::new();
+    let mut size = PhysicalSize::new(800u32, 600u32);
+    let mut shown = false;
+    let mut last_follow = Instant::now() - FOLLOW;
+    // Debug aid: show whenever the target is visible, even behind other
+    // windows (for checking a page without taking the focus).
+    let always = std::env::var_os("AMERICANM_NUI_ALWAYS").is_some_and(|v| v == "1");
+    let full = |s: PhysicalSize<u32>| Rect {
+        position: PhysicalPosition::new(0, 0).into(),
+        size: s.into(),
+    };
+
+    event_loop.run_return(|event, _, flow| {
+        *flow = ControlFlow::WaitUntil(Instant::now() + FOLLOW);
+        match event {
+            Event::UserEvent(Command::Open { resource, path }) => {
+                pages.remove(&resource);
+                let files = files.clone();
+                let url = format!("http://nui.localhost/{resource}/{path}");
+                let built = WebViewBuilder::new_with_web_context(&mut context)
+                    .with_transparent(true)
+                    .with_bounds(full(size))
+                    .with_custom_protocol("nui".into(), move |_, req| {
+                        let found = split_request(req.uri().path())
+                            .and_then(|(r, p)| files(&r, &p).map(|b| (b, mime(&p))));
+                        match found {
+                            Some((bytes, ty)) => Response::builder()
+                                .header(CONTENT_TYPE, ty)
+                                .body(Cow::Owned(bytes)),
+                            None => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Cow::Borrowed(&b""[..])),
+                        }
+                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+                    })
+                    .with_url(url)
+                    .build_as_child(&window);
+                if let Ok(w) = built {
+                    pages.insert(resource, w);
+                }
+            }
+            Event::UserEvent(Command::Message { resource, json }) => {
+                if let Some(w) = pages.get(&resource) {
+                    let _ = w.evaluate_script(&message_script(&json));
+                }
+            }
+            Event::UserEvent(Command::Close { resource }) => {
+                pages.remove(&resource);
+            }
+            _ => {}
+        }
+        if last_follow.elapsed() < FOLLOW {
+            return;
+        }
+        last_follow = Instant::now();
+        // Follow the game: same client rectangle, shown only while the game
+        // (or this window) is in front and there is a page to show.
+        // SAFETY: window queries and positioning without activation.
+        let fg = unsafe { GetForegroundWindow() };
+        let game = target();
+        let place = game
+            .filter(|&g| !pages.is_empty() && (always || fg.0 as isize == g || fg == hwnd))
+            .and_then(client_rect);
+        match place {
+            Some((x, y, w, h)) => {
+                if size != PhysicalSize::new(w, h) {
+                    size = PhysicalSize::new(w, h);
+                    for p in pages.values() {
+                        let _ = p.set_bounds(full(size));
+                    }
+                }
+                // SAFETY: as above.
+                unsafe {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                shown = true;
+            }
+            None if shown => {
+                // SAFETY: as above.
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+                }
+                shown = false;
+            }
+            None => {}
+        }
+    });
+}

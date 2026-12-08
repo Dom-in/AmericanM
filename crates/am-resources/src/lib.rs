@@ -52,6 +52,10 @@ pub struct Side {
     /// Non-script files (UI pages, data) shipped with the side.
     #[serde(default)]
     pub files: Vec<String>,
+    /// Client only: the HTML page shown over the game (must also be in
+    /// `files`, with everything it loads).
+    #[serde(default)]
+    pub ui_page: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -159,6 +163,15 @@ impl Resource {
                 }
             }
         }
+        if manifest.server.ui_page.is_some() || manifest.shared.ui_page.is_some() {
+            return Err(invalid("ui_page belongs in [client]".into()));
+        }
+        if let Some(page) = &manifest.client.ui_page
+            && !manifest.client.files.contains(page)
+            && !manifest.shared.files.contains(page)
+        {
+            return Err(invalid(format!("ui_page {page} must also be listed in files")));
+        }
         Ok(Self {
             name,
             dir: dir.to_owned(),
@@ -203,6 +216,14 @@ impl Resource {
             name: self.name.clone(),
             version: m.version.clone(),
             files,
+            scripts: m
+                .shared
+                .scripts
+                .iter()
+                .chain(&m.client.scripts)
+                .map(|s| s.replace('\\', "/"))
+                .collect(),
+            ui_page: m.client.ui_page.as_ref().map(|p| p.replace('\\', "/")),
         })
     }
 }

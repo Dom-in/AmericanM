@@ -1,0 +1,130 @@
+//! Resource UI pages over the game, FiveM's "NUI" idea.
+//!
+//! One window on its own thread: transparent, without a frame, always on
+//! top, invisible to the mouse and never activated, so the game keeps the
+//! keyboard and mouse. It holds one transparent WebView2 page per resource
+//! (`wry`, the system's Edge runtime; no bundled browser) and follows the
+//! game window's client area, shown only while the game is in front.
+//!
+//! Pages load from `nui://<resource>/<path>` (served by the host's
+//! [`Files`] callback, never from disk paths or the network), and receive
+//! messages as `window` `message` events with the JSON as `event.data`:
+//!
+//! ```js
+//! window.addEventListener("message", (e) => console.log(e.data.kmh));
+//! ```
+
+/// A resource file's bytes: `(resource, path)`, or `None`.
+pub type Files = std::sync::Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
+/// The window to follow (its `HWND`), or `None` while it does not exist.
+pub type Target = std::sync::Arc<dyn Fn() -> Option<isize> + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Shows the page `path` of `resource` (replacing any page it had).
+    Open { resource: String, path: String },
+    /// Delivers one JSON message to the resource's page.
+    Message { resource: String, json: String },
+    Close { resource: String },
+}
+
+/// The script delivered to a page for a message.
+pub fn message_script(json: &str) -> String {
+    format!("window.dispatchEvent(new MessageEvent('message',{{data:{json}}}));")
+}
+
+/// Content type by file extension.
+pub fn mime(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "ogg" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `/<resource>/<path>` of a request URL path, decoded; `None` for anything
+/// that tries to leave the resource.
+pub fn split_request(url_path: &str) -> Option<(String, String)> {
+    let decoded = percent_decode(url_path.trim_start_matches('/'))?;
+    let (res, path) = decoded.split_once('/')?;
+    let ok = !res.is_empty()
+        && !path.is_empty()
+        && !path.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+        && !path.contains('\\')
+        && !path.contains(':');
+    ok.then(|| (res.to_owned(), path.to_owned()))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::{Nui, start};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_stay_inside_the_resource() {
+        assert_eq!(
+            split_request("/carhud/html/index.html"),
+            Some(("carhud".into(), "html/index.html".into()))
+        );
+        assert_eq!(
+            split_request("/carhud/html/my%20file.css"),
+            Some(("carhud".into(), "html/my file.css".into()))
+        );
+        for bad in [
+            "/carhud/../other/x.html",
+            "/carhud/%2e%2e/x",
+            "/carhud/a//b",
+            "/carhud/",
+            "/carhud",
+            "/carhud/C:/x",
+            "/carhud/a\\b",
+            "/carhud/%zz",
+        ] {
+            assert_eq!(split_request(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn messages_and_types() {
+        assert_eq!(
+            message_script(r#"{"kmh":90}"#),
+            r#"window.dispatchEvent(new MessageEvent('message',{data:{"kmh":90}}));"#
+        );
+        assert_eq!(mime("a/b.CSS"), "text/css; charset=utf-8");
+        assert_eq!(mime("x"), "application/octet-stream");
+    }
+}

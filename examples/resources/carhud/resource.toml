@@ -1,0 +1,11 @@
+version = "1.0.0"
+description = "A basic vehicle HUD: speed, heading and seat, drawn in HTML and CSS"
+author = "AmericanM"
+
+[client]
+scripts = ["client.lua"]
+files = ["html/index.html", "html/style.css", "html/hud.js"]
+ui_page = "html/index.html"
+
+[server]
+scripts = ["server.lua"]
