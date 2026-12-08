@@ -438,6 +438,15 @@ fn native_log() {
                 c.argc,
                 args.join(" ")
             );
+            if let Some(r) = c.ret {
+                let _ = writeln!(f, "\t-> {r:x}");
+            }
+            for (i, b) in &c.derefs {
+                for (row, chunk) in b.chunks(16).enumerate() {
+                    let hex: Vec<String> = chunk.iter().map(|x| format!("{x:02x}")).collect();
+                    let _ = writeln!(f, "\t*{i}+{:02x}: {}", row * 16, hex.join(" "));
+                }
+            }
         }
     }
 }
@@ -524,6 +533,22 @@ pub fn run() {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let watch: Vec<usize> = std::env::var("AMERICANM_NATIVE_WATCH")
+                            .map(|s| {
+                                s.split(',')
+                                    .filter_map(|r| {
+                                        let r = r.trim();
+                                        usize::from_str_radix(r.strip_prefix("0x").unwrap_or(r), 16)
+                                            .ok()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let watching = !watch.is_empty();
+                        if watching {
+                            log.line(&format!("native experiment: watching {watch:x?}"));
+                            let _ = natives::WATCH.set(watch);
+                        }
                         if !skip.is_empty() {
                             log.line(&format!(
                                 "native experiment: {} handlers skipped",
@@ -551,7 +576,7 @@ pub fn run() {
                                                 native_experiment(base, &build, &spec, &mut l)
                                             });
                                     }
-                                    if record {
+                                    if record || watching {
                                         log.line("native calls logged to logs/natives.log");
                                         let _ = std::thread::Builder::new()
                                             .name("americanm-natives".into())
