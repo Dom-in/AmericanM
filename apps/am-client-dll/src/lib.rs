@@ -34,6 +34,8 @@ mod debug;
 pub mod game_state;
 #[cfg(windows)]
 pub mod hook;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod interp;
 #[cfg(windows)]
 mod loading;
 #[cfg(windows)]
