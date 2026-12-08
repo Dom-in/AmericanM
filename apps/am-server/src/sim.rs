@@ -192,6 +192,18 @@ impl Sim {
 
     // ----- players -----
 
+    /// `name`, or `name (2)`, `name (3)`, ... if it is in use.
+    fn free_name(&self, name: String) -> String {
+        let taken = |n: &str| self.players.values().any(|p| p.name.eq_ignore_ascii_case(n));
+        if !taken(&name) {
+            return name;
+        }
+        (2..)
+            .map(|i| format!("{name} ({i})"))
+            .find(|n| !taken(n))
+            .unwrap_or(name)
+    }
+
     fn join(
         &mut self,
         name: String,
@@ -209,13 +221,10 @@ impl Sim {
         if self.players.values().any(|p| p.principal == principal) {
             return Err("already connected".into());
         }
-        if self
-            .players
-            .values()
-            .any(|p| p.name.eq_ignore_ascii_case(&name))
-        {
-            return Err("that name is in use".into());
-        }
+        // Names are labels (players are told apart by their keys): a name
+        // already in use gets a number, as two players on one PC with the
+        // same launcher settings would otherwise be refused.
+        let name = self.free_name(name);
         let id = self.next_id;
         self.next_id += 1;
         let summary = PlayerSummary {

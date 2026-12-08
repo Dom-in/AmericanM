@@ -570,8 +570,18 @@ fn launch(
         // AMERICANM_SESSION, so nothing needs removing.
     } else if dll.is_file() {
         std::fs::create_dir_all(&mods)?;
-        std::fs::copy(&dll, mods.join(CLIENT_DLL))
-            .with_context(|| format!("copying the client into {}", mods.display()))?;
+        let dest = mods.join(CLIENT_DLL);
+        // A game already running (a second player on this PC) holds the
+        // copy open; an identical one is left as it is.
+        let same = std::fs::read(&dest).ok() == Some(std::fs::read(&dll)?);
+        if !same {
+            std::fs::copy(&dll, &dest).with_context(|| {
+                format!(
+                    "copying the client into {} (is another game still running an older client?)",
+                    mods.display()
+                )
+            })?;
+        }
     } else {
         println!(
             "warning: {CLIENT_DLL} not found beside the launcher; starting without the AmericanM client"

@@ -112,12 +112,16 @@ async fn players_events_commands_resources_and_state() {
     )
     .await;
 
-    // Duplicate name is refused.
-    assert!(
-        join(&opts(&h, "alice"), &Identity::generate())
-            .await
-            .is_err()
-    );
+    // A name in use gets a number instead of a refusal.
+    let dup = join(&opts(&h, "alice"), &Identity::generate())
+        .await
+        .unwrap();
+    wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::PlayerJoined(p) if p.name == "alice (2)"),
+    )
+    .await;
+    drop(dup);
 
     // A registered net event round trip through Lua.
     a.send(&ClientMsg::Event {
