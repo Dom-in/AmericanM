@@ -611,14 +611,18 @@ impl Sim {
         }
     }
 
-    /// Resumes every resource's threads and timers that are due, then
-    /// carries out what they asked for.
+    /// Saves changed KVP, resumes every resource's threads and timers
+    /// that are due, then carries out what they asked for.
     fn run_threads(&mut self) {
         let now = Instant::now();
         let world = self.world();
         let mut actions = Vec::new();
         for r in &self.order {
             let res = &self.running[r];
+            // What the last tick's calls saved (writes only when changed).
+            if let Err(e) = res.lua.flush_kvp() {
+                warn!(resource = %r, "KVP not saved: {e}");
+            }
             if res.lua.threads() == 0 {
                 continue;
             }
@@ -801,6 +805,13 @@ impl Sim {
             .ok_or_else(|| format!("no resource named {name}"))?
             .clone();
         let lua = LuaResource::with_store(name, self.store.clone()).map_err(|e| e.to_string())?;
+        lua.open_kvp(
+            self.dir
+                .join("data")
+                .join("kvp")
+                .join(format!("{name}.json")),
+        )
+        .map_err(|e| e.to_string())?;
         lua.set_world(self.world());
         let mut actions = Vec::new();
         for script in res.server_scripts() {
@@ -869,7 +880,11 @@ impl Sim {
 
     fn stop_one(&mut self, name: &str) {
         self.emit("onResourceStop", None, vec![Value::Str(name.into())], false);
-        self.running.remove(name);
+        if let Some(r) = self.running.remove(name)
+            && let Err(e) = r.lua.flush_kvp()
+        {
+            warn!(resource = name, "KVP not saved: {e}");
+        }
         self.order.retain(|n| n != name);
         self.rebuild_files();
         self.broadcast(&ServerMsg::ResourceStopped { name: name.into() }, None);

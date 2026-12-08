@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod kvp;
 pub mod sched;
 pub mod store;
 
@@ -103,6 +104,8 @@ pub struct LuaResource {
     lua: Lua,
     shared: Arc<Shared>,
     threads: Mutex<sched::Scheduler>,
+    /// The resource's saved keys and values.
+    kvp: Arc<Mutex<kvp::Kvp>>,
     /// The state bag change handlers' entry point.
     state_handlers: RegistryKey,
 }
@@ -152,10 +155,13 @@ impl LuaResource {
         }
         let threads = Mutex::new(sched::Scheduler::install(&lua)?);
         let state_handlers = store::install(&lua, store, true)?;
+        let kvp: Arc<Mutex<kvp::Kvp>> = Arc::default();
+        install_kvp(&lua, &kvp)?;
         let r = Self {
             lua,
             shared,
             threads,
+            kvp,
             state_handlers,
         };
         r.install_api()?;
@@ -486,6 +492,17 @@ impl LuaResource {
         (self.take_actions(), errors)
     }
 
+    /// Backs the resource's KVP with `path` (loading what is there).
+    pub fn open_kvp(&self, path: std::path::PathBuf) -> Result<()> {
+        *self.kvp.lock().unwrap() = kvp::Kvp::open(path).map_err(Error::Value)?;
+        Ok(())
+    }
+
+    /// Saves the resource's KVP if it changed.
+    pub fn flush_kvp(&self) -> Result<()> {
+        self.kvp.lock().unwrap().flush().map_err(Error::Value)
+    }
+
     /// Runs this resource's state bag change handlers for one change.
     pub fn state_changed(
         &self,
@@ -520,6 +537,108 @@ impl Shared {
     fn player(&self, id: PlayerId) -> Option<PlayerView> {
         self.world().players.iter().find(|p| p.id == id).cloned()
     }
+}
+
+/// `SetResourceKvp(Int|Float)`, `GetResourceKvp(String|Int|Float)`,
+/// `DeleteResourceKvp`, `GetResourceKvpKeys(prefix)` and FiveM's
+/// `StartFindKvp` / `FindKvp` / `EndFindKvp`.
+fn install_kvp(lua: &Lua, store: &Arc<Mutex<kvp::Kvp>>) -> mlua::Result<()> {
+    use kvp::KvpValue;
+    let g = lua.globals();
+    let err = mlua::Error::RuntimeError;
+    let k = store.clone();
+    g.set(
+        "SetResourceKvp",
+        lua.create_function(move |_, (key, v): (String, String)| {
+            k.lock().unwrap().set(&key, KvpValue::Str(v)).map_err(err)
+        })?,
+    )?;
+    let k = store.clone();
+    g.set(
+        "SetResourceKvpInt",
+        lua.create_function(move |_, (key, v): (String, i64)| {
+            k.lock().unwrap().set(&key, KvpValue::Int(v)).map_err(err)
+        })?,
+    )?;
+    let k = store.clone();
+    g.set(
+        "SetResourceKvpFloat",
+        lua.create_function(move |_, (key, v): (String, f64)| {
+            k.lock().unwrap().set(&key, KvpValue::Float(v)).map_err(err)
+        })?,
+    )?;
+    let k = store.clone();
+    g.set(
+        "GetResourceKvpString",
+        lua.create_function(move |_, key: String| {
+            Ok(match k.lock().unwrap().get(&key) {
+                Some(KvpValue::Str(s)) => Some(s.clone()),
+                Some(KvpValue::Int(i)) => Some(i.to_string()),
+                Some(KvpValue::Float(f)) => Some(f.to_string()),
+                None => None,
+            })
+        })?,
+    )?;
+    let k = store.clone();
+    g.set(
+        "GetResourceKvpInt",
+        lua.create_function(move |_, key: String| {
+            Ok(match k.lock().unwrap().get(&key) {
+                Some(KvpValue::Int(i)) => *i,
+                Some(KvpValue::Float(f)) => *f as i64,
+                Some(KvpValue::Str(s)) => s.trim().parse().unwrap_or(0),
+                None => 0,
+            })
+        })?,
+    )?;
+    let k = store.clone();
+    g.set(
+        "GetResourceKvpFloat",
+        lua.create_function(move |_, key: String| {
+            Ok(match k.lock().unwrap().get(&key) {
+                Some(KvpValue::Float(f)) => *f,
+                Some(KvpValue::Int(i)) => *i as f64,
+                Some(KvpValue::Str(s)) => s.trim().parse().unwrap_or(0.0),
+                None => 0.0,
+            })
+        })?,
+    )?;
+    let k = store.clone();
+    g.set(
+        "DeleteResourceKvp",
+        lua.create_function(move |_, key: String| {
+            k.lock().unwrap().delete(&key);
+            Ok(())
+        })?,
+    )?;
+    let k = store.clone();
+    g.set(
+        "GetResourceKvpKeys",
+        lua.create_function(move |_, prefix: Option<String>| {
+            Ok(k.lock().unwrap().keys(prefix.as_deref().unwrap_or("")))
+        })?,
+    )?;
+    lua.load(
+        r#"
+        local keys, handles, last = GetResourceKvpKeys, {}, 0
+        function StartFindKvp(prefix)
+            last = last + 1
+            handles[last] = { list = keys(prefix), at = 0 }
+            return last
+        end
+        function FindKvp(handle)
+            local h = handles[handle]
+            if not h then return nil end
+            h.at = h.at + 1
+            return h.list[h.at]
+        end
+        function EndFindKvp(handle)
+            handles[handle] = nil
+        end
+        "#,
+    )
+    .set_name("=kvp")
+    .exec()
 }
 
 fn target_of(t: i64) -> mlua::Result<Target> {
@@ -718,6 +837,49 @@ mod tests {
         }
         let seen: Vec<String> = b.lua.load("return seen").eval().unwrap();
         assert_eq!(seen, ["global.round=3"]);
+    }
+
+    #[test]
+    fn kvp_is_saved_and_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data/kvp/bank.json");
+        let r = LuaResource::new("bank").unwrap();
+        r.open_kvp(path.clone()).unwrap();
+        r.exec(
+            "s.lua",
+            r#"SetResourceKvpInt("cash:alice", 250)
+               SetResourceKvpInt("cash:bob", 10)
+               SetResourceKvpFloat("rate", 1.5)
+               SetResourceKvp("motd", "hello")
+               DeleteResourceKvp("cash:bob")"#,
+        )
+        .unwrap();
+        r.flush_kvp().unwrap();
+
+        let r = LuaResource::new("bank").unwrap();
+        r.open_kvp(path).unwrap();
+        let out = r
+            .exec(
+                "s.lua",
+                r#"local h, found = StartFindKvp("cash:"), {}
+                   while true do
+                       local k = FindKvp(h)
+                       if not k then break end
+                       found[#found + 1] = k
+                   end
+                   EndFindKvp(h)
+                   print(table.concat(found, ","), GetResourceKvpInt("cash:alice"),
+                         GetResourceKvpFloat("rate"), GetResourceKvpString("motd"),
+                         GetResourceKvpString("none"))"#,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            [Action::Log {
+                resource: "bank".into(),
+                text: "cash:alice\t250\t1.5\thello\tnil".into()
+            }]
+        );
     }
 
     #[test]
