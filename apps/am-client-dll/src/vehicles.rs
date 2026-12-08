@@ -202,3 +202,84 @@ pub fn test_tick(
         live(image).len()
     ));
 }
+
+/// The title's spawn calls the create-from-description path here with the
+/// description in rcx (`AMERICANM_VEHICLE_DUMP=1`: the first ones are saved
+/// to logs/vehicle-desc-N.bin, to see what a real description holds).
+const SPAWN_CALL_SITE: usize = 0x00c2_fa66;
+const SPAWN_CALL_TARGET: usize = 0x0236_3cb0;
+const DESC_LEN: usize = 0x700;
+static DUMPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn spawn_spy(desc: usize) -> usize {
+    let image = IMAGE.load(Ordering::Acquire);
+    let n = DUMPS.fetch_add(1, Ordering::Relaxed);
+    if n < 8
+        && let Some(home) = std::env::var_os("AMERICANM_HOME")
+    {
+        let mut b = vec![0u8; DESC_LEN];
+        if am_memscan::SelfProcess.read(desc, &mut b) {
+            let _ = std::fs::write(
+                std::path::Path::new(&home)
+                    .join("logs")
+                    .join(format!("vehicle-desc-{n}.bin")),
+                &b,
+            );
+        }
+    }
+    // SAFETY: the call the title was making, with its own argument.
+    let made = unsafe {
+        let original: extern "C" fn(usize) -> usize =
+            std::mem::transmute(image + SPAWN_CALL_TARGET);
+        original(desc)
+    };
+    if n == 20 && std::env::var_os("AMERICANM_VEHICLE_CLONE").is_some() {
+        clone_at_spawn(image, desc);
+    }
+    made
+}
+
+/// Installs the description dump when asked for. At start, before the
+/// title runs its code.
+pub fn install_dump(image: usize) -> Option<String> {
+    std::env::var_os("AMERICANM_VEHICLE_DUMP")?;
+    IMAGE.store(image, Ordering::Release);
+    // SAFETY: this build's call site, patched before the title runs it.
+    Some(
+        match unsafe {
+            crate::hook::redirect_call(
+                image + SPAWN_CALL_SITE,
+                image + SPAWN_CALL_TARGET,
+                spawn_spy as *const () as usize,
+            )
+        } {
+            Ok(()) => "vehicle descriptions are saved as vehicles spawn".into(),
+            Err(e) => format!("vehicle description dump off: {e:?}"),
+        },
+    )
+}
+
+/// A second vehicle from the title's own description (its pointers are
+/// valid during the call), moved next to the spawn point.
+fn clone_at_spawn(image: usize, desc: usize) {
+    let [x, y, z] = [-1816.5f32, -2000.5, 5.0];
+    let pos_at = desc + 0x680;
+    // SAFETY: the title's description, valid during its spawn call; its
+    // position is put back before the title goes on with it.
+    unsafe {
+        let before = (pos_at as *const [f32; 4]).read_unaligned();
+        (pos_at as *mut [f32; 4]).write_unaligned([x, y, z, before[3]]);
+        let create: extern "C" fn(usize) -> usize = std::mem::transmute(image + SPAWN_CALL_TARGET);
+        let veh = create(desc);
+        note(format!("vehicle clone: made {veh:#x} at ({x}, {y}, {z})"));
+        let scene = read::<usize>(image + SCENE).unwrap_or(0);
+        if veh != 0 && scene != 0 {
+            let finish: extern "C" fn(usize, usize, usize, u32) =
+                std::mem::transmute(image + FINISH);
+            finish(scene, veh, desc, u32::MAX);
+            note("vehicle clone: finished".into());
+        }
+        (pos_at as *mut [f32; 4]).write_unaligned(before);
+    }
+}

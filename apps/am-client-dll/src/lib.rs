@@ -589,6 +589,9 @@ pub fn run() {
                         // script thread.
                         {
                             let n = force.len();
+                            if let Some(line) = vehicles::install_dump(base) {
+                                log.line(&line);
+                            }
                             match natives::install(base, record, firsts_only, force) {
                                 Ok(()) => {
                                     if n > 0 {
