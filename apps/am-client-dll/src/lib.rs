@@ -281,6 +281,80 @@ fn hud_dump(home: PathBuf, base: usize) {
     }
 }
 
+/// Reverse-engineering aid (`AMERICANM_NATIVE_CALL`, see
+/// [`natives::parse_calls`]): our own native calls, made on a script thread
+/// 20 s after the world is ready, each result logged.
+#[cfg(windows)]
+fn native_experiment(base: usize, build: &str, spec: &str, log: &mut Log) {
+    let calls = natives::parse_calls(spec);
+    if calls.is_empty() {
+        log.line("native call experiment: nothing to call (bad AMERICANM_NATIVE_CALL)");
+        return;
+    }
+    while !loading::is_ready() {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_secs(20));
+    let pos = player::layout_for(build)
+        .and_then(|l| player::read(&am_memscan::SelfProcess, base, &l))
+        .map_or([0.0; 3], |r| r.pos);
+    log.line(&format!(
+        "native call experiment at ({:.1}, {:.1}, {:.1})",
+        pos[0], pos[1], pos[2]
+    ));
+    // Which models are what: the first argument of a create is often one.
+    let census = remote::model_census(base);
+    let mut by_type = [0usize; 8];
+    for (_, t, _) in &census {
+        by_type[usize::from(*t)] += 1;
+    }
+    let vehicles: Vec<String> = census
+        .iter()
+        .filter(|(_, t, _)| *t == remote::MODEL_TYPE_VEHICLE)
+        .map(|(h, _, _)| format!("{h:08x}"))
+        .collect();
+    log.line(&format!(
+        "models: {} by type {by_type:?}; vehicles: {}",
+        census.len(),
+        vehicles.join(" ")
+    ));
+    for (_, args) in &calls {
+        if let Some(natives::Arg::Raw(h)) = args.first()
+            && let Some((_, t, i)) = census.iter().find(|(n, _, _)| u64::from(*n) == *h)
+        {
+            log.line(&format!("model {h:#x}: type {t}, index {i}"));
+        }
+    }
+    for (rva, args) in calls {
+        // RVA 0: a pause (milliseconds), e.g. while a model loads.
+        if rva == 0 {
+            let ms = match args.first() {
+                Some(natives::Arg::Raw(v)) => *v,
+                _ => 1000,
+            };
+            std::thread::sleep(Duration::from_millis(ms));
+            continue;
+        }
+        let slots = natives::slots(&args, pos);
+        match natives::call(rva, &slots) {
+            Some(r) => log.line(&format!(
+                "native {rva:#x}({}) -> {:#x} {:#x}; buf0 {:x?}; buf1 {:x?}",
+                slots
+                    .iter()
+                    .map(|s| format!("{s:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                r[0],
+                r[1],
+                natives::buf_words(0, 6),
+                natives::buf_words(1, 6)
+            )),
+            None => log.line(&format!("native {rva:#x}: no script ran it within 2 s")),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 /// Our keyboard controls: bindings from `keybinds.txt` (written with every
 /// action commented out when missing), the pad hook, and the horn finder
 /// when asked for.
@@ -450,7 +524,9 @@ pub fn run() {
                             ));
                             let _ = natives::SKIP.set(skip);
                         }
-                        if record || !force.is_empty() || natives::SKIP.get().is_some() {
+                        // Always in: it is also how our own native calls run on a
+                        // script thread.
+                        {
                             let n = force.len();
                             match natives::install(base, record, force) {
                                 Ok(()) => {
@@ -458,6 +534,15 @@ pub fn run() {
                                         log.line(&format!(
                                             "native experiment: {n} first arguments forced"
                                         ));
+                                    }
+                                    if let Ok(spec) = std::env::var("AMERICANM_NATIVE_CALL") {
+                                        let mut l = log.try_clone();
+                                        let build = build.clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("americanm-native-call".into())
+                                            .spawn(move || {
+                                                native_experiment(base, &build, &spec, &mut l)
+                                            });
                                     }
                                     if record {
                                         log.line("native calls logged to logs/natives.log");
