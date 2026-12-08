@@ -170,7 +170,9 @@ impl Resource {
             && !manifest.client.files.contains(page)
             && !manifest.shared.files.contains(page)
         {
-            return Err(invalid(format!("ui_page {page} must also be listed in files")));
+            return Err(invalid(format!(
+                "ui_page {page} must also be listed in files"
+            )));
         }
         Ok(Self {
             name,

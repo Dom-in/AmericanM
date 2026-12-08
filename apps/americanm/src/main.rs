@@ -213,10 +213,27 @@ fn main() -> Result<()> {
         } => launch(&mut ctx, connect, dry_run, single_player, probe),
         Cmd::Servers { what } => servers(&mut ctx, what),
         Cmd::Connect { address } => connect(&mut ctx, &address),
-        Cmd::Bot { address, name, radius, around, fixed } => {
+        Cmd::Bot {
+            address,
+            name,
+            radius,
+            around,
+            fixed,
+        } => {
             let sa = resolve(&address)?;
-            let pinned = am_net::known::KnownServers::load(&ctx.paths.known_servers_file())?.get(&address);
-            bot::run(&runtime()?, sa, pinned, bot::Options { name, radius, around, fixed })
+            let pinned =
+                am_net::known::KnownServers::load(&ctx.paths.known_servers_file())?.get(&address);
+            bot::run(
+                &runtime()?,
+                sa,
+                pinned,
+                bot::Options {
+                    name,
+                    radius,
+                    around,
+                    fixed,
+                },
+            )
         }
     }
 }

@@ -25,11 +25,15 @@ use am_client_script::GameView;
 use am_protocol::{ClientMsg, ServerMsg};
 use scripts::Effect;
 
+#[cfg(windows)]
+pub mod boot;
 pub mod game_state;
+#[cfg(windows)]
+pub mod hook;
 pub mod player;
-pub mod scripts;
 #[cfg(windows)]
 mod probe;
+pub mod scripts;
 
 /// larp's file name for its prepared copy of the title
 /// (`larp_loader::PreparedImage::file_name`).
@@ -52,7 +56,7 @@ pub fn wait_for_module(name: &str, timeout: Duration) -> Option<usize> {
         if Instant::now() >= until {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -80,6 +84,49 @@ impl Log {
     }
 }
 
+/// Logs the session's boot as it goes: state changes, what [`boot`] did,
+/// and (a reverse-engineering aid) changes of the 8-byte globals listed in
+/// `AMERICANM_BOOT_WATCH` as hex RVAs, for ten minutes.
+#[cfg(windows)]
+fn boot_watch(log: &mut Log, image: usize) {
+    use am_memscan::Memory;
+    let watch: Vec<usize> = std::env::var("AMERICANM_BOOT_WATCH")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        .collect();
+    let mut seen: Vec<Option<u64>> = vec![None; watch.len()];
+    let t0 = Instant::now();
+    let mut last = (u32::MAX, u32::MAX, false, false);
+    while t0.elapsed() < Duration::from_secs(600) {
+        let (session, run) = boot::states();
+        let (signal, started, ticks) = boot::status();
+        let now = (session, run, signal, started);
+        if now != last {
+            log.line(&format!(
+                "boot {:.1} s: session state {session}, run state {run}, UI signal {signal}, world running {started} ({ticks} ticks)",
+                t0.elapsed().as_secs_f32()
+            ));
+            last = now;
+        }
+        for (rva, old) in watch.iter().zip(seen.iter_mut()) {
+            let mut b = [0u8; 8];
+            let v = am_memscan::SelfProcess
+                .read(image + rva, &mut b)
+                .then(|| u64::from_le_bytes(b));
+            if v != *old {
+                log.line(&format!(
+                    "boot {:.1} s: [{rva:#x}] = {}",
+                    t0.elapsed().as_secs_f32(),
+                    v.map_or("unreadable".into(), |v| format!("{v:#x}"))
+                ));
+                *old = v;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The client's whole life, on its own thread.
 pub fn run() {
     let mut log = Log::open();
@@ -97,6 +144,20 @@ pub fn run() {
     let image = match wait_for_module(&module, Duration::from_secs(300)) {
         Some(base) => {
             log.line(&format!("title mapped: {module} at {base:#x}"));
+            if boot::supported(&build)
+                && std::env::var_os("AMERICANM_BOOT_SCREENS").is_none_or(|v| v != "1")
+            {
+                match boot::install(base) {
+                    Ok(()) => {
+                        log.line("boot screens off: the world starts directly");
+                        let mut boot_log = log.try_clone();
+                        let _ = std::thread::Builder::new()
+                            .name("americanm-boot".into())
+                            .spawn(move || boot_watch(&mut boot_log, base));
+                    }
+                    Err(e) => log.line(&format!("boot screens stay: {e}")),
+                }
+            }
             Some(base)
         }
         None => {
@@ -189,7 +250,10 @@ fn session(
                         .iter()
                         .filter(|(id, _)| *id != me)
                         .map(|(id, st)| {
-                            format!("{id} at ({:.1}, {:.1}, {:.1})", st.pos[0], st.pos[1], st.pos[2])
+                            format!(
+                                "{id} at ({:.1}, {:.1}, {:.1})",
+                                st.pos[0], st.pos[1], st.pos[2]
+                            )
                         })
                         .collect();
                     if !text.is_empty() {
@@ -256,7 +320,8 @@ fn session(
                     for f in &r.files {
                         let label = format!("{}/{}", r.name, f.path);
                         if let Err(e) =
-                            am_client_core::fetch_file(&s.conn, &cache, &f.blake3, f.size, &label).await
+                            am_client_core::fetch_file(&s.conn, &cache, &f.blake3, f.size, &label)
+                                .await
                         {
                             log.line(&format!("{label}: {e}"));
                             ok = false;
@@ -284,7 +349,10 @@ fn session(
 enum ToScripts {
     Start(am_protocol::ClientResource),
     Stop(String),
-    Event { name: String, args: Vec<am_protocol::Value> },
+    Event {
+        name: String,
+        args: Vec<am_protocol::Value>,
+    },
 }
 
 /// Ticks every resource's scripts about 100 times a second and carries out
@@ -469,13 +537,16 @@ fn sync(
         let reading = player::read(mem, image, layout);
         if reading.is_some() != found {
             found = reading.is_some();
-            log.line(match reading {
-                Some(r) => format!(
-                    "player found at ({:.1}, {:.1}, {:.1})",
-                    r.pos[0], r.pos[1], r.pos[2]
-                ),
-                None => "player not found (loading or menu); not sending".into(),
-            }.as_str());
+            log.line(
+                match reading {
+                    Some(r) => format!(
+                        "player found at ({:.1}, {:.1}, {:.1})",
+                        r.pos[0], r.pos[1], r.pos[2]
+                    ),
+                    None => "player not found (loading or menu); not sending".into(),
+                }
+                .as_str(),
+            );
         }
         let paused = game_state::paused(mem, image);
         let now_seat = reading.and_then(|_| game_state::seat(mem, image));

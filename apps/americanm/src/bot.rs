@@ -37,7 +37,12 @@ pub fn orbit(center: [f32; 3], radius: f32, t: f32) -> ([f32; 3], [f32; 3], f32)
     (pos, vel, heading)
 }
 
-pub fn run(rt: &tokio::runtime::Runtime, sa: std::net::SocketAddr, pinned: Option<[u8; 32]>, o: Options) -> Result<()> {
+pub fn run(
+    rt: &tokio::runtime::Runtime,
+    sa: std::net::SocketAddr,
+    pinned: Option<[u8; 32]>,
+    o: Options,
+) -> Result<()> {
     let identity = am_net::identity::Identity::generate();
     rt.block_on(async {
         let mut s = am_client_core::join(
@@ -122,7 +127,10 @@ pub fn run(rt: &tokio::runtime::Runtime, sa: std::net::SocketAddr, pinned: Optio
                 }
                 M::PlayerJoined(p) => println!("* {} joined (player {})", p.name, p.id),
                 M::PlayerLeft { id, reason } => println!("* player {id} left ({reason})"),
-                M::Chat { from, text } => println!("<{}> {text}", from.map_or("server".into(), |i| i.to_string())),
+                M::Chat { from, text } => println!(
+                    "<{}> {text}",
+                    from.map_or("server".into(), |i| i.to_string())
+                ),
                 _ => {}
             }
         }

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::run_return::EventLoopExtRunReturn;
-use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows};
+use tao::platform::windows::{
+    EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
+};
 use tao::window::WindowBuilder;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -57,7 +59,10 @@ fn client_rect(hwnd: isize) -> Option<(i32, i32, u32, u32)> {
     let mut p = POINT::default();
     // SAFETY: plain queries on a window handle; a stale handle just fails.
     unsafe {
-        if IsIconic(h).as_bool() || GetClientRect(h, &mut r).is_err() || !ClientToScreen(h, &mut p).as_bool() {
+        if IsIconic(h).as_bool()
+            || GetClientRect(h, &mut r).is_err()
+            || !ClientToScreen(h, &mut p).as_bool()
+        {
             return None;
         }
     }
@@ -65,7 +70,12 @@ fn client_rect(hwnd: isize) -> Option<(i32, i32, u32, u32)> {
     (w > 0 && ht > 0).then_some((p.x, p.y, w, ht))
 }
 
-fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::Sender<Result<Nui, String>>) {
+fn run(
+    data_dir: PathBuf,
+    files: Files,
+    target: Target,
+    ready: std::sync::mpsc::Sender<Result<Nui, String>>,
+) {
     let mut event_loop = EventLoopBuilder::<Command>::with_user_event()
         .with_any_thread(true)
         .build();
@@ -92,7 +102,8 @@ fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::
     // SAFETY: our own window's extended style.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let add = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) as isize;
+        let add = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0)
+            as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | add);
     }
     let _ = window.set_ignore_cursor_events(true);
@@ -174,14 +185,30 @@ fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::
                 }
                 // SAFETY: as above.
                 unsafe {
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        w as i32,
+                        h as i32,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
                 }
                 shown = true;
             }
             None if shown => {
                 // SAFETY: as above.
                 unsafe {
-                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                    );
                 }
                 shown = false;
             }

@@ -73,7 +73,10 @@ pub struct GameView {
 pub enum Output {
     /// JSON for the resource's UI page (`SendNUIMessage`).
     Ui(String),
-    ServerEvent { name: String, args: Vec<Value> },
+    ServerEvent {
+        name: String,
+        args: Vec<Value>,
+    },
     Log(String),
 }
 
@@ -280,7 +283,12 @@ impl ClientScript {
             "AddEventHandler",
             lua.create_function(move |lua, (name, f): (String, Function)| {
                 let key = lua.create_registry_value(f)?;
-                s.handlers.lock().unwrap().entry(name).or_default().push(key);
+                s.handlers
+                    .lock()
+                    .unwrap()
+                    .entry(name)
+                    .or_default()
+                    .push(key);
                 Ok(())
             })?,
         )?;
@@ -291,7 +299,12 @@ impl ClientScript {
                 s.net_events.lock().unwrap().insert(name.clone());
                 if let Some(f) = f {
                     let key = lua.create_registry_value(f)?;
-                    s.handlers.lock().unwrap().entry(name).or_default().push(key);
+                    s.handlers
+                        .lock()
+                        .unwrap()
+                        .entry(name)
+                        .or_default()
+                        .push(key);
                 }
                 Ok(())
             })?,
@@ -341,9 +354,10 @@ impl ClientScript {
                     keep.push(r);
                 }
                 Ok(_) => {}
-                Err(e) => self
-                    .shared
-                    .push(Output::Log(format!("[{}] thread stopped: {e}", self.shared.resource))),
+                Err(e) => self.shared.push(Output::Log(format!(
+                    "[{}] thread stopped: {e}",
+                    self.shared.resource
+                ))),
             }
         }
         // Threads started during this tick run from the next one.
@@ -363,7 +377,11 @@ impl ClientScript {
             .lock()
             .unwrap()
             .get(name)
-            .map(|v| v.iter().filter_map(|k| self.lua.registry_value(k).ok()).collect())
+            .map(|v| {
+                v.iter()
+                    .filter_map(|k| self.lua.registry_value(k).ok())
+                    .collect()
+            })
             .unwrap_or_default();
         for f in fns {
             self.arm();
@@ -373,8 +391,10 @@ impl ClientScript {
                 .collect::<mlua::Result<Vec<_>>>()
                 .and_then(|a| f.call::<()>(MultiValue::from_vec(a)));
             if let Err(e) = call {
-                self.shared
-                    .push(Output::Log(format!("[{}] event {name}: {e}", self.shared.resource)));
+                self.shared.push(Output::Log(format!(
+                    "[{}] event {name}: {e}",
+                    self.shared.resource
+                )));
             }
         }
         self.take()
@@ -405,7 +425,9 @@ fn display(v: &mlua::Value) -> String {
 pub fn to_json(v: &mlua::Value, depth: usize) -> mlua::Result<serde_json::Value> {
     use serde_json::Value as J;
     if depth > 16 {
-        return Err(mlua::Error::RuntimeError("UI message nested too deep".into()));
+        return Err(mlua::Error::RuntimeError(
+            "UI message nested too deep".into(),
+        ));
     }
     Ok(match v {
         mlua::Value::Nil => J::Null,
@@ -487,13 +509,18 @@ mod tests {
         let t0 = Instant::now();
         let out = s.tick(t0, &driving());
         assert_eq!(out.len(), 1, "{out:?}");
-        let Output::Ui(json) = &out[0] else { panic!("{out:?}") };
+        let Output::Ui(json) = &out[0] else {
+            panic!("{out:?}")
+        };
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(v["kmh"], 90);
         assert_eq!(v["seat"], "driver");
         assert_eq!(v["show"], true);
         // Not due again until 100 ms have passed.
-        assert!(s.tick(t0 + Duration::from_millis(50), &driving()).is_empty());
+        assert!(
+            s.tick(t0 + Duration::from_millis(50), &driving())
+                .is_empty()
+        );
         assert_eq!(s.tick(t0 + Duration::from_millis(101), &driving()).len(), 1);
         assert_eq!(s.threads(), 1);
     }
@@ -502,9 +529,13 @@ mod tests {
     fn wait_outside_a_thread_and_runaway_loops_are_refused() {
         let mut s = ClientScript::new("bad").unwrap();
         assert!(s.exec("a.lua", "Wait(10)").is_err());
-        s.exec("b.lua", "CreateThread(function() while true do end end)").unwrap();
+        s.exec("b.lua", "CreateThread(function() while true do end end)")
+            .unwrap();
         let out = s.tick(Instant::now(), &GameView::default());
-        assert!(matches!(&out[0], Output::Log(t) if t.contains("time budget")), "{out:?}");
+        assert!(
+            matches!(&out[0], Output::Log(t) if t.contains("time budget")),
+            "{out:?}"
+        );
         assert_eq!(s.threads(), 0);
         // The sandbox: no files, no loading code.
         assert!(s.exec("c.lua", "io.open('x')").is_err());
@@ -516,7 +547,10 @@ mod tests {
     fn json_arrays_objects_and_limits() {
         let mut s = ClientScript::new("j").unwrap();
         let out = s
-            .exec("a.lua", "SendNUIMessage({ list = {1, 2, 3}, obj = { a = 'x' }, empty = {} })")
+            .exec(
+                "a.lua",
+                "SendNUIMessage({ list = {1, 2, 3}, obj = { a = 'x' }, empty = {} })",
+            )
             .unwrap();
         let Output::Ui(json) = &out[0] else { panic!() };
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -524,7 +558,10 @@ mod tests {
         assert_eq!(v["obj"]["a"], "x");
         assert_eq!(v["empty"], serde_json::json!({}));
         assert!(s.exec("b.lua", "SendNUIMessage({ f = print })").is_err());
-        assert!(s.exec("c.lua", "SendNUIMessage({ s = string.rep('x', 70000) })").is_err());
+        assert!(
+            s.exec("c.lua", "SendNUIMessage({ s = string.rep('x', 70000) })")
+                .is_err()
+        );
     }
 
     #[test]
@@ -547,7 +584,9 @@ mod tests {
     #[test]
     fn trigger_server_event_queues_values() {
         let mut s = ClientScript::new("ev").unwrap();
-        let out = s.exec("a.lua", r#"TriggerServerEvent("hud:ready", 1, "two")"#).unwrap();
+        let out = s
+            .exec("a.lua", r#"TriggerServerEvent("hud:ready", 1, "two")"#)
+            .unwrap();
         assert_eq!(
             out,
             vec![Output::ServerEvent {

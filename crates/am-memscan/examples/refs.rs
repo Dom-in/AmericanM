@@ -31,7 +31,12 @@ fn main() {
     let nsec = u16::from_le_bytes([b[pe + 6], b[pe + 7]]) as usize;
     let opt = pe + 24;
     let opt_size = u16::from_le_bytes([b[pe + 20], b[pe + 21]]) as usize;
-    let hex = |s: &[u8]| s.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    let hex = |s: &[u8]| {
+        s.iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let mut found = 0;
     for i in 0..nsec {
         let s = opt + opt_size + i * 40;

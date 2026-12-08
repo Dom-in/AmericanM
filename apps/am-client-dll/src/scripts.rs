@@ -88,7 +88,10 @@ impl Host {
         };
         for path in &r.scripts {
             let Some(bytes) = Self::read(&self.cache, &self.files, &r.name, path) else {
-                fx.push(Effect::Log(format!("[{}] {path} is not in the cache", r.name)));
+                fx.push(Effect::Log(format!(
+                    "[{}] {path} is not in the cache",
+                    r.name
+                )));
                 continue;
             };
             let source = String::from_utf8_lossy(&bytes);
@@ -216,24 +219,38 @@ mod tests {
         };
         let now = Instant::now();
         let fx = host.tick(now, &view);
-        assert!(fx.contains(&Effect::Ui {
-            resource: "hud".into(),
-            json: r#"{"seat":"driver"}"#.into()
-        }), "{fx:?}");
+        assert!(
+            fx.contains(&Effect::Ui {
+                resource: "hud".into(),
+                json: r#"{"seat":"driver"}"#.into()
+            }),
+            "{fx:?}"
+        );
         assert!(fx.contains(&Effect::ServerEvent {
             name: "hud:seen".into(),
             args: vec![Value::Int(1)]
         }));
         // Waiting: nothing until a second has passed.
-        assert!(host.tick(now + Duration::from_millis(500), &view).is_empty());
+        assert!(
+            host.tick(now + Duration::from_millis(500), &view)
+                .is_empty()
+        );
 
         let fx = host.event("hud:units", &[Value::Str("mph".into())]);
-        assert_eq!(fx, vec![Effect::Ui {
-            resource: "hud".into(),
-            json: r#"{"units":"mph"}"#.into()
-        }]);
+        assert_eq!(
+            fx,
+            vec![Effect::Ui {
+                resource: "hud".into(),
+                json: r#"{"units":"mph"}"#.into()
+            }]
+        );
 
-        assert_eq!(host.stop("hud"), vec![Effect::CloseUi { resource: "hud".into() }]);
+        assert_eq!(
+            host.stop("hud"),
+            vec![Effect::CloseUi {
+                resource: "hud".into()
+            }]
+        );
         assert_eq!(host.running().count(), 0);
         assert!(Host::read(dir.path(), &host.files(), "hud", "ui/index.html").is_none());
     }
