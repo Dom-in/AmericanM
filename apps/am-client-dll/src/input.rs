@@ -357,6 +357,45 @@ pub fn frame(
     f
 }
 
+/// Keeps the game's idle camera (the cinematic shots of the player after a
+/// while without input) from starting: after [`IDLE_NUDGE_AFTER`] without
+/// input, the right stick is moved for one reading one way and for the
+/// next the other way, which the game counts as input; the camera ends
+/// where it was.
+#[derive(Debug, Default)]
+pub struct IdleNudge {
+    /// When input was last seen (ms on the caller's clock).
+    last_input: u64,
+    /// The nudge's second half is due.
+    back: bool,
+}
+
+/// Idle time before a nudge, in ms (the game's idle camera starts later).
+pub const IDLE_NUDGE_AFTER: u64 = 10_000;
+/// How far the right stick moves for a nudge.
+const NUDGE: f32 = 0.3;
+
+impl IdleNudge {
+    /// The right stick's X to put on this reading, if any.
+    pub fn step(&mut self, state: &PadState, now_ms: u64) -> Option<f32> {
+        if self.back {
+            self.back = false;
+            return Some(-NUDGE);
+        }
+        let active = state.buttons != 0 || state.axes.iter().any(|a| a.abs() > 0.2);
+        if active {
+            self.last_input = now_ms;
+            return None;
+        }
+        if now_ms.saturating_sub(self.last_input) >= IDLE_NUDGE_AFTER {
+            self.last_input = now_ms;
+            self.back = true;
+            return Some(NUDGE);
+        }
+        None
+    }
+}
+
 /// Puts a frame onto a device's state, the way the title merges devices.
 pub fn merge(state: &mut PadState, f: &Frame) {
     state.buttons = (state.buttons & !f.clear) | f.add.buttons;
@@ -380,6 +419,10 @@ static DISABLED_ALL: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 static PRESSED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static IDLE: Mutex<IdleNudge> = Mutex::new(IdleNudge {
+    last_input: 0,
+    back: false,
+});
 
 /// Whether the hook is in (for the log).
 pub fn installed() -> bool {
@@ -504,7 +547,14 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     let held: &dyn Fn(u8) -> bool = if keys_on { &key_down } else { &no_keys };
     let f = frame(ctx, keys, disabled, held, tap_on);
     // SAFETY: the title's 28-byte state, just filled in.
-    merge(unsafe { &mut *state }, &f);
+    let state = unsafe { &mut *state };
+    merge(state, &f);
+    let now = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if let Ok(mut idle) = IDLE.lock()
+        && let Some(rx) = idle.step(state, now)
+    {
+        state.axes[4] = rx;
+    }
     if let Ok(mut p) = PRESSED.lock() {
         *p = f.pressed;
     }
@@ -597,6 +647,23 @@ mod tests {
         // Not driving, the same button is the crouch and stays.
         let f = frame(Context::OnFoot, &k, &off, &held_of(b""), true);
         assert_eq!(f.clear, 0);
+    }
+
+    #[test]
+    fn idle_nudges_go_out_and_back_and_input_resets_the_wait() {
+        let mut n = IdleNudge::default();
+        let still = PadState::default();
+        let moving = PadState {
+            axes: [0.0, 0.0, 0.8, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(n.step(&still, 5_000), None);
+        assert_eq!(n.step(&moving, 9_000), None);
+        assert_eq!(n.step(&still, 18_000), None, "10 s from the last input");
+        assert_eq!(n.step(&still, 19_000), Some(NUDGE));
+        assert_eq!(n.step(&still, 19_050), Some(-NUDGE));
+        assert_eq!(n.step(&still, 20_000), None);
+        assert_eq!(n.step(&still, 29_000), Some(NUDGE));
     }
 
     #[test]

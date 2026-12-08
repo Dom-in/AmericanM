@@ -214,8 +214,11 @@ fn hud_dump(home: PathBuf, base: usize) {
     let mem = am_memscan::SelfProcess;
     let mut names: HashMap<u32, String> = HashMap::new();
     let mut scanned = false;
+    let mut last: HashMap<u32, (u32, u8, u16)> = HashMap::new();
+    let t0 = Instant::now();
+    let mut changes = std::fs::File::create(home.join("logs").join("hud-changes.txt")).ok();
     for round in 0.. {
-        std::thread::sleep(Duration::from_secs(20));
+        std::thread::sleep(Duration::from_secs(2));
         let comps = game_state::hud_components(&mem, base);
         if comps.is_empty() {
             continue;
@@ -256,6 +259,24 @@ fn hud_dump(home: PathBuf, base: usize) {
                     }
                 }
                 at += n;
+            }
+        }
+        // What changed since the last look, timed.
+        if let Some(cf) = changes.as_mut() {
+            for c in &comps {
+                let now = (c.flags, c.state, c.word);
+                if last.insert(c.hash, now) != Some(now) {
+                    let _ = writeln!(
+                        cf,
+                        "{:.0}\t{:08x}\t{}\t{:#x}\t{}\t{}",
+                        t0.elapsed().as_secs_f32(),
+                        c.hash,
+                        names.get(&c.hash).map_or("?", String::as_str),
+                        c.flags,
+                        c.state,
+                        c.word
+                    );
+                }
             }
         }
         let Ok(mut f) = std::fs::File::create(home.join("logs").join("hud.txt")) else {
