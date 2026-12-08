@@ -538,8 +538,9 @@ pub fn run() {
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
                             });
-                        let record =
-                            std::env::var_os("AMERICANM_NATIVE_LOG").is_some_and(|v| v == "1");
+                        let log_mode = std::env::var("AMERICANM_NATIVE_LOG").unwrap_or_default();
+                        let firsts_only = log_mode == "new";
+                        let record = log_mode == "1" || firsts_only;
                         let force = std::env::var("AMERICANM_NATIVE_FORCE")
                             .map(|s| natives::parse_force(&s))
                             .unwrap_or_default();
@@ -581,7 +582,7 @@ pub fn run() {
                         // script thread.
                         {
                             let n = force.len();
-                            match natives::install(base, record, force) {
+                            match natives::install(base, record, firsts_only, force) {
                                 Ok(()) => {
                                     if n > 0 {
                                         log.line(&format!(
