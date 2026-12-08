@@ -1,0 +1,559 @@
+//! The client side of resources: sandboxed Lua running inside the game.
+//!
+//! The sandbox is the server's (`am-script-lua`): one Lua state per
+//! resource, no `io`, `os`, `package`, `debug`, `load` or bytecode, a
+//! memory cap and a time budget for every resume.
+//!
+//! Scripts run in *threads* the way FiveM scripts do: `CreateThread(fn)`
+//! starts a coroutine and `Wait(ms)` suspends it; the host calls
+//! [`ClientScript::tick`] every frame or so and resumes what is due.
+//!
+//! Scripts never call into the game directly. They read a [`GameView`] the
+//! host fills from what AmericanM can actually read in the running game
+//! (`am-client-dll`), and they queue [`Output`]s (UI messages, server
+//! events, log lines) that the host carries out after the call.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use am_protocol::Value;
+use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, VmState};
+
+pub const MEMORY_LIMIT: usize = 32 << 20;
+/// Longest a single resume (or the top-level chunk) may run.
+pub const CALL_BUDGET: Duration = Duration::from_millis(100);
+/// Largest UI message, as JSON.
+pub const UI_MESSAGE_MAX: usize = 64 * 1024;
+pub const MAX_THREADS: usize = 256;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("lua: {0}")]
+    Lua(#[from] mlua::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seat {
+    Driver,
+    Passenger,
+    /// Driving an aircraft.
+    Pilot,
+}
+
+impl Seat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Seat::Driver => "driver",
+            Seat::Passenger => "passenger",
+            Seat::Pilot => "pilot",
+        }
+    }
+}
+
+/// What scripts can know about the game this tick.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GameView {
+    /// This player's id on the server (0 before joining).
+    pub server_id: u32,
+    /// The local player's position, once there is a player.
+    pub pos: Option<[f32; 3]>,
+    /// Radians from +y, counter-clockwise.
+    pub heading: f32,
+    /// Metres a second, from successive positions.
+    pub speed: f32,
+    pub seat: Option<Seat>,
+    /// Pause menu, front end or another full-screen menu is up.
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    /// JSON for the resource's UI page (`SendNUIMessage`).
+    Ui(String),
+    ServerEvent { name: String, args: Vec<Value> },
+    Log(String),
+}
+
+struct Shared {
+    resource: String,
+    out: Mutex<Vec<Output>>,
+    view: Mutex<GameView>,
+    deadline: Mutex<Instant>,
+    started: Instant,
+    /// New threads, picked up by the next tick.
+    spawned: Mutex<Vec<mlua::RegistryKey>>,
+    handlers: Mutex<HashMap<String, Vec<mlua::RegistryKey>>>,
+    net_events: Mutex<HashSet<String>>,
+}
+
+impl Shared {
+    fn push(&self, o: Output) {
+        self.out.lock().unwrap().push(o);
+    }
+}
+
+struct Running {
+    thread: Thread,
+    wake: Instant,
+}
+
+pub struct ClientScript {
+    lua: Lua,
+    shared: Arc<Shared>,
+    threads: Vec<Running>,
+}
+
+impl ClientScript {
+    pub fn new(resource: &str) -> Result<Self> {
+        let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
+        let lua = Lua::new_with(libs, LuaOptions::default())?;
+        lua.set_memory_limit(MEMORY_LIMIT)?;
+        let shared = Arc::new(Shared {
+            resource: resource.to_owned(),
+            out: Mutex::new(Vec::new()),
+            view: Mutex::new(GameView::default()),
+            deadline: Mutex::new(Instant::now() + CALL_BUDGET),
+            started: Instant::now(),
+            spawned: Mutex::new(Vec::new()),
+            handlers: Mutex::new(HashMap::new()),
+            net_events: Mutex::new(HashSet::new()),
+        });
+        {
+            let s = shared.clone();
+            lua.set_global_hook(
+                HookTriggers::new().every_nth_instruction(10_000),
+                move |_, _| {
+                    if Instant::now() > *s.deadline.lock().unwrap() {
+                        Err(mlua::Error::RuntimeError(
+                            "script exceeded its time budget".into(),
+                        ))
+                    } else {
+                        Ok(VmState::Continue)
+                    }
+                },
+            )?;
+        }
+        let s = Self {
+            lua,
+            shared,
+            threads: Vec::new(),
+        };
+        s.install_api()?;
+        Ok(s)
+    }
+
+    fn install_api(&self) -> Result<()> {
+        let lua = &self.lua;
+        let g = lua.globals();
+        for name in ["dofile", "loadfile", "load", "loadstring", "collectgarbage"] {
+            g.set(name, mlua::Value::Nil)?;
+        }
+        if let Ok(string) = g.get::<Table>("string") {
+            string.set("dump", mlua::Value::Nil)?;
+        }
+
+        let name = self.shared.resource.clone();
+        g.set(
+            "GetCurrentResourceName",
+            lua.create_function(move |_, ()| Ok(name.clone()))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "print",
+            lua.create_function(move |_, args: MultiValue| {
+                let text: Vec<String> = args.iter().map(display).collect();
+                s.push(Output::Log(format!("[{}] {}", s.resource, text.join("\t"))));
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetGameTimer",
+            lua.create_function(move |_, ()| Ok(s.started.elapsed().as_millis() as i64))?,
+        )?;
+
+        // Threads.
+        let s = self.shared.clone();
+        g.set(
+            "CreateThread",
+            lua.create_function(move |lua, f: Function| {
+                let t = lua.create_thread(f)?;
+                let mut spawned = s.spawned.lock().unwrap();
+                if spawned.len() >= MAX_THREADS {
+                    return Err(mlua::Error::RuntimeError("too many threads".into()));
+                }
+                spawned.push(lua.create_registry_value(t)?);
+                Ok(())
+            })?,
+        )?;
+        // `coroutine.yield` from Lua: the tick loop reads the milliseconds.
+        lua.load(
+            r#"
+            local yield, yieldable, floor = coroutine.yield, coroutine.isyieldable, math.floor
+            function Wait(ms)
+                if not yieldable() then
+                    error("Wait is only allowed inside CreateThread", 2)
+                end
+                ms = tonumber(ms) or 0
+                yield(ms > 0 and floor(ms) or 0)
+            end
+            "#,
+        )
+        .set_name("=wait")
+        .exec()?;
+
+        // Game reads.
+        let view = |s: &Arc<Shared>| s.view.lock().unwrap().clone();
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerServerId",
+            lua.create_function(move |_, ()| Ok(view(&s).server_id))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerCoords",
+            lua.create_function(move |_, ()| {
+                Ok(match view(&s).pos {
+                    Some(p) => (Some(p[0]), Some(p[1]), Some(p[2])),
+                    None => (None, None, None),
+                })
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerHeading",
+            lua.create_function(move |_, ()| Ok(view(&s).heading))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerSpeed",
+            lua.create_function(move |_, ()| Ok(view(&s).speed))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "IsPlayerInVehicle",
+            lua.create_function(move |_, ()| Ok(view(&s).seat.is_some()))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerVehicleSeat",
+            lua.create_function(move |_, ()| Ok(view(&s).seat.map(Seat::name)))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "IsPauseMenuActive",
+            lua.create_function(move |_, ()| Ok(view(&s).paused))?,
+        )?;
+
+        // UI.
+        let s = self.shared.clone();
+        g.set(
+            "SendNUIMessage",
+            lua.create_function(move |_, v: mlua::Value| {
+                let json = to_json(&v, 0)?.to_string();
+                if json.len() > UI_MESSAGE_MAX {
+                    return Err(mlua::Error::RuntimeError("UI message too large".into()));
+                }
+                s.push(Output::Ui(json));
+                Ok(())
+            })?,
+        )?;
+
+        // Events.
+        let s = self.shared.clone();
+        g.set(
+            "TriggerServerEvent",
+            lua.create_function(move |_, (name, args): (String, MultiValue)| {
+                let args = args
+                    .iter()
+                    .map(|v| am_script_lua::to_value(v, 0))
+                    .collect::<mlua::Result<Vec<_>>>()?;
+                s.push(Output::ServerEvent { name, args });
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "AddEventHandler",
+            lua.create_function(move |lua, (name, f): (String, Function)| {
+                let key = lua.create_registry_value(f)?;
+                s.handlers.lock().unwrap().entry(name).or_default().push(key);
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "RegisterNetEvent",
+            lua.create_function(move |lua, (name, f): (String, Option<Function>)| {
+                s.net_events.lock().unwrap().insert(name.clone());
+                if let Some(f) = f {
+                    let key = lua.create_registry_value(f)?;
+                    s.handlers.lock().unwrap().entry(name).or_default().push(key);
+                }
+                Ok(())
+            })?,
+        )?;
+        Ok(())
+    }
+
+    fn arm(&self) {
+        *self.shared.deadline.lock().unwrap() = Instant::now() + CALL_BUDGET;
+    }
+
+    fn take(&self) -> Vec<Output> {
+        std::mem::take(&mut *self.shared.out.lock().unwrap())
+    }
+
+    /// Runs one script file's top level (it typically starts threads).
+    pub fn exec(&mut self, chunk_name: &str, source: &str) -> Result<Vec<Output>> {
+        self.arm();
+        self.lua
+            .load(source)
+            .set_name(format!("@{}/{chunk_name}", self.shared.resource))
+            .set_mode(mlua::ChunkMode::Text)
+            .exec()?;
+        Ok(self.take())
+    }
+
+    /// Resumes every thread that is due, with `view` as the game state.
+    pub fn tick(&mut self, now: Instant, view: &GameView) -> Vec<Output> {
+        *self.shared.view.lock().unwrap() = view.clone();
+        let spawned: Vec<_> = std::mem::take(&mut *self.shared.spawned.lock().unwrap());
+        for key in spawned {
+            if let Ok(thread) = self.lua.registry_value::<Thread>(&key) {
+                self.threads.push(Running { thread, wake: now });
+            }
+            let _ = self.lua.remove_registry_value(key);
+        }
+        let mut keep = Vec::with_capacity(self.threads.len());
+        for mut r in std::mem::take(&mut self.threads) {
+            if r.wake > now {
+                keep.push(r);
+                continue;
+            }
+            self.arm();
+            match r.thread.resume::<Option<i64>>(()) {
+                Ok(ms) if r.thread.status() == mlua::ThreadStatus::Resumable => {
+                    r.wake = now + Duration::from_millis(ms.unwrap_or(0).max(0) as u64);
+                    keep.push(r);
+                }
+                Ok(_) => {}
+                Err(e) => self
+                    .shared
+                    .push(Output::Log(format!("[{}] thread stopped: {e}", self.shared.resource))),
+            }
+        }
+        // Threads started during this tick run from the next one.
+        self.threads = keep;
+        self.take()
+    }
+
+    /// An event from the server (only those the script registered with
+    /// `RegisterNetEvent` are delivered).
+    pub fn server_event(&mut self, name: &str, args: &[Value]) -> Vec<Output> {
+        if !self.shared.net_events.lock().unwrap().contains(name) {
+            return Vec::new();
+        }
+        let fns: Vec<Function> = self
+            .shared
+            .handlers
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|v| v.iter().filter_map(|k| self.lua.registry_value(k).ok()).collect())
+            .unwrap_or_default();
+        for f in fns {
+            self.arm();
+            let call = args
+                .iter()
+                .map(|v| am_script_lua::from_value(&self.lua, v))
+                .collect::<mlua::Result<Vec<_>>>()
+                .and_then(|a| f.call::<()>(MultiValue::from_vec(a)));
+            if let Err(e) = call {
+                self.shared
+                    .push(Output::Log(format!("[{}] event {name}: {e}", self.shared.resource)));
+            }
+        }
+        self.take()
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads.len() + self.shared.spawned.lock().unwrap().len()
+    }
+
+    pub fn memory_used(&self) -> usize {
+        self.lua.used_memory()
+    }
+}
+
+fn display(v: &mlua::Value) -> String {
+    match v {
+        mlua::Value::Nil => "nil".into(),
+        mlua::Value::Boolean(b) => b.to_string(),
+        mlua::Value::Integer(i) => i.to_string(),
+        mlua::Value::Number(n) => n.to_string(),
+        mlua::Value::String(s) => s.to_string_lossy(),
+        other => format!("<{}>", other.type_name()),
+    }
+}
+
+/// Lua to JSON for UI messages: a table with keys exactly 1..n is an array,
+/// any other table an object (keys as strings); functions cannot cross.
+pub fn to_json(v: &mlua::Value, depth: usize) -> mlua::Result<serde_json::Value> {
+    use serde_json::Value as J;
+    if depth > 16 {
+        return Err(mlua::Error::RuntimeError("UI message nested too deep".into()));
+    }
+    Ok(match v {
+        mlua::Value::Nil => J::Null,
+        mlua::Value::Boolean(b) => J::Bool(*b),
+        mlua::Value::Integer(i) => J::from(*i),
+        mlua::Value::Number(n) => serde_json::Number::from_f64(*n).map_or(J::Null, J::Number),
+        mlua::Value::String(s) => J::String(s.to_string_lossy()),
+        mlua::Value::Table(t) => {
+            let n = t.raw_len();
+            let pairs: Vec<(mlua::Value, mlua::Value)> =
+                t.clone().pairs().collect::<mlua::Result<_>>()?;
+            if n > 0 && pairs.len() == n {
+                let mut arr = Vec::with_capacity(n);
+                for i in 1..=n {
+                    arr.push(to_json(&t.raw_get(i)?, depth + 1)?);
+                }
+                J::Array(arr)
+            } else {
+                let mut obj = serde_json::Map::new();
+                for (k, val) in pairs {
+                    let key = match k {
+                        mlua::Value::String(s) => s.to_string_lossy(),
+                        mlua::Value::Integer(i) => i.to_string(),
+                        mlua::Value::Number(n) => n.to_string(),
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "UI message keys must be strings or numbers, not {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    obj.insert(key, to_json(&val, depth + 1)?);
+                }
+                J::Object(obj)
+            }
+        }
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "a {} cannot be sent to the UI",
+                other.type_name()
+            )));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn driving() -> GameView {
+        GameView {
+            server_id: 3,
+            pos: Some([10.0, 20.0, 3.0]),
+            heading: 0.5,
+            speed: 25.0,
+            seat: Some(Seat::Driver),
+            paused: false,
+        }
+    }
+
+    #[test]
+    fn threads_wait_and_send_ui_messages() {
+        let mut s = ClientScript::new("carhud").unwrap();
+        s.exec(
+            "client.lua",
+            r#"
+            CreateThread(function()
+                while true do
+                    if IsPlayerInVehicle() then
+                        SendNUIMessage({ show = true, kmh = math.floor(GetPlayerSpeed() * 3.6),
+                                         seat = GetPlayerVehicleSeat() })
+                    end
+                    Wait(100)
+                end
+            end)
+            "#,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let out = s.tick(t0, &driving());
+        assert_eq!(out.len(), 1, "{out:?}");
+        let Output::Ui(json) = &out[0] else { panic!("{out:?}") };
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(v["kmh"], 90);
+        assert_eq!(v["seat"], "driver");
+        assert_eq!(v["show"], true);
+        // Not due again until 100 ms have passed.
+        assert!(s.tick(t0 + Duration::from_millis(50), &driving()).is_empty());
+        assert_eq!(s.tick(t0 + Duration::from_millis(101), &driving()).len(), 1);
+        assert_eq!(s.threads(), 1);
+    }
+
+    #[test]
+    fn wait_outside_a_thread_and_runaway_loops_are_refused() {
+        let mut s = ClientScript::new("bad").unwrap();
+        assert!(s.exec("a.lua", "Wait(10)").is_err());
+        s.exec("b.lua", "CreateThread(function() while true do end end)").unwrap();
+        let out = s.tick(Instant::now(), &GameView::default());
+        assert!(matches!(&out[0], Output::Log(t) if t.contains("time budget")), "{out:?}");
+        assert_eq!(s.threads(), 0);
+        // The sandbox: no files, no loading code.
+        assert!(s.exec("c.lua", "io.open('x')").is_err());
+        assert!(s.exec("d.lua", "load('return 1')").is_err());
+        assert!(s.exec("e.lua", "os.exit()").is_err());
+    }
+
+    #[test]
+    fn json_arrays_objects_and_limits() {
+        let mut s = ClientScript::new("j").unwrap();
+        let out = s
+            .exec("a.lua", "SendNUIMessage({ list = {1, 2, 3}, obj = { a = 'x' }, empty = {} })")
+            .unwrap();
+        let Output::Ui(json) = &out[0] else { panic!() };
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(v["list"], serde_json::json!([1, 2, 3]));
+        assert_eq!(v["obj"]["a"], "x");
+        assert_eq!(v["empty"], serde_json::json!({}));
+        assert!(s.exec("b.lua", "SendNUIMessage({ f = print })").is_err());
+        assert!(s.exec("c.lua", "SendNUIMessage({ s = string.rep('x', 70000) })").is_err());
+    }
+
+    #[test]
+    fn server_events_reach_registered_handlers_only() {
+        let mut s = ClientScript::new("ev").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            RegisterNetEvent("hud:color", function(c) SendNUIMessage({ color = c }) end)
+            AddEventHandler("local:only", function() SendNUIMessage({ bad = true }) end)
+            TriggerServerEvent("hud:ready", 1, "two")
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let out = s.server_event("hud:color", &[Value::Str("red".into())]);
+        assert_eq!(out, vec![Output::Ui(r#"{"color":"red"}"#.into())]);
+        assert!(s.server_event("local:only", &[]).is_empty());
+    }
+
+    #[test]
+    fn trigger_server_event_queues_values() {
+        let mut s = ClientScript::new("ev").unwrap();
+        let out = s.exec("a.lua", r#"TriggerServerEvent("hud:ready", 1, "two")"#).unwrap();
+        assert_eq!(
+            out,
+            vec![Output::ServerEvent {
+                name: "hud:ready".into(),
+                args: vec![Value::Int(1), Value::Str("two".into())]
+            }]
+        );
+    }
+}

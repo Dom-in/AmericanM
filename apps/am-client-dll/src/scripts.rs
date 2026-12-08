@@ -1,0 +1,261 @@
+//! Runs the client side of the server's resources: one sandboxed Lua state
+//! per resource (`am-client-script`), fed from the content-addressed
+//! resource cache, and turns what scripts ask for into [`Effect`]s the
+//! session carries out (UI messages, server events, log lines).
+//!
+//! Platform-free so it can be tested without the game; the DLL owns the
+//! thread, the overlay and the connection.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use am_client_script::{ClientScript, GameView, Output};
+use am_protocol::{ClientResource, Value};
+
+/// Something the host must do for a script.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    OpenUi { resource: String, path: String },
+    CloseUi { resource: String },
+    Ui { resource: String, json: String },
+    ServerEvent { name: String, args: Vec<Value> },
+    Log(String),
+}
+
+/// `(resource, path)` → the file's hash, for every running resource; shared
+/// with the overlay, which serves pages from it.
+pub type FileIndex = Arc<RwLock<HashMap<(String, String), [u8; 32]>>>;
+
+pub struct Host {
+    cache: PathBuf,
+    files: FileIndex,
+    running: Vec<(String, ClientScript)>,
+    /// Resources whose UI page is open.
+    ui: HashSet<String>,
+}
+
+impl Host {
+    pub fn new(cache: PathBuf) -> Self {
+        Self {
+            cache,
+            files: FileIndex::default(),
+            running: Vec::new(),
+            ui: HashSet::new(),
+        }
+    }
+
+    pub fn files(&self) -> FileIndex {
+        self.files.clone()
+    }
+
+    /// A cached file's bytes, if it is there and still hashes to its name.
+    pub fn read(cache: &Path, files: &FileIndex, resource: &str, path: &str) -> Option<Vec<u8>> {
+        let hash = *files
+            .read()
+            .ok()?
+            .get(&(resource.to_owned(), path.to_owned()))?;
+        let bytes = std::fs::read(am_client_core::cache_path(cache, &hash)).ok()?;
+        (blake3::hash(&bytes).as_bytes() == &hash).then_some(bytes)
+    }
+
+    /// Starts (or restarts) a resource: runs its scripts' top levels and
+    /// opens its UI page.
+    pub fn start(&mut self, r: &ClientResource) -> Vec<Effect> {
+        let mut fx = self.stop(&r.name);
+        if let Ok(mut index) = self.files.write() {
+            for f in &r.files {
+                index.insert((r.name.clone(), f.path.clone()), f.blake3);
+            }
+        }
+        if let Some(page) = &r.ui_page {
+            self.ui.insert(r.name.clone());
+            fx.push(Effect::OpenUi {
+                resource: r.name.clone(),
+                path: page.clone(),
+            });
+        }
+        if r.scripts.is_empty() {
+            return fx;
+        }
+        let mut script = match ClientScript::new(&r.name) {
+            Ok(s) => s,
+            Err(e) => {
+                fx.push(Effect::Log(format!("[{}] could not start: {e}", r.name)));
+                return fx;
+            }
+        };
+        for path in &r.scripts {
+            let Some(bytes) = Self::read(&self.cache, &self.files, &r.name, path) else {
+                fx.push(Effect::Log(format!("[{}] {path} is not in the cache", r.name)));
+                continue;
+            };
+            let source = String::from_utf8_lossy(&bytes);
+            match script.exec(path, &source) {
+                Ok(out) => fx.extend(map(&r.name, out)),
+                Err(e) => fx.push(Effect::Log(format!("[{}] {path}: {e}", r.name))),
+            }
+        }
+        fx.push(Effect::Log(format!(
+            "[{}] started ({} threads)",
+            r.name,
+            script.threads()
+        )));
+        self.running.push((r.name.clone(), script));
+        fx
+    }
+
+    pub fn stop(&mut self, name: &str) -> Vec<Effect> {
+        let had_ui = self.ui.remove(name);
+        if let Ok(mut index) = self.files.write() {
+            index.retain(|(res, _), _| res != name);
+        }
+        self.running.retain(|(n, _)| n != name);
+        if had_ui {
+            vec![Effect::CloseUi {
+                resource: name.to_owned(),
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn event(&mut self, name: &str, args: &[Value]) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        for (res, s) in &mut self.running {
+            fx.extend(map(res, s.server_event(name, args)));
+        }
+        fx
+    }
+
+    pub fn tick(&mut self, now: Instant, view: &GameView) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        for (res, s) in &mut self.running {
+            fx.extend(map(res, s.tick(now, view)));
+        }
+        fx
+    }
+
+    pub fn running(&self) -> impl Iterator<Item = &str> {
+        self.running.iter().map(|(n, _)| n.as_str())
+    }
+}
+
+fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
+    out.into_iter().map(move |o| match o {
+        Output::Ui(json) => Effect::Ui {
+            resource: resource.to_owned(),
+            json,
+        },
+        Output::ServerEvent { name, args } => Effect::ServerEvent { name, args },
+        Output::Log(text) => Effect::Log(text),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use am_protocol::ResourceFile;
+    use std::time::Duration;
+
+    fn put(cache: &Path, path: &str, text: &str) -> ResourceFile {
+        let hash = *blake3::hash(text.as_bytes()).as_bytes();
+        std::fs::write(am_client_core::cache_path(cache, &hash), text).unwrap();
+        ResourceFile {
+            path: path.into(),
+            blake3: hash,
+            size: text.len() as u64,
+        }
+    }
+
+    fn hud(cache: &Path) -> ClientResource {
+        ClientResource {
+            name: "hud".into(),
+            version: "1".into(),
+            files: vec![
+                put(
+                    cache,
+                    "client.lua",
+                    r#"
+                    RegisterNetEvent("hud:units")
+                    AddEventHandler("hud:units", function(u) SendNUIMessage({ units = u }) end)
+                    CreateThread(function()
+                        while true do
+                            SendNUIMessage({ seat = GetPlayerVehicleSeat() })
+                            TriggerServerEvent("hud:seen", 1)
+                            Wait(1000)
+                        end
+                    end)
+                    "#,
+                ),
+                put(cache, "ui/index.html", "<p>hi</p>"),
+            ],
+            scripts: vec!["client.lua".into()],
+            ui_page: Some("ui/index.html".into()),
+        }
+    }
+
+    #[test]
+    fn starts_ticks_delivers_events_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::new(dir.path().into());
+        let fx = host.start(&hud(dir.path()));
+        assert!(fx.contains(&Effect::OpenUi {
+            resource: "hud".into(),
+            path: "ui/index.html".into()
+        }));
+        assert_eq!(
+            Host::read(dir.path(), &host.files(), "hud", "ui/index.html").as_deref(),
+            Some(&b"<p>hi</p>"[..])
+        );
+
+        let view = GameView {
+            seat: Some(am_client_script::Seat::Driver),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let fx = host.tick(now, &view);
+        assert!(fx.contains(&Effect::Ui {
+            resource: "hud".into(),
+            json: r#"{"seat":"driver"}"#.into()
+        }), "{fx:?}");
+        assert!(fx.contains(&Effect::ServerEvent {
+            name: "hud:seen".into(),
+            args: vec![Value::Int(1)]
+        }));
+        // Waiting: nothing until a second has passed.
+        assert!(host.tick(now + Duration::from_millis(500), &view).is_empty());
+
+        let fx = host.event("hud:units", &[Value::Str("mph".into())]);
+        assert_eq!(fx, vec![Effect::Ui {
+            resource: "hud".into(),
+            json: r#"{"units":"mph"}"#.into()
+        }]);
+
+        assert_eq!(host.stop("hud"), vec![Effect::CloseUi { resource: "hud".into() }]);
+        assert_eq!(host.running().count(), 0);
+        assert!(Host::read(dir.path(), &host.files(), "hud", "ui/index.html").is_none());
+    }
+
+    #[test]
+    fn script_errors_are_logged_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::new(dir.path().into());
+        let mut r = hud(dir.path());
+        r.files.push(put(dir.path(), "bad.lua", "this is not lua"));
+        r.scripts.insert(0, "bad.lua".into());
+        r.scripts.push("missing.lua".into());
+        let fx = host.start(&r);
+        let logs: Vec<_> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Log(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(logs.iter().any(|t| t.contains("bad.lua")), "{logs:?}");
+        assert!(logs.iter().any(|t| t.contains("missing.lua")), "{logs:?}");
+        assert_eq!(host.running().collect::<Vec<_>>(), ["hud"]);
+    }
+}

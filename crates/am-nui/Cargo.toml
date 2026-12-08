@@ -1,0 +1,15 @@
+[package]
+name = "am-nui"
+description = "AmericanM: resource UI pages (HTML, CSS, JS) shown over the game through WebView2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "0.58", default-features = false }
+tao = "0.38"
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,59 @@
+:root {
+  --ink: #f4f1ea;
+  --dim: rgba(244, 241, 234, 0.55);
+  --track: rgba(255, 255, 255, 0.14);
+  --accent: #ffb547;
+  --hot: #ff5d5d;
+}
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;   /* the page draws over the game */
+  overflow: hidden;
+  font-family: "Bahnschrift", "Segoe UI", sans-serif;
+  user-select: none;
+}
+
+#hud {
+  position: absolute;
+  right: 3.5vh;
+  bottom: 3.5vh;
+  width: 24vh;
+  height: 24vh;
+  color: var(--ink);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+#hud.hidden { opacity: 0; transform: translateY(1.5vh); }
+
+.gauge { position: absolute; inset: 0; filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.6)); }
+.gauge path { fill: none; stroke-width: 12; stroke-linecap: round; }
+.track { stroke: var(--track); }
+.value { stroke: var(--accent); transition: stroke-dashoffset 120ms linear, stroke 300ms; }
+.value.hot { stroke: var(--hot); }
+
+.readout {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.speed { font-size: 7.2vh; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
+.units { font-size: 1.6vh; letter-spacing: 0.15em; color: var(--dim); text-transform: uppercase; }
+
+.footer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 1.2vh;
+  display: flex;
+  justify-content: center;
+  gap: 0.9vh;
+  font-size: 1.5vh;
+  color: var(--dim);
+}
+.dir { color: var(--ink); font-weight: 600; min-width: 2.4ch; text-align: right; }
+.seat { text-transform: capitalize; }

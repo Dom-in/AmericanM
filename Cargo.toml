@@ -20,6 +20,8 @@ am-resources = { path = "crates/am-resources" }
 am-script-lua = { path = "crates/am-script-lua" }
 am-client-core = { path = "crates/am-client-core" }
 am-memscan = { path = "crates/am-memscan" }
+am-client-script = { path = "crates/am-client-script" }
+am-nui = { path = "crates/am-nui" }
 
 anyhow = "1"
 thiserror = "2"

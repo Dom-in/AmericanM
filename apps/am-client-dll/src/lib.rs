@@ -18,9 +18,16 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use am_client_script::GameView;
+use am_protocol::{ClientMsg, ServerMsg};
+use scripts::Effect;
+
+pub mod game_state;
 pub mod player;
+pub mod scripts;
 #[cfg(windows)]
 mod probe;
 
@@ -191,44 +198,275 @@ fn session(
                 }
             }
         });
+        let view = Arc::new(Mutex::new(GameView {
+            server_id: s.player_id,
+            ..Default::default()
+        }));
         match (image, player::layout_for(build)) {
             #[cfg(windows)]
             (Some(image), Some(layout)) => {
                 let sender = s.state_sender();
                 let mut sync_log = log.try_clone();
+                let view = view.clone();
                 log.line("position sync on (experimental, build b99f876b layout)");
                 let _ = std::thread::Builder::new()
                     .name("americanm-sync".into())
-                    .spawn(move || sync(&sender, image, &layout, &mut sync_log));
+                    .spawn(move || sync(&sender, image, &layout, &view, &mut sync_log));
             }
             _ => log.line("position sync is off: no player layout for this build"),
         }
+
+        // Client scripts run on their own thread; what they send to the
+        // server comes back through `outbox`.
+        let (to_scripts, inbox) = std::sync::mpsc::channel::<ToScripts>();
+        let (outbox, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+        for r in &s.resources {
+            let _ = to_scripts.send(ToScripts::Start(r.clone()));
+        }
+        let ctl = s.control_sender();
+        tokio::spawn(async move {
+            while let Some(m) = outgoing.recv().await {
+                if ctl.send(&m).await.is_err() {
+                    break;
+                }
+            }
+        });
+        {
+            let cache = paths.resource_cache();
+            let ui_dir = paths.root.join("nui");
+            let view = view.clone();
+            let mut script_log = log.try_clone();
+            let _ = std::thread::Builder::new()
+                .name("americanm-scripts".into())
+                .spawn(move || script_loop(cache, ui_dir, &inbox, &outbox, &view, &mut script_log));
+        }
+
+        let cache = paths.resource_cache();
         while let Some(msg) = s.next().await? {
-            log.line(&format!("{msg:?}"));
-            if matches!(msg, am_protocol::ServerMsg::Kicked { .. }) {
-                break;
+            match msg {
+                ServerMsg::Event { name, args } => match am_protocol::value::decode_list(&args) {
+                    Ok(args) => {
+                        let _ = to_scripts.send(ToScripts::Event { name, args });
+                    }
+                    Err(e) => log.line(&format!("event {name}: bad arguments: {e}")),
+                },
+                ServerMsg::ResourceStarted(r) => {
+                    log.line(&format!("resource {} started on the server", r.name));
+                    let mut ok = true;
+                    for f in &r.files {
+                        let label = format!("{}/{}", r.name, f.path);
+                        if let Err(e) =
+                            am_client_core::fetch_file(&s.conn, &cache, &f.blake3, f.size, &label).await
+                        {
+                            log.line(&format!("{label}: {e}"));
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        let _ = to_scripts.send(ToScripts::Start(r));
+                    }
+                }
+                ServerMsg::ResourceStopped { name } => {
+                    log.line(&format!("resource {name} stopped on the server"));
+                    let _ = to_scripts.send(ToScripts::Stop(name));
+                }
+                ServerMsg::Kicked { reason } => {
+                    log.line(&format!("kicked: {reason}"));
+                    break;
+                }
+                other => log.line(&format!("{other:?}")),
             }
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })
 }
 
+enum ToScripts {
+    Start(am_protocol::ClientResource),
+    Stop(String),
+    Event { name: String, args: Vec<am_protocol::Value> },
+}
+
+/// Ticks every resource's scripts about 100 times a second and carries out
+/// what they ask for; ends when the session does.
+fn script_loop(
+    cache: PathBuf,
+    ui_dir: PathBuf,
+    inbox: &std::sync::mpsc::Receiver<ToScripts>,
+    outbox: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    view: &Mutex<GameView>,
+    log: &mut Log,
+) {
+    use std::sync::mpsc::TryRecvError;
+    const PERIOD: Duration = Duration::from_millis(10);
+    let mut host = scripts::Host::new(cache.clone());
+    let mut ui = Overlay::new(ui_dir, cache, host.files());
+    loop {
+        let now = Instant::now();
+        let mut fx = Vec::new();
+        loop {
+            match inbox.try_recv() {
+                Ok(ToScripts::Start(r)) => fx.extend(host.start(&r)),
+                Ok(ToScripts::Stop(name)) => fx.extend(host.stop(&name)),
+                Ok(ToScripts::Event { name, args }) => fx.extend(host.event(&name, &args)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        let v = view.lock().map(|v| v.clone()).unwrap_or_default();
+        fx.extend(host.tick(now, &v));
+        for e in fx {
+            match e {
+                Effect::ServerEvent { name, args } => {
+                    let args = am_protocol::value::encode_list(&args);
+                    if args.len() > am_protocol::limits::EVENT_ARGS_MAX {
+                        log.line(&format!("event {name}: arguments too large, not sent"));
+                    } else if outbox.send(ClientMsg::Event { name, args }).is_err() {
+                        return;
+                    }
+                }
+                Effect::Log(text) => log.line(&text),
+                other => ui.apply(other, log),
+            }
+        }
+        std::thread::sleep(PERIOD.saturating_sub(now.elapsed()));
+    }
+}
+
+/// Resource UI pages over the game window, started with the first page
+/// (`AMERICANM_NUI=0` turns it off).
+struct Overlay {
+    dir: PathBuf,
+    cache: PathBuf,
+    files: scripts::FileIndex,
+    #[cfg(windows)]
+    nui: Option<am_nui::Nui>,
+    off: bool,
+}
+
+impl Overlay {
+    fn new(dir: PathBuf, cache: PathBuf, files: scripts::FileIndex) -> Self {
+        Self {
+            dir,
+            cache,
+            files,
+            #[cfg(windows)]
+            nui: None,
+            off: std::env::var_os("AMERICANM_NUI").is_some_and(|v| v == "0"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn apply(&mut self, _e: Effect, _log: &mut Log) {}
+
+    #[cfg(windows)]
+    fn apply(&mut self, e: Effect, log: &mut Log) {
+        use am_nui::Command;
+        if self.off {
+            return;
+        }
+        if self.nui.is_none() {
+            if !matches!(e, Effect::OpenUi { .. }) {
+                return;
+            }
+            let (cache, files) = (self.cache.clone(), self.files.clone());
+            let serve: am_nui::Files =
+                Arc::new(move |res, path| scripts::Host::read(&cache, &files, res, path));
+            match am_nui::start(self.dir.clone(), serve, Arc::new(game_window)) {
+                Ok(n) => {
+                    log.line("UI overlay started");
+                    self.nui = Some(n);
+                }
+                Err(err) => {
+                    log.line(&format!("UI overlay could not start: {err}"));
+                    self.off = true;
+                    return;
+                }
+            }
+        }
+        let c = match e {
+            Effect::OpenUi { resource, path } => Command::Open { resource, path },
+            Effect::CloseUi { resource } => Command::Close { resource },
+            Effect::Ui { resource, json } => Command::Message { resource, json },
+            _ => return,
+        };
+        if let Some(n) = &self.nui
+            && !n.send(c)
+        {
+            log.line("UI overlay ended");
+            self.nui = None;
+            self.off = true;
+        }
+    }
+}
+
+/// This process's main game window: the largest visible top-level window
+/// it owns, leaving out tool windows (the overlay is one).
+#[cfg(windows)]
+fn game_window() -> Option<isize> {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
+        IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+    struct Best {
+        pid: u32,
+        found: Option<(isize, i64)>,
+    }
+    unsafe extern "system" fn each(h: HWND, data: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `data` is the `Best` passed to `EnumWindows` below, alive
+        // for the whole enumeration; the rest are queries on `h`.
+        unsafe {
+            let best = &mut *(data.0 as *mut Best);
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == best.pid
+                && IsWindowVisible(h).as_bool()
+                && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+            {
+                let mut r = RECT::default();
+                if GetClientRect(h, &mut r).is_ok() {
+                    let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+                    if area > 0 && best.found.is_none_or(|(_, a)| area > a) {
+                        best.found = Some((h.0 as isize, area));
+                    }
+                }
+            }
+        }
+        true.into()
+    }
+    let mut best = Best {
+        // SAFETY: no arguments.
+        pid: unsafe { GetCurrentProcessId() },
+        found: None,
+    };
+    // SAFETY: `each` only uses `best` during this call.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut best as *mut Best as isize)) };
+    best.found.map(|(h, _)| h)
+}
+
 /// Reads the player 20 times a second and sends what it finds; sends
-/// nothing while there is no player (loading, menus).
+/// nothing while there is no player (loading, menus). Also keeps the view
+/// scripts read up to date.
 #[cfg(windows)]
 fn sync(
     sender: &am_client_core::StateSender,
     image: usize,
     layout: &player::Layout,
+    view: &Mutex<GameView>,
     log: &mut Log,
 ) {
     const PERIOD: Duration = Duration::from_millis(50);
+    let mem = &am_memscan::SelfProcess;
     let mut last: Option<(player::Reading, Instant)> = None;
     let mut found = false;
+    let mut seat = None;
+    let mut speed = 0.0f32;
     let mut sent = 0u64;
     while !sender.closed() {
         let now = Instant::now();
-        let reading = player::read(&am_memscan::SelfProcess, image, layout);
+        let reading = player::read(mem, image, layout);
         if reading.is_some() != found {
             found = reading.is_some();
             log.line(match reading {
@@ -239,14 +477,26 @@ fn sync(
                 None => "player not found (loading or menu); not sending".into(),
             }.as_str());
         }
+        let paused = game_state::paused(mem, image);
+        let now_seat = reading.and_then(|_| game_state::seat(mem, image));
+        if now_seat != seat {
+            seat = now_seat;
+            log.line(&format!("vehicle seat: {seat:?}"));
+        }
         if let Some(r) = reading {
             let vel = match last {
+                // A teleport or a cell change mid-read is not speed.
                 Some((p, t)) => {
                     let dt = now.duration_since(t).as_secs_f32().max(0.001);
                     std::array::from_fn(|i| (r.pos[i] - p.pos[i]) / dt)
                 }
                 None => [0.0; 3],
             };
+            let v = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+            if v <= am_protocol::limits::MAX_SPEED {
+                // Smooth the 20 Hz differences a little for the HUD.
+                speed += (v - speed) * 0.35;
+            }
             sender.send(r.pos, vel, r.heading);
             sent += 1;
             if sent.is_multiple_of(1200) {
@@ -258,6 +508,18 @@ fn sync(
             last = Some((r, now));
         } else {
             last = None;
+            speed = 0.0;
+        }
+        if let Ok(mut v) = view.lock() {
+            v.pos = reading.map(|r| r.pos);
+            v.heading = reading.map_or(0.0, |r| r.heading);
+            v.speed = speed;
+            v.paused = paused;
+            v.seat = seat.map(|s| match s {
+                game_state::Seat::Driver => am_client_script::Seat::Driver,
+                game_state::Seat::Pilot => am_client_script::Seat::Pilot,
+                game_state::Seat::Passenger => am_client_script::Seat::Passenger,
+            });
         }
         std::thread::sleep(PERIOD.saturating_sub(now.elapsed()));
     }
