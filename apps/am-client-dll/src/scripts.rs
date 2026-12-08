@@ -36,11 +36,26 @@ pub struct Host {
     ui: HashSet<String>,
 }
 
+/// Makes a resource's files readable through the index.
+pub fn index(files: &FileIndex, r: &ClientResource) {
+    if let Ok(mut index) = files.write() {
+        for f in &r.files {
+            index.insert((r.name.clone(), f.path.clone()), f.blake3);
+        }
+    }
+}
+
 impl Host {
     pub fn new(cache: PathBuf) -> Self {
+        Self::with_files(cache, FileIndex::default())
+    }
+
+    /// A host whose file index is shared with others (the loading screen
+    /// serves resource pages from it before the scripts start).
+    pub fn with_files(cache: PathBuf, files: FileIndex) -> Self {
         Self {
             cache,
-            files: FileIndex::default(),
+            files,
             running: Vec::new(),
             ui: HashSet::new(),
         }
@@ -64,11 +79,7 @@ impl Host {
     /// opens its UI page.
     pub fn start(&mut self, r: &ClientResource) -> Vec<Effect> {
         let mut fx = self.stop(&r.name);
-        if let Ok(mut index) = self.files.write() {
-            for f in &r.files {
-                index.insert((r.name.clone(), f.path.clone()), f.blake3);
-            }
-        }
+        index(&self.files, r);
         if let Some(page) = &r.ui_page {
             self.ui.insert(r.name.clone());
             fx.push(Effect::OpenUi {
@@ -196,6 +207,7 @@ mod tests {
             ],
             scripts: vec!["client.lua".into()],
             ui_page: Some("ui/index.html".into()),
+            loadscreen: None,
         }
     }
 

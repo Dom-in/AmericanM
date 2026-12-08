@@ -30,10 +30,14 @@ pub mod boot;
 pub mod game_state;
 #[cfg(windows)]
 pub mod hook;
+#[cfg(windows)]
+mod loading;
 pub mod player;
 #[cfg(windows)]
 mod probe;
 pub mod scripts;
+#[cfg(windows)]
+mod ui;
 
 /// larp's file name for its prepared copy of the title
 /// (`larp_loader::PreparedImage::file_name`).
@@ -98,6 +102,9 @@ fn boot_watch(log: &mut Log, image: usize) {
     let mut seen: Vec<Option<u64>> = vec![None; watch.len()];
     let t0 = Instant::now();
     let mut last = (u32::MAX, u32::MAX, false, false);
+    let mut paired = 0;
+    let mut load_seen = false;
+    let mut load_last = u32::MAX;
     while t0.elapsed() < Duration::from_secs(600) {
         let (session, run) = boot::states();
         let (signal, started, ticks) = boot::status();
@@ -107,7 +114,36 @@ fn boot_watch(log: &mut Log, image: usize) {
                 "boot {:.1} s: session state {session}, run state {run}, UI signal {signal}, world running {started} ({ticks} ticks)",
                 t0.elapsed().as_secs_f32()
             ));
+            if let Some(text) = boot_step(session, run, started) {
+                loading::step(if started { "world" } else { "session" }, text);
+            }
             last = now;
+        }
+        if boot::pads_paired() != paired {
+            paired = boot::pads_paired();
+            log.line(&format!(
+                "boot {:.1} s: pad paired with the player ({paired} so far)",
+                t0.elapsed().as_secs_f32()
+            ));
+        }
+        let load = boot::load_screen();
+        if load != load_last {
+            log.line(&format!(
+                "boot {:.1} s: game loading screen type {load}",
+                t0.elapsed().as_secs_f32()
+            ));
+            load_last = load;
+            load_seen |= load != 0;
+        }
+        if started && load_seen && load == 0 {
+            loading::world_ready();
+        }
+        for (hash, allowed) in boot::take_script_requests() {
+            log.line(&format!(
+                "boot {:.1} s: script {hash:#010x} {}",
+                t0.elapsed().as_secs_f32(),
+                if allowed { "started" } else { "blocked" }
+            ));
         }
         for (rva, old) in watch.iter().zip(seen.iter_mut()) {
             let mut b = [0u8; 8];
@@ -125,6 +161,20 @@ fn boot_watch(log: &mut Log, image: usize) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// What the loading screen says for a boot state, if anything.
+#[cfg(windows)]
+fn boot_step(session: u32, run: u32, started: bool) -> Option<&'static str> {
+    Some(match (session, run, started) {
+        (_, _, true) => "Loading the world",
+        (1, _, _) => "Starting the game session",
+        (3, _, _) => "Signing in the local profile",
+        (6, _, _) => "Loading the profile",
+        (13, _, _) => "Running the game's startup checks",
+        (0, 1, _) => "Preparing the world",
+        _ => return None,
+    })
 }
 
 /// The client's whole life, on its own thread.
@@ -150,6 +200,17 @@ pub fn run() {
                 match boot::install(base) {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
+                        if let Some(home) = std::env::var_os("AMERICANM_HOME") {
+                            let dir = PathBuf::from(home).join("nui");
+                            let mut l = log.try_clone();
+                            let _ = std::thread::Builder::new()
+                                .name("americanm-loading".into())
+                                .spawn(move || {
+                                    loading::run(&mut l, dir, || {
+                                        boot::states().0 != 0 && game_window().is_some()
+                                    })
+                                });
+                        }
                         let mut boot_log = log.try_clone();
                         let _ = std::thread::Builder::new()
                             .name("americanm-boot".into())
@@ -210,6 +271,8 @@ fn session(
         .enable_all()
         .build()?;
     rt.block_on(async {
+        #[cfg(windows)]
+        loading::step("server", format!("Connecting to {server}"));
         let pinned = known.get(server);
         let mut s = am_client_core::join(
             &am_client_core::JoinOptions {
@@ -226,11 +289,45 @@ fn session(
             known.pin(server, &s.connected.fingerprint)?;
         }
         log.line(&format!("joined {} as player {}", s.info.name, s.player_id));
+        #[cfg(windows)]
+        loading::server(&s.info.name);
+        #[cfg(windows)]
+        loading::step(
+            "server",
+            format!("Joined {}; downloading resources", s.info.name),
+        );
         let n = s.sync_resources(&paths.resource_cache()).await?;
         log.line(&format!(
             "{} resources ready ({n} files downloaded)",
             s.resources.len()
         ));
+        #[cfg(windows)]
+        loading::step(
+            "resources",
+            format!(
+                "{} resources ready ({n} files downloaded)",
+                s.resources.len()
+            ),
+        );
+        let files = scripts::FileIndex::default();
+        for r in &s.resources {
+            scripts::index(&files, r);
+        }
+        #[cfg(windows)]
+        {
+            let (cache, f) = (paths.resource_cache(), files.clone());
+            ui::set_resource_files(Arc::new(move |res, path| {
+                scripts::Host::read(&cache, &f, res, path)
+            }));
+            if let Some((r, page)) = s
+                .resources
+                .iter()
+                .find_map(|r| Some((r, r.loadscreen.as_ref()?)))
+            {
+                log.line(&format!("loading screen from resource {}", r.name));
+                loading::use_page(&r.name, page);
+            }
+        }
         // Other players' state, logged every 2 s until they can be shown in
         // the game (needs ped spawning, M3).
         let conn = s.conn.clone();
@@ -302,7 +399,17 @@ fn session(
             let mut script_log = log.try_clone();
             let _ = std::thread::Builder::new()
                 .name("americanm-scripts".into())
-                .spawn(move || script_loop(cache, ui_dir, &inbox, &outbox, &view, &mut script_log));
+                .spawn(move || {
+                    script_loop(
+                        cache,
+                        ui_dir,
+                        files,
+                        &inbox,
+                        &outbox,
+                        &view,
+                        &mut script_log,
+                    )
+                });
         }
 
         let cache = paths.resource_cache();
@@ -360,6 +467,7 @@ enum ToScripts {
 fn script_loop(
     cache: PathBuf,
     ui_dir: PathBuf,
+    files: scripts::FileIndex,
     inbox: &std::sync::mpsc::Receiver<ToScripts>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     view: &Mutex<GameView>,
@@ -367,8 +475,8 @@ fn script_loop(
 ) {
     use std::sync::mpsc::TryRecvError;
     const PERIOD: Duration = Duration::from_millis(10);
-    let mut host = scripts::Host::new(cache.clone());
-    let mut ui = Overlay::new(ui_dir, cache, host.files());
+    let mut host = scripts::Host::with_files(cache, files);
+    let mut ui = Overlay::new(ui_dir);
     loop {
         let now = Instant::now();
         let mut fx = Vec::new();
@@ -401,27 +509,17 @@ fn script_loop(
     }
 }
 
-/// Resource UI pages over the game window, started with the first page
-/// (`AMERICANM_NUI=0` turns it off).
+/// Resource UI pages over the game window, through the shared overlay
+/// ([`ui`]), started with the first page (`AMERICANM_NUI=0` turns it off).
 struct Overlay {
+    #[cfg_attr(not(windows), allow(dead_code))]
     dir: PathBuf,
-    cache: PathBuf,
-    files: scripts::FileIndex,
-    #[cfg(windows)]
-    nui: Option<am_nui::Nui>,
     off: bool,
 }
 
 impl Overlay {
-    fn new(dir: PathBuf, cache: PathBuf, files: scripts::FileIndex) -> Self {
-        Self {
-            dir,
-            cache,
-            files,
-            #[cfg(windows)]
-            nui: None,
-            off: std::env::var_os("AMERICANM_NUI").is_some_and(|v| v == "0"),
-        }
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, off: false }
     }
 
     #[cfg(not(windows))]
@@ -433,45 +531,28 @@ impl Overlay {
         if self.off {
             return;
         }
-        if self.nui.is_none() {
-            if !matches!(e, Effect::OpenUi { .. }) {
-                return;
-            }
-            let (cache, files) = (self.cache.clone(), self.files.clone());
-            let serve: am_nui::Files =
-                Arc::new(move |res, path| scripts::Host::read(&cache, &files, res, path));
-            match am_nui::start(self.dir.clone(), serve, Arc::new(game_window)) {
-                Ok(n) => {
-                    log.line("UI overlay started");
-                    self.nui = Some(n);
-                }
-                Err(err) => {
-                    log.line(&format!("UI overlay could not start: {err}"));
+        let c = match e {
+            Effect::OpenUi { resource, path } => {
+                if let Err(err) = ui::start(self.dir.clone()) {
+                    log.line(&format!("resource pages off: {err}"));
                     self.off = true;
                     return;
                 }
+                Command::Open { resource, path }
             }
-        }
-        let c = match e {
-            Effect::OpenUi { resource, path } => Command::Open { resource, path },
             Effect::CloseUi { resource } => Command::Close { resource },
             Effect::Ui { resource, json } => Command::Message { resource, json },
             _ => return,
         };
-        if let Some(n) = &self.nui
-            && !n.send(c)
-        {
-            log.line("UI overlay ended");
-            self.nui = None;
-            self.off = true;
-        }
+        // A message before any page opened has nowhere to go.
+        let _ = ui::send(c);
     }
 }
 
 /// This process's main game window: the largest visible top-level window
 /// it owns, leaving out tool windows (the overlay is one).
 #[cfg(windows)]
-fn game_window() -> Option<isize> {
+pub(crate) fn game_window() -> Option<isize> {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{

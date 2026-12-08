@@ -510,6 +510,7 @@ fn launch(
         am_translation::Mode::Multiplayer
     };
     let mut session = Vec::new();
+    let mut loading = None;
     if !single_player {
         session.push(("AMERICANM_SESSION".to_owned(), "1".to_owned()));
         session.push((
@@ -520,6 +521,15 @@ fn launch(
         if probe {
             session.push(("AMERICANM_PROBE".to_owned(), "1".to_owned()));
         }
+        let run_dir = ctx.paths.root.join("run");
+        std::fs::create_dir_all(&run_dir)?;
+        let file = run_dir.join("loading.txt");
+        std::fs::write(&file, "")?;
+        session.push((
+            am_shared::loading::ENV.to_owned(),
+            file.display().to_string(),
+        ));
+        loading = Some(file);
     }
     if let Some(addr) = &connect {
         let sa = resolve(addr)?;
@@ -567,7 +577,10 @@ fn launch(
             "warning: {CLIENT_DLL} not found beside the launcher; starting without the AmericanM client"
         );
     }
-    let mut child = plan.spawn()?;
+    let mut child = match &loading {
+        Some(file) => spawn_reporting(&plan, file)?,
+        None => plan.spawn()?,
+    };
     println!("started (pid {}); waiting for the game to exit", child.id());
     let status = child.wait()?;
     println!("game exited: {status}");
@@ -754,4 +767,53 @@ fn parse_point(s: &str) -> std::result::Result<[f32; 3], String> {
         .map(|p| p.trim().parse::<f32>().map_err(|e| e.to_string()))
         .collect::<std::result::Result<_, _>>()?;
     <[f32; 3]>::try_from(v).map_err(|_| "expected x,y,z".into())
+}
+
+/// Starts the game with the layer's output read by us: every line is
+/// passed on to our own output unchanged, and the lines that mark a
+/// loading step are appended to `file` for the loading screen.
+fn spawn_reporting(plan: &LaunchPlan, file: &Path) -> Result<std::process::Child> {
+    use std::process::Stdio;
+    let mut child = plan
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting {}", plan.program.display()))?;
+    let out = std::sync::Arc::new(std::sync::Mutex::new(
+        std::fs::OpenOptions::new().append(true).open(file)?,
+    ));
+    fn pump<R: std::io::Read + Send + 'static>(
+        from: R,
+        to_err: bool,
+        out: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+    ) {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut r = std::io::BufReader::new(from);
+            let mut raw = Vec::new();
+            // Lines as bytes: the layer may print text that is not UTF-8.
+            while r.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
+                if to_err {
+                    let _ = std::io::stderr().write_all(&raw);
+                } else {
+                    let _ = std::io::stdout().write_all(&raw);
+                }
+                if let Some(step) =
+                    am_shared::loading::from_layer_line(&String::from_utf8_lossy(&raw))
+                    && let Ok(mut f) = out.lock()
+                {
+                    let _ = writeln!(f, "{}", step.encode());
+                }
+                raw.clear();
+            }
+        });
+    }
+    if let Some(o) = child.stdout.take() {
+        pump(o, false, out.clone());
+    }
+    if let Some(e) = child.stderr.take() {
+        pump(e, true, out);
+    }
+    Ok(child)
 }

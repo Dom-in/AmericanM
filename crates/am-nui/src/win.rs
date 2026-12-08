@@ -15,9 +15,10 @@ use tao::window::WindowBuilder;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsIconic,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW,
-    SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GW_HWNDPREV, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    HWND_TOPMOST, IsIconic, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::{Response, StatusCode, header::CONTENT_TYPE};
@@ -51,6 +52,26 @@ pub fn start(data_dir: PathBuf, files: Files, target: Target) -> Result<Nui, Str
         .spawn(move || run(data_dir, files, target, tx))
         .map_err(|e| e.to_string())?;
     rx.recv().map_err(|_| "the UI thread ended".to_owned())?
+}
+
+/// Whether `ours` is above `game` in the z-order.
+fn above(ours: HWND, game: isize) -> bool {
+    let mut h = HWND(game as *mut _);
+    // SAFETY: z-order queries; a stale handle ends the walk.
+    unsafe {
+        for _ in 0..4096 {
+            match GetWindow(h, GW_HWNDPREV) {
+                Ok(prev) if !prev.is_invalid() => {
+                    if prev == ours {
+                        return true;
+                    }
+                    h = prev;
+                }
+                _ => return false,
+            }
+        }
+    }
+    false
 }
 
 fn client_rect(hwnd: isize) -> Option<(i32, i32, u32, u32)> {
@@ -115,6 +136,7 @@ fn run(
     let mut pages: HashMap<String, WebView> = HashMap::new();
     let mut size = PhysicalSize::new(800u32, 600u32);
     let mut shown = false;
+    let mut placed: Option<(i32, i32, u32, u32)> = None;
     let mut last_follow = Instant::now() - FOLLOW;
     // Debug aid: show whenever the target is visible, even behind other
     // windows (for checking a page without taking the focus).
@@ -183,6 +205,15 @@ fn run(
                         let _ = p.set_bounds(full(size));
                     }
                 }
+                // Moved or raised only when needed: re-raising a topmost
+                // window over the game every pass fights the game's own
+                // topmost window and makes both flicker.
+                let moved = placed != Some((x, y, w, h));
+                let game = game.unwrap_or_default();
+                if !moved && shown && above(hwnd, game) {
+                    return;
+                }
+                placed = Some((x, y, w, h));
                 // SAFETY: as above.
                 unsafe {
                     let _ = SetWindowPos(
@@ -211,6 +242,7 @@ fn run(
                     );
                 }
                 shown = false;
+                placed = None;
             }
             None => {}
         }

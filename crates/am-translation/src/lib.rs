@@ -434,6 +434,16 @@ impl LaunchPlan {
     }
 
     pub fn spawn(&self) -> Result<Child> {
+        let mut cmd = self.command();
+        cmd.spawn().map_err(|source| Error::Spawn {
+            path: self.program.clone(),
+            source,
+        })
+    }
+
+    /// The command [`Self::spawn`] runs, for callers that set up its
+    /// input and output themselves.
+    pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args).current_dir(&self.cwd);
         for (k, v) in &self.env {
@@ -444,10 +454,7 @@ impl LaunchPlan {
                 cmd.env(k, v);
             }
         }
-        cmd.spawn().map_err(|source| Error::Spawn {
-            path: self.program.clone(),
-            source,
-        })
+        cmd
     }
 }
 
