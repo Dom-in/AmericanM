@@ -138,6 +138,7 @@
           <button data-tab="all" class="on">All</button>
           <button data-tab="fav">Favorites</button>
           <button data-tab="recent">Recent</button>
+          <button data-tab="lan">LAN</button>
         </div>
         <input class="search" id="search" placeholder="Search" spellcheck="false">
         <button class="icon-btn" id="refresh" title="Ask every server again">Refresh</button>
@@ -217,7 +218,7 @@
     if (!state) return [];
     const q = query.toLowerCase();
     return state.servers.filter((s) =>
-      (tab === "all" || (tab === "fav" && s.favorite) || (tab === "recent" && s.last)) &&
+      (tab === "all" || (tab === "fav" && s.favorite) || (tab === "recent" && s.last) || (tab === "lan" && (s.lan || (s.local && s.online)))) &&
       (!q || (s.name || "").toLowerCase().includes(q) || s.addr.includes(q)));
   }
 
@@ -228,7 +229,7 @@
     if (!list.length) {
       const e = document.createElement("div");
       e.className = "empty";
-      e.textContent = tab === "fav" ? "No favorites yet: star a server to keep it here." : "No servers here. Join one by address on the right.";
+      e.textContent = tab === "fav" ? "No favorites yet: star a server to keep it here." : tab === "lan" ? "No servers found on your network. Refresh to look again." : "No servers here. Join one by address on the right.";
       rows.append(e);
     }
     for (const s of list) {
@@ -245,6 +246,7 @@
       b.textContent = s.name || s.addr;
       const small = document.createElement("small");
       small.textContent = s.online === false ? s.addr + " · not answering" : (s.description ? s.description + " · " : "") + s.addr;
+      if (s.lan && !s.local) small.textContent = "LAN · " + small.textContent;
       name.append(b, small);
       const players = document.createElement("span");
       players.className = "num";

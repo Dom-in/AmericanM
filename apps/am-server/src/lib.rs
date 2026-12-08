@@ -127,6 +127,20 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
     });
     let (tx, rx) = std::sync::mpsc::channel();
     runtime.spawn(net::accept_loop(endpoint, shared.clone(), tx.clone()));
+    if cfg.lan {
+        let port = addr.port();
+        runtime.spawn(async move {
+            match am_net::lan::bind(am_net::lan::PORT).await {
+                Ok(s) => {
+                    tracing::info!(port = am_net::lan::PORT, "answering LAN searches");
+                    am_net::lan::answer(s, port).await;
+                }
+                // Another server on this PC has it; this one is still
+                // reachable by address.
+                Err(e) => tracing::info!("LAN search not answered: {e}"),
+            }
+        });
+    }
     let sim = sim::Sim::new(cfg, dir.to_owned(), shared, rx)?;
     let sim = std::thread::Builder::new()
         .name("am-sim".into())
