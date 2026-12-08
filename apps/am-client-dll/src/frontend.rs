@@ -567,6 +567,16 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
         note(format!("overlay did not start: {e}"));
         return;
     }
+    // The game's mouse camera needs raw mouse input on the game's window.
+    let raw: Vec<String> = am_nui::raw_input_targets()
+        .iter()
+        .map(|(page, usage, hwnd)| format!("{page:x}/{usage:x} -> {hwnd:#x}"))
+        .collect();
+    note(format!(
+        "raw input: {} (game window {:#x})",
+        raw.join(", "),
+        crate::game_window().unwrap_or(0)
+    ));
     let mut menu_open = false;
     let mut console_open = false;
     let mut console_page = false;

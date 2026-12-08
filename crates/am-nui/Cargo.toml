@@ -9,7 +9,7 @@ publish.workspace = true
 [target.'cfg(windows)'.dependencies]
 wry = { version = "0.58", default-features = false }
 tao = "0.38"
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

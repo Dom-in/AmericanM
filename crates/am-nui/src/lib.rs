@@ -108,7 +108,7 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{Nui, start};
+pub use win::{Nui, raw_input_targets, start};
 
 #[cfg(test)]
 mod tests {
