@@ -294,6 +294,29 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
     with(|s| {
         // AMERICANM_TEST_PED=1: four stand-in remote players around the local
         // one (3 m north, east, south, west), to see characters with one game.
+        // AMERICANM_TEST_PED=walk: one stand-in walking a 4 m circle around
+        // where the local player first was, at 1.5 m/s.
+        if test_walk()
+            && let Some(r) =
+                crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+        {
+            static CENTRE: Mutex<Option<([f32; 3], std::time::Instant)>> = Mutex::new(None);
+            let (c, t0) = *CENTRE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert((r.pos, std::time::Instant::now()));
+            let (radius, speed) = (4.0f32, 1.5f32);
+            let a = t0.elapsed().as_secs_f32() * speed / radius;
+            let (sa, ca) = a.sin_cos();
+            s.wanted.insert(
+                TEST_ID,
+                Target {
+                    pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
+                    vel: [-speed * sa, speed * ca, 0.0],
+                    heading: a,
+                },
+            );
+        }
         if test_ped()
             && let Some(r) =
                 crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
@@ -354,7 +377,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         for (id, t) in wanted {
             match s.peds.get(&id) {
                 // Stand-ins stay where they were made (AMERICANM_TEST_PED).
-                Some(_) if id > TEST_ID - 4 => {}
+                Some(_) if test_ped() && id > TEST_ID - 4 => {}
                 // Not moved until seen drawn.
                 Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
                 Some(&ped) => {
@@ -512,6 +535,10 @@ mod tests {
 
 /// The first stand-in player's id (counting down; no server gives these out).
 const TEST_ID: u32 = u32::MAX;
+
+fn test_walk() -> bool {
+    std::env::var_os("AMERICANM_TEST_PED").is_some_and(|v| v == "walk")
+}
 
 fn test_ped() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
