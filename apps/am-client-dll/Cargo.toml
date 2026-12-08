@@ -15,6 +15,7 @@ am-client-core.workspace = true
 am-game.workspace = true
 am-net.workspace = true
 am-protocol.workspace = true
+am-script-lua.workspace = true
 am-shared.workspace = true
 am-memscan.workspace = true
 am-client-script.workspace = true

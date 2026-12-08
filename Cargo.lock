@@ -41,6 +41,7 @@ dependencies = [
  "am-net",
  "am-nui",
  "am-protocol",
+ "am-script-lua",
  "am-server",
  "am-shared",
  "blake3",

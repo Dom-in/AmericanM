@@ -58,6 +58,8 @@ pub struct Host {
     running: Vec<(String, ClientScript)>,
     /// Resources whose UI page is open.
     ui: HashSet<String>,
+    /// The server's entities as this client sees them, for scripts.
+    entities: Option<Arc<dyn am_script_lua::EntityHost>>,
 }
 
 /// Makes a resource's files readable through the index.
@@ -83,7 +85,13 @@ impl Host {
             store: SharedStore::default(),
             running: Vec::new(),
             ui: HashSet::new(),
+            entities: None,
         }
+    }
+
+    /// Scripts started from now on read entities from `host`.
+    pub fn set_entities(&mut self, host: Arc<dyn am_script_lua::EntityHost>) {
+        self.entities = Some(host);
     }
 
     pub fn files(&self) -> FileIndex {
@@ -122,6 +130,11 @@ impl Host {
                 return fx;
             }
         };
+        if let Some(h) = &self.entities
+            && let Err(e) = script.install_entities(h.clone())
+        {
+            fx.push(Effect::Log(format!("[{}] entity functions: {e}", r.name)));
+        }
         for path in &r.scripts {
             let Some(bytes) = Self::read(&self.cache, &self.files, &r.name, path) else {
                 fx.push(Effect::Log(format!(
@@ -237,6 +250,60 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
     })
 }
 
+/// The client's copy of the server's entities, shared between the session
+/// (which fills it) and the scripts (which read it).
+pub type SharedMirror = Arc<std::sync::Mutex<am_client_core::entities::EntityMirror>>;
+
+/// Scripts' read-only view of [`SharedMirror`]: entities are made and
+/// deleted on the server.
+pub struct MirrorHost(pub SharedMirror);
+
+impl am_script_lua::EntityHost for MirrorHost {
+    fn create(
+        &self,
+        _: am_protocol::EntityKind,
+        _: u32,
+        _: [f32; 3],
+        _: f32,
+    ) -> Option<am_protocol::EntityId> {
+        None
+    }
+    fn delete(&self, _: am_protocol::EntityId) -> bool {
+        false
+    }
+    fn get(
+        &self,
+        id: am_protocol::EntityId,
+    ) -> Option<(
+        am_protocol::EntityKind,
+        u32,
+        am_protocol::EntityState,
+        Option<am_protocol::PlayerId>,
+    )> {
+        let m = self.0.lock().ok()?;
+        m.get(id).map(|e| (e.kind, e.model, e.state, e.owner))
+    }
+    fn all(&self, kind: Option<am_protocol::EntityKind>) -> Vec<am_protocol::EntityId> {
+        self.0.lock().map(|m| m.all(kind)).unwrap_or_default()
+    }
+    // Buckets are the server's business; a client only sees its own.
+    fn entity_bucket(&self, _: am_protocol::EntityId) -> Option<u32> {
+        None
+    }
+    fn set_entity_bucket(&self, _: am_protocol::EntityId, _: u32) -> bool {
+        false
+    }
+    fn player_bucket(&self, _: am_protocol::PlayerId) -> Option<u32> {
+        None
+    }
+    fn set_player_bucket(&self, _: am_protocol::PlayerId, _: u32) -> bool {
+        false
+    }
+    fn writable(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +346,43 @@ mod tests {
             ui_page: Some("ui/index.html".into()),
             loadscreen: None,
         }
+    }
+
+    #[test]
+    fn scripts_read_the_entity_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirror = SharedMirror::default();
+        mirror.lock().unwrap().created(am_protocol::EntityInfo {
+            id: 3,
+            kind: am_protocol::EntityKind::Vehicle,
+            model: 42,
+            state: am_protocol::EntityState {
+                pos: [5.0, 6.0, 7.0],
+                ..Default::default()
+            },
+            owner: Some(1),
+        });
+        let mut host = Host::new(dir.path().into());
+        host.set_entities(Arc::new(MirrorHost(mirror)));
+        let fx = host.start(&ClientResource {
+            name: "cars".into(),
+            version: "1".into(),
+            files: vec![put(
+                dir.path(),
+                "client.lua",
+                r#"local v = GetAllVehicles()
+                local x = GetEntityCoords(v[1])
+                print(#v, x, GetEntityModel(v[1]), NetworkGetEntityOwner(v[1]), CreateVehicle == nil)"#,
+            )],
+            scripts: vec!["client.lua".into()],
+            ui_page: None,
+            loadscreen: None,
+        });
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::Log(t) if t.ends_with("1\t5\t42\t1\ttrue"))),
+            "{fx:?}"
+        );
     }
 
     #[test]
