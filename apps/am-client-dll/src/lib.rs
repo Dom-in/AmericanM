@@ -476,6 +476,13 @@ pub fn run() {
             if boot::supported(&build)
                 && std::env::var_os("AMERICANM_BOOT_SCREENS").is_none_or(|v| v != "1")
             {
+                // With a menu the world waits for a connect (AMERICANM_HOME:
+                // the menu's files; without it nothing would release it).
+                if std::env::var_os("AMERICANM_HOME").is_some()
+                    && std::env::var_os("AMERICANM_WORLD_AT_START").is_none_or(|v| v != "1")
+                {
+                    boot::hold();
+                }
                 match boot::install(base) {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
@@ -561,7 +568,11 @@ pub fn run() {
                                 .name("americanm-loading".into())
                                 .spawn(move || {
                                     loading::run(&mut l, dir, || {
-                                        boot::states().0 != 0 && game_window().is_some()
+                                        // After a connect lets the world load:
+                                        // the menu comes first.
+                                        boot::released()
+                                            && boot::states().0 != 0
+                                            && game_window().is_some()
                                     })
                                 });
                         }
@@ -624,15 +635,21 @@ fn front(log: &mut Log, image: Option<usize>, build: &str) {
     }
     let Some(home) = std::env::var_os("AMERICANM_HOME").map(PathBuf::from) else {
         log.line("no AMERICANM_HOME: no menu");
+        boot::release();
         return;
     };
-    // The menu comes once the boot is over (the loading screen has gone).
-    log.line("main menu: waiting for the world");
-    while !loading::is_ready() {
+    // The menu comes once the title's window is up and its boot waits for
+    // us (or, with the world let start, once the loading screen is gone).
+    log.line("main menu: waiting for the title");
+    while !(boot::released() && loading::is_ready()
+        || !boot::released() && boot::waiting() && game_window().is_some())
+    {
         std::thread::sleep(Duration::from_millis(200));
     }
-    log.line("main menu: world ready");
-    std::thread::sleep(Duration::from_millis(1600));
+    log.line("main menu: shown");
+    if boot::released() {
+        std::thread::sleep(Duration::from_millis(1600));
+    }
     {
         let dir = home.join("nui");
         let _ = std::thread::Builder::new()
@@ -822,6 +839,20 @@ fn session(
             {
                 log.line(&format!("loading screen from resource {}", r.name));
                 loading::use_page(&r.name, page);
+            }
+            // The first connect starts the world, under the server's loading
+            // screen; the session goes on once it is ready.
+            if !boot::released() {
+                log.line("starting the world");
+                loading::step("game", "Loading the world");
+                frontend::with(|f| f.show(frontend::Screen::Hidden));
+                boot::release();
+            }
+            while boot::installed() && !loading::is_ready() {
+                if left_by_request() {
+                    return Ok((SessionEnd::Left, None));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         // Other players' state, logged every 2 s until they can be shown in

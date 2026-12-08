@@ -24,6 +24,9 @@
     cursor: default;
     user-select: none;
   }
+  /* A random picture from the player's backgrounds folder, dimmed. */
+  .photo { position: fixed; inset: 0; background-size: cover; background-position: center; opacity: 0; transition: opacity 1s ease; }
+  .photo.on { opacity: .45; }
   /* A slow light drifting across the backdrop; one composited layer, no
      repaint of the text above it. */
   .glow {
@@ -47,7 +50,7 @@
     padding: 5vh 6vw 7vh;
     transition: opacity 1.2s ease;
   }
-  body.done .page, body.done .glow { opacity: 0; transition: opacity 1.2s ease; }
+  body.done .page, body.done .glow, body.done .photo { opacity: 0; transition: opacity 1.2s ease; }
   header {
     display: flex;
     justify-content: space-between;
@@ -157,6 +160,7 @@
 </style>
 </head>
 <body>
+<div class="photo" id="photo"></div>
 <div class="glow"></div>
 <div class="page">
   <header><b>AmericanM</b><span id="clock">0:00</span></header>
@@ -173,6 +177,14 @@
   </div>
 </div>
 <script>
+  // A random background from <home>/backgrounds (served as bg/<file>).
+  fetch("bg/list.json").then((r) => r.ok ? r.json() : []).then((list) => {
+    if (!list.length) return;
+    const url = "bg/" + encodeURIComponent(list[Math.floor(Math.random() * list.length)]);
+    const img = new Image();
+    img.onload = () => { const p = document.getElementById("photo"); p.style.backgroundImage = `url("${url}")`; p.classList.add("on"); };
+    img.src = url;
+  }).catch(() => {});
   // The stages in order, with the share of the bar each one is worth (by
   // how long it usually takes) and the step names that belong to it.
   const STAGES = [

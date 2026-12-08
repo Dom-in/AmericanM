@@ -175,9 +175,10 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
     // No window of ours before the title has made its own: one made during
     // its system init broke the title's window setup (it asserted, frame 0).
     // Steps found meanwhile are kept and shown once the page is up.
+    // (A menu may hold the world for as long as the player likes: no limit.)
     while !can_show() {
         pull();
-        if t0.elapsed() >= LONGEST {
+        if t0.elapsed() >= LONGEST && crate::boot::released() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -189,6 +190,7 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
     let mut shown: Option<(String, String)> = None;
     let mut last_send = t0;
     let mut ready_at = None;
+    let shown_at = Instant::now();
     log.line("loading screen shown");
     loop {
         pull();
@@ -229,7 +231,7 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
         if ready && ready_at.is_none() {
             ready_at = Some(Instant::now());
         }
-        if ready_at.is_some_and(|t| t.elapsed() >= LINGER) || t0.elapsed() >= LONGEST {
+        if ready_at.is_some_and(|t| t.elapsed() >= LINGER) || shown_at.elapsed() >= LONGEST {
             crate::ui::send(Command::Close { resource: want.0 });
             log.line(&format!(
                 "loading screen closed after {:.1} s",

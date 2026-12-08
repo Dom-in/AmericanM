@@ -18,7 +18,7 @@ static NUI: OnceLock<Mutex<Option<Nui>>> = OnceLock::new();
 fn builtin(path: &str) -> Option<Vec<u8>> {
     match path {
         "loading/index.html" => Some(include_bytes!("../ui/loading/index.html").to_vec()),
-        _ => None,
+        _ => crate::frontend::menu_file(path),
     }
 }
 
@@ -45,8 +45,11 @@ pub fn start(data_dir: std::path::PathBuf) -> Result<(), String> {
                     .then(|| include_bytes!("../ui/debug/index.html").to_vec());
             }
             if res == crate::frontend::RESOURCE {
-                return (path == crate::frontend::PAGE)
-                    .then(|| include_bytes!("../ui/menu/index.html").to_vec());
+                return if path == crate::frontend::PAGE {
+                    Some(include_bytes!("../ui/menu/index.html").to_vec())
+                } else {
+                    crate::frontend::menu_file(path)
+                };
             }
             if res == crate::console::RESOURCE {
                 return (path == crate::console::PAGE)
