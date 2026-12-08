@@ -135,10 +135,10 @@ fn boot_watch(log: &mut Log, image: usize) {
             }
         }
         if boot::spawns().0 != spawns {
-            let (n, off) = boot::spawns();
+            let (n, off, [x, y, z]) = boot::spawns();
             spawns = n;
             log.line(&format!(
-                "boot {:.1} s: player put at the spawn ({n} times; it was {off:.1} m away)",
+                "boot {:.1} s: player put at the spawn ({n} times; it was {off:.1} m away, at ({x:.1}, {y:.1}, {z:.1}))",
                 t0.elapsed().as_secs_f32()
             ));
         }

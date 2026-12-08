@@ -450,6 +450,9 @@ static SPAWNS: AtomicUsize = AtomicUsize::new(0);
 /// When the hold last put the player back, and how far away it was (m, f32 bits).
 static LAST_PUT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static LAST_OFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Where the player was before the last put (x, y, z as f32 bits).
+static LAST_FROM: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
 /// When we ended the loading screen.
 static LOAD_ENDED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
@@ -468,13 +471,19 @@ pub fn set_spawn_slot(slot: usize) {
     SPAWN_SLOT.store(slot, Ordering::Relaxed);
 }
 
-/// Times the local player was put (back) at the spawn.
-pub fn spawns() -> (usize, f32) {
+/// Times the local player was put (back) at the spawn, how far away it
+/// was the last time and where.
+pub fn spawns() -> (usize, f32, [f32; 3]) {
     (
         SPAWNS.load(Ordering::Relaxed),
         f32::from_bits(LAST_OFF.load(Ordering::Relaxed)),
+        std::array::from_fn(|i| f32::from_bits(LAST_FROM[i].load(Ordering::Relaxed))),
     )
 }
+
+/// How far (m) from the spawn a player may be while the hold lasts (the
+/// spots of the first eight players are within 10 m).
+const NEAR_SPAWN: f32 = 12.0;
 
 fn spawn_point() -> [f32; 3] {
     let [x, y, z] = SPAWN;
@@ -514,12 +523,18 @@ fn hold_spawn(image: usize, start: bool) {
         };
         let here = here.pos;
         let want = spawn_point();
-        let d2 = (0..3).map(|i| (here[i] - want[i]).powi(2)).sum::<f32>();
+        // Measured from the spawn itself, not this player's spot on it: the
+        // title may push a player off a spot it finds blocked, and putting
+        // them back there every second would never end.
+        let d2 = (0..3).map(|i| (here[i] - SPAWN[i]).powi(2)).sum::<f32>();
         let mut last = LAST_PUT.lock().unwrap_or_else(|e| e.into_inner());
         let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if start || (d2 > 9.0 && due) {
+        if start || (d2 > NEAR_SPAWN * NEAR_SPAWN && due) {
             *last = Some(std::time::Instant::now());
             LAST_OFF.store(d2.sqrt().to_bits(), Ordering::Relaxed);
+            for (a, v) in LAST_FROM.iter().zip(here) {
+                a.store(v.to_bits(), Ordering::Relaxed);
+            }
             let pos = Pos([want[0], want[1], want[2], 0.0]);
             f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
             SPAWNS.fetch_add(1, Ordering::Relaxed);
