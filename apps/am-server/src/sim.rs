@@ -12,6 +12,7 @@ use am_protocol::{
     Value, limits,
 };
 use am_resources::{Language, Resource, language_of};
+use am_script_lua::store::{Change, SharedStore};
 use am_script_lua::{Action, LuaResource, PlayerView, Target, World};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
@@ -27,6 +28,9 @@ const STATES_PER_DATAGRAM: usize = 32;
 const MAX_VISIBLE: usize = 128;
 /// Events one call may set off through TriggerEvent before the chain is cut.
 const EVENT_CHAIN: usize = 256;
+/// How often every player gets the shared clock again, so the game's own
+/// clock (a little faster or slower than the server's) stays close.
+const WORLD_RESEND: Duration = Duration::from_secs(30);
 
 struct Player {
     name: String,
@@ -71,8 +75,15 @@ pub struct Sim {
     world: Arc<World>,
     world_dirty: bool,
     tick: u32,
+    /// Shared game time at `clock.1`, its rate and the weather.
+    clock: (i64, Instant),
+    minute_ms: u32,
+    weather: String,
+    world_sent: Instant,
     stats: Stats,
     quit: bool,
+    /// ConVars and state bags, shared by every resource.
+    store: SharedStore,
 }
 
 fn split_command(line: &str) -> (String, Vec<String>) {
@@ -97,6 +108,22 @@ impl Sim {
             .map(|t| toml::from_str(&t))
             .transpose()?
             .unwrap_or_default();
+        let store = SharedStore::default();
+        {
+            let mut s = store.lock().unwrap();
+            for (set, replicated) in [(&cfg.convars, false), (&cfg.replicated_convars, true)] {
+                for (name, value) in set {
+                    s.set_convar(name, value, replicated)
+                        .map_err(|e| anyhow::anyhow!("server.toml: {e}"))?;
+                }
+            }
+            s.take_changes();
+        }
+        let (start, minute_ms, weather) = (
+            cfg.world.start()?,
+            cfg.world.minute_ms,
+            cfg.world.weather.clone(),
+        );
         Ok(Self {
             cfg,
             dir,
@@ -111,11 +138,16 @@ impl Sim {
             world: Arc::new(World::default()),
             world_dirty: false,
             tick: 0,
+            clock: (start, Instant::now()),
+            minute_ms,
+            weather,
+            world_sent: Instant::now(),
             stats: Stats {
                 since: Some(Instant::now()),
                 ..Default::default()
             },
             quit: false,
+            store,
         })
     }
 
@@ -192,6 +224,22 @@ impl Sim {
 
     // ----- players -----
 
+    /// `name`, or `name (2)`, `name (3)`, ... if it is in use.
+    fn free_name(&self, name: String) -> String {
+        let taken = |n: &str| {
+            self.players
+                .values()
+                .any(|p| p.name.eq_ignore_ascii_case(n))
+        };
+        if !taken(&name) {
+            return name;
+        }
+        (2..)
+            .map(|i| format!("{name} ({i})"))
+            .find(|n| !taken(n))
+            .unwrap_or(name)
+    }
+
     fn join(
         &mut self,
         name: String,
@@ -203,19 +251,26 @@ impl Sim {
         if self.bans.bans.contains(&principal) {
             return Err("you are banned from this server".into());
         }
+        // The same key again is the same player reconnecting (a game that
+        // crashed or was closed is only noticed when its connection times
+        // out): the old session makes way for the new one.
+        let stale: Vec<PlayerId> = self
+            .players
+            .iter()
+            .filter(|(_, p)| p.principal == principal)
+            .map(|(id, _)| *id)
+            .collect();
+        for old in stale {
+            self.kick(old, "connected again");
+            self.leave(old, "connected again");
+        }
         if self.players.len() >= usize::from(self.cfg.max_players) {
             return Err("the server is full".into());
         }
-        if self.players.values().any(|p| p.principal == principal) {
-            return Err("already connected".into());
-        }
-        if self
-            .players
-            .values()
-            .any(|p| p.name.eq_ignore_ascii_case(&name))
-        {
-            return Err("that name is in use".into());
-        }
+        // Names are labels (players are told apart by their keys): a name
+        // already in use gets a number, as two players on one PC with the
+        // same launcher settings would otherwise be refused.
+        let name = self.free_name(name);
         let id = self.next_id;
         self.next_id += 1;
         let summary = PlayerSummary {
@@ -253,7 +308,27 @@ impl Sim {
                 .iter()
                 .map(|n| self.running[n].view.clone())
                 .collect(),
+            world: self.world_state(),
         };
+        // After the welcome (the connection writes it first): what the
+        // player's scripts can read.
+        let (convars, bags) = {
+            let s = self.store.lock().unwrap();
+            (s.replicated(), s.snapshot())
+        };
+        if !convars.is_empty() {
+            self.send(id, ServerMsg::Convars(convars));
+        }
+        for (bag, key, value) in bags {
+            self.send(
+                id,
+                ServerMsg::StateBag {
+                    bag,
+                    key,
+                    value: encode_list(&[value]),
+                },
+            );
+        }
         self.emit("playerJoining", Some(id), vec![], false);
         Ok((id, welcome))
     }
@@ -265,6 +340,7 @@ impl Sim {
         self.world_dirty = true;
         self.shared.info.write().unwrap().players = self.players.len() as u16;
         info!(id, name = %p.name, reason, "player left");
+        self.store.lock().unwrap().drop_bag(&format!("player:{id}"));
         self.broadcast(
             &ServerMsg::PlayerLeft {
                 id,
@@ -402,6 +478,10 @@ impl Sim {
 
     fn step(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.run_threads();
+        if self.world_sent.elapsed() >= WORLD_RESEND {
+            self.send_world();
+        }
         if self.players.len() < 2 {
             return;
         }
@@ -433,6 +513,44 @@ impl Sim {
             // Dropped if the queue is full: the next tick has newer data.
             let _ = self.players[&id].out.try_send(Out::Datagram(d));
         }
+    }
+
+    // ----- world -----
+
+    fn world_state(&self) -> am_protocol::WorldState {
+        am_protocol::WorldState {
+            time: self.world_now(),
+            minute_ms: self.minute_ms,
+            weather: self.weather.clone(),
+        }
+    }
+
+    fn world_now(&self) -> i64 {
+        am_protocol::WorldState {
+            time: self.clock.0,
+            minute_ms: self.minute_ms,
+            weather: String::new(),
+        }
+        .time_after(self.clock.1.elapsed())
+    }
+
+    fn send_world(&mut self) {
+        self.world_sent = Instant::now();
+        let w = self.world_state();
+        self.broadcast(&ServerMsg::World(w), None);
+    }
+
+    /// Sets the clock (`time`), its rate or the weather, and tells everyone.
+    fn set_world(&mut self, time: Option<i64>, minute_ms: Option<u32>, weather: Option<String>) {
+        let now = time.unwrap_or_else(|| self.world_now());
+        self.clock = (now, Instant::now());
+        if let Some(m) = minute_ms {
+            self.minute_ms = m;
+        }
+        if let Some(w) = weather {
+            self.weather = w;
+        }
+        self.send_world();
     }
 
     // ----- scripting -----
@@ -493,8 +611,85 @@ impl Sim {
         }
     }
 
-    /// Carries out what scripts asked for; returns local events to deliver.
+    /// Resumes every resource's threads and timers that are due, then
+    /// carries out what they asked for.
+    fn run_threads(&mut self) {
+        let now = Instant::now();
+        let world = self.world();
+        let mut actions = Vec::new();
+        for r in &self.order {
+            let res = &self.running[r];
+            if res.lua.threads() == 0 {
+                continue;
+            }
+            res.lua.set_world(world.clone());
+            let (acts, errs) = res.lua.tick(now);
+            for e in errs {
+                warn!(resource = %r, "script thread stopped: {e}");
+            }
+            actions.extend(acts);
+        }
+        for (name, source, args, from_net) in self.apply(actions) {
+            self.emit(&name, source, args, from_net);
+        }
+    }
+
+    /// Carries out what scripts asked for, then sends out and hands to
+    /// change handlers what they changed in the store; returns local
+    /// events to deliver.
     fn apply(&mut self, actions: Vec<Action>) -> Vec<(String, Option<PlayerId>, Vec<Value>, bool)> {
+        let mut locals = self.apply_actions(actions);
+        locals.extend(self.flush_store());
+        locals
+    }
+
+    /// Sends ConVar and state bag changes to the players and runs the
+    /// resources' state bag change handlers (whose own changes go round
+    /// again, at most `EVENT_CHAIN` times).
+    fn flush_store(&mut self) -> Vec<(String, Option<PlayerId>, Vec<Value>, bool)> {
+        let mut locals = Vec::new();
+        for _ in 0..EVENT_CHAIN {
+            let changes = self.store.lock().unwrap().take_changes();
+            if changes.is_empty() {
+                return locals;
+            }
+            let mut actions = Vec::new();
+            for c in changes {
+                match c {
+                    Change::Convars => {
+                        let list = self.store.lock().unwrap().replicated();
+                        self.broadcast(&ServerMsg::Convars(list), None);
+                    }
+                    Change::Bag { bag, key, value } => {
+                        self.broadcast(
+                            &ServerMsg::StateBag {
+                                bag: bag.clone(),
+                                key: key.clone(),
+                                value: encode_list(std::slice::from_ref(&value)),
+                            },
+                            None,
+                        );
+                        for r in &self.order {
+                            let (acts, err) = self.running[r].lua.state_changed(&bag, &key, &value);
+                            if let Some(e) = err {
+                                warn!(resource = %r, %bag, %key, "state bag handler: {e}");
+                            }
+                            actions.extend(acts);
+                        }
+                    }
+                }
+            }
+            locals.extend(self.apply_actions(actions));
+        }
+        warn!("state bag changes kept causing changes; cut");
+        self.store.lock().unwrap().take_changes();
+        locals
+    }
+
+    fn apply_actions(
+        &mut self,
+        actions: Vec<Action>,
+    ) -> Vec<(String, Option<PlayerId>, Vec<Value>, bool)> {
         let mut locals = Vec::new();
         for a in actions {
             match a {
@@ -605,7 +800,7 @@ impl Sim {
             .get(name)
             .ok_or_else(|| format!("no resource named {name}"))?
             .clone();
-        let lua = LuaResource::new(name).map_err(|e| e.to_string())?;
+        let lua = LuaResource::with_store(name, self.store.clone()).map_err(|e| e.to_string())?;
         lua.set_world(self.world());
         let mut actions = Vec::new();
         for script in res.server_scripts() {
@@ -701,9 +896,38 @@ impl Sim {
         match cmd.as_str() {
             "" => {}
             "help" => info!(
-                "commands: status, players, say <text>, kick <id> [reason], ban <id> [reason], unban <key:...>, \
-                 resources, start|stop|restart|ensure <resource>, refresh, perf, quit; anything else runs a resource command"
+                "commands: status, players, time [HH[:MM]], timescale <ms>, weather <name>, say <text>, kick <id> [reason], ban <id> [reason], unban <key:...>, \
+                 set|setr <convar> <value>, convars, state,                  resources, start|stop|restart|ensure <resource>, refresh, perf, quit; anything else runs a resource command"
             ),
+            "set" | "setr" => {
+                let r = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .set_convar(arg(0), &rest(1), cmd == "setr");
+                match r {
+                    Ok(()) => {
+                        info!("{} = {:?}", arg(0), rest(1));
+                        for (name, source, args, from_net) in self.flush_store() {
+                            self.emit(&name, source, args, from_net);
+                        }
+                    }
+                    Err(e) => warn!("{e} (usage: set|setr <name> <value>)"),
+                }
+            }
+            "convars" => {
+                for (name, value, replicated) in self.store.lock().unwrap().convars() {
+                    info!(
+                        "{}{name} = {value:?}",
+                        if replicated { "setr " } else { "set " }
+                    );
+                }
+            }
+            "state" => {
+                for (bag, key, value) in self.store.lock().unwrap().snapshot() {
+                    info!("{bag}.{key} = {value:?}");
+                }
+            }
             "status" => {
                 let i = self.shared.info.read().unwrap().clone();
                 info!(
@@ -725,6 +949,62 @@ impl Sim {
                         "{id:>4}  {:<24} {}  pos {pos}  flags {}",
                         p.name, p.principal, p.suspicious_moves
                     );
+                }
+            }
+            "time" => {
+                let now = am_protocol::DateTime::from_seconds(self.world_now());
+                if arg(0).is_empty() {
+                    info!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}, {} ms per game minute, {}",
+                        now.year,
+                        now.month,
+                        now.day,
+                        now.hour,
+                        now.minute,
+                        now.second,
+                        self.minute_ms,
+                        self.weather
+                    );
+                    return;
+                }
+                let mut hm = arg(0).split(':').map(|v| v.parse::<u32>().ok());
+                let at = match (hm.next().flatten(), hm.next().unwrap_or(Some(0))) {
+                    (Some(hour), Some(minute)) => am_protocol::DateTime {
+                        hour,
+                        minute,
+                        second: 0,
+                        ..now
+                    }
+                    .to_seconds(),
+                    _ => None,
+                };
+                match at {
+                    Some(t) => {
+                        self.set_world(Some(t), None, None);
+                        info!("time set to {}", arg(0));
+                    }
+                    None => info!("usage: time [HH[:MM]]"),
+                }
+            }
+            "timescale" => match arg(0).parse::<u32>() {
+                Ok(ms) if ms == 0 || (100..=600_000).contains(&ms) => {
+                    self.set_world(None, Some(ms), None);
+                    info!("{ms} ms per game minute");
+                }
+                _ => info!("usage: timescale <ms per game minute, 100-600000, or 0 to stop>"),
+            },
+            "weather" => {
+                let name = arg(0).to_ascii_uppercase();
+                let w = am_protocol::WorldState {
+                    time: 0,
+                    minute_ms: 0,
+                    weather: name.clone(),
+                };
+                if w.valid() {
+                    self.set_world(None, None, Some(name.clone()));
+                    info!("weather set to {name}");
+                } else {
+                    info!("usage: weather <SUNNY|CLEAR|CLOUDS|OVERCAST|DRIZZLE|RAIN|THUNDER|...>");
                 }
             }
             "say" => {

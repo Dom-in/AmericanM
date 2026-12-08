@@ -152,7 +152,14 @@ fn hud_comp_visible(r: &R, base: usize, entries: usize, count: usize, hash: u32)
 }
 
 /// An entity's component from a `(stride, map, pools)` table.
-fn ecs_slot(r: &R, ent_idx: usize, stride: usize, map: u64, pools: u64, comp: usize) -> Option<usize> {
+fn ecs_slot(
+    r: &R,
+    ent_idx: usize,
+    stride: usize,
+    map: u64,
+    pools: u64,
+    comp: usize,
+) -> Option<usize> {
     if ent_idx == INVALID_HANDLE_IDX as usize
         || !(1..=512).contains(&stride)
         || comp >= stride
@@ -181,7 +188,14 @@ fn ped_comp(r: &R, base: usize, ped_handle: u32, comp: usize) -> Option<usize> {
     let stride = r.u32(base + PED_COMP_STRIDE)? as usize;
     let map = r.u64(base + PED_COMP_MAP)?;
     let pools = r.u64(base + PED_COMP_POOLS)?;
-    ecs_slot(r, (ped_handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, comp)
+    ecs_slot(
+        r,
+        (ped_handle & INVALID_HANDLE_IDX) as usize,
+        stride,
+        map,
+        pools,
+        comp,
+    )
 }
 
 fn ped_from_pool_ref(r: &R, base: usize, ped_ref: u32) -> Option<usize> {
@@ -189,7 +203,9 @@ fn ped_from_pool_ref(r: &R, base: usize, ped_ref: u32) -> Option<usize> {
     if idx == INVALID_HANDLE_IDX {
         return None;
     }
-    let pool = r.ptr(base + PED_POOL).or_else(|| r.ptr(base + ENTITY_POOL_PED))?;
+    let pool = r
+        .ptr(base + PED_POOL)
+        .or_else(|| r.ptr(base + ENTITY_POOL_PED))?;
     let storage = r.ptr(pool)?;
     let elem_size = u64::from(r.u32(pool + 0x08)?);
     let flags = r.ptr(pool + 0x28)?;
@@ -353,7 +369,10 @@ mod tests {
         m.u64(BASE + PED_COMP_MAP, map as u64);
         m.u64(BASE + PED_COMP_POOLS, pools as u64);
         m.u16(map + (PED_IDX as usize * 0x50 + PED_COMP_VEHICLE) * 2, 0);
-        m.u16(map + (PED_IDX as usize * 0x50 + PED_COMP_VEH_ALT) * 2, 0xffff);
+        m.u16(
+            map + (PED_IDX as usize * 0x50 + PED_COMP_VEH_ALT) * 2,
+            0xffff,
+        );
         m.u64(pools + PED_COMP_VEHICLE * 16, comps as u64);
         m.u64(pools + PED_COMP_VEHICLE * 16 + 8, 0x900);
         m.u32(comps + 0x10, 0);
@@ -389,7 +408,11 @@ mod tests {
         let idx = if driver { PED_IDX } else { PED_IDX + 1 };
         let ped_ref = (5 << 17) | idx;
         m.u32(seats + 0x40 + 0x44, ped_ref);
-        let (pool, storage, flags) = (0x6_0000_0000usize, PLAYER - PED_IDX as usize * 0x400, 0x6_1000_0000usize);
+        let (pool, storage, flags) = (
+            0x6_0000_0000usize,
+            PLAYER - PED_IDX as usize * 0x400,
+            0x6_1000_0000usize,
+        );
         m.u64(BASE + PED_POOL, pool as u64);
         m.u64(pool, storage as u64);
         m.u32(pool + 0x08, 0x400);

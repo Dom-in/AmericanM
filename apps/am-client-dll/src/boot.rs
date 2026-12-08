@@ -1,0 +1,567 @@
+//! Straight into the world: no boot screens (account choice, legal pages,
+//! intro movies, menus), build b99f876b only.
+//!
+//! Found with this repository's tools (`disasm`, `refs`, `dump`, `sample`)
+//! in the prepared image and in running games:
+//!
+//! - The session's boot states wait while one UI flow (hash `0xBAAB6434`)
+//!   is active: the screens before the game. An init function starts that
+//!   flow with one call ([`FLOW_START_SITE`]); we point it at a function
+//!   that does nothing, so the flow never starts.
+//! - Session state 3 waits until a UI node has started (a signal its
+//!   nodes fire). The blocking session states call a reduced
+//!   "mini update" each pass; we redirect those calls so a tick of ours
+//!   runs on the game's main thread there, and in state 3 it restarts and
+//!   completes that signal the way a UI node does on entering and leaving.
+//! - After the boot states the title starts the world session by itself
+//!   (its one mode, 1, "Americas World"); with no menu over it, nothing
+//!   restarts it with the story. A menu's start (state 7) would: calling
+//!   it from here tore the running session down and crashed (a manager
+//!   freed by the teardown), so we do not.
+//!
+//! Nothing here touches sign-in, licences or other checks: the session
+//! states run all of them as before.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::hook;
+
+/// `call` of the flow start inside the boot-flow init function.
+const FLOW_START_SITE: usize = 0x021b_8e70;
+const FLOW_START: usize = 0x0230_98a0;
+/// `call` of the per-frame session update in the app's frame function.
+const SESSION_UPDATE_SITE: usize = 0x0081_2696;
+const SESSION_UPDATE: usize = 0x021b_6ca0;
+/// `call`s of the mini update inside the blocking session states.
+const MINI_UPDATE_SITES: [usize; 5] = [
+    0x021b_70a5,
+    0x021b_7153,
+    0x021b_7220,
+    0x021b_7564,
+    0x021b_7606,
+];
+const MINI_UPDATE: usize = 0x021b_7970;
+/// `call`s of the script thread creator `fn(program_hash: u32, params:
+/// *const u8) -> u32` (0: no thread). The two direct callers, both in the
+/// script manager.
+const CREATE_THREAD_SITES: [usize; 2] = [0x029d_ea27, 0x029d_f3c6];
+const CREATE_THREAD: usize = 0x03de_c030;
+/// Restarts a signal for a slot and notifies its listeners:
+/// `fn(signal: *mut u8, slot: u32)`. UI flow nodes call it on the
+/// [`UI_SIGNAL`] when they start; session state 3 waits for that.
+const SIGNAL_RESTART: usize = 0x0223_10d0;
+/// Completes a signal for a slot (what the waiters check):
+/// `fn(signal: *mut u8, slot: *const u32)`. UI flow nodes call it when
+/// they finish.
+const SIGNAL_COMPLETE: usize = 0x0586_2370;
+const UI_SIGNAL: usize = 0x078a_c9c8;
+/// The slot the UI signal is used with (u32).
+const UI_SIGNAL_SLOT: usize = 0x078a_cba0;
+/// `call` of the per-frame pad pairing in the user manager's update:
+/// `fn(manager: *mut u8)`, under the manager's lock. It pairs a pad with
+/// the first user that has none only when one of the pad's buttons is
+/// released. The boot screens ("press a button") normally do that; with
+/// them gone, sticks and the mouse never pair one and the title shows its
+/// "controller disconnected" notice.
+const PAIR_PADS_SITE: usize = 0x0053_9571;
+const PAIR_PADS: usize = 0x006a_eb00;
+/// Builds a pairing (72 bytes) from a device entry: `fn(out, entry) -> out`.
+const PAIRING_FROM_DEVICE: usize = 0x0221_1310;
+/// Whether a pairing names a device: `fn(pairing) -> bool`.
+const PAIRING_IS_SET: usize = 0x006a_ec10;
+/// Takes the device from the other users: `fn(manager, pairing)`.
+const PAIRING_CLAIM: usize = 0x0221_1520;
+/// Gives a user slot the device: `fn(slot, pairing)`.
+const PAIRING_GIVE: usize = 0x0221_15f0;
+/// User manager layout: first user slot, its device count, the device
+/// list (count, array of 72-byte entries).
+const USER_SLOT0: usize = 0x28;
+const USER_SLOT0_DEVICES: usize = 0x4c;
+const DEVICE_COUNT: usize = 0x564;
+const DEVICE_LIST: usize = 0x568;
+/// Session state (u32): 3 waits for the first loading screen, 0 is idle.
+pub const SESSION_STATE: usize = 0x098f_828c;
+/// Run state (u32): 2 is ready to start a game.
+pub const RUN_STATE: usize = 0x0712_75b8;
+/// Asks the title to end its loading screen: `fn()`. Normally only its
+/// story scripts (or a UI flow) do; a sandbox blocks those, so we do.
+const LOAD_REQUEST_END: usize = 0x01cd_70a0;
+/// Starts a screen fade: `fn(ms: u32, argb: *const u32, mode: u32, extra: u32)`.
+/// The UI flow's fade node calls it with mode 2 and extra 0 as it leaves,
+/// right before it asks for the end of the loading screen.
+const START_FADE: usize = 0x01d8_7eb0;
+/// Moves an entity: `fn(entity, pos: *const [f32; 4])`, `pos` 16-byte
+/// aligned world x, y, z (the entity's cell is worked out from them).
+const TELEPORT: usize = 0x05cb_faf0;
+/// The local player's entity (pointer).
+pub const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+/// Where a sandbox player starts until a spawn resource says otherwise
+/// (world x, y, z): an outdoor sidewalk, where the title's own system
+/// programs place the player. (Characters outside are not drawn while the
+/// camera is in an interior, so a spawn indoors hides the others.)
+const SPAWN: [f32; 3] = [-1820.5, -2004.5, 5.0];
+#[repr(C, align(16))]
+struct Pos([f32; 4]);
+/// The title's loading screen type (u32): 0 while none is shown.
+pub const LOAD_SCREEN_TYPE: usize = 0x0745_3ed0;
+
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
+static UI_SIGNALLED: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
+static TICKS: AtomicUsize = AtomicUsize::new(0);
+/// Script programs the title asked to start, in order: (hash, allowed).
+static SCRIPTS: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+/// Whether the title's own scripts may run (`AMERICANM_GAME_SCRIPTS=1`).
+static GAME_SCRIPTS: AtomicBool = AtomicBool::new(false);
+/// The title has asked for its first script (its script system runs).
+static SCRIPTS_SEEN: AtomicBool = AtomicBool::new(false);
+/// We asked the loading screen to end.
+static LOAD_ENDED: AtomicBool = AtomicBool::new(false);
+/// The title's programs a sandbox runs (found by allowing and blocking them
+/// one by one): the root and the system programs it starts.
+const SANDBOX_SCRIPTS: &str = "5b5eeffe,2f44071a,889f3695,cbc14f15,9513bb24";
+/// Programs allowed even so (`AMERICANM_SCRIPT_ALLOW`: hex hashes, comma
+/// separated): for finding which of the title's programs a sandbox needs.
+static ALLOWED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
+pub fn supported(build: &str) -> bool {
+    build.starts_with("b99f876b74d4a77f03af5f878223b27b")
+}
+
+/// # Safety
+/// `rva` must be a function of this build with that signature.
+unsafe fn f<T: Copy>(rva: usize) -> T {
+    let at = IMAGE.load(Ordering::Acquire) + rva;
+    // SAFETY: the caller's promise; `T` is a fn pointer type.
+    unsafe { std::mem::transmute_copy::<usize, T>(&at) }
+}
+
+/// [`f`] for other modules.
+///
+/// # Safety
+/// As for [`f`].
+pub(crate) unsafe fn call<T: Copy>(rva: usize) -> T {
+    // SAFETY: the caller's promise.
+    unsafe { f(rva) }
+}
+
+fn read_u32(rva: usize) -> u32 {
+    // SAFETY: u32 globals of this build's data section.
+    unsafe { ((IMAGE.load(Ordering::Acquire) + rva) as *const u32).read_volatile() }
+}
+
+extern "C" fn no_flow() -> u64 {
+    0
+}
+
+/// Runs on the game's main thread, from the session update and from the
+/// blocking session states.
+fn tick() {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    let session = read_u32(SESSION_STATE);
+    if session == 3 && !UI_SIGNALLED.swap(true, Ordering::Relaxed) {
+        // SAFETY: this build's function and data, on the main thread, as a
+        // starting UI node would call it.
+        unsafe {
+            let image = IMAGE.load(Ordering::Acquire);
+            f::<extern "C" fn(usize, u32)>(SIGNAL_RESTART)(
+                image + UI_SIGNAL,
+                read_u32(UI_SIGNAL_SLOT),
+            );
+            f::<extern "C" fn(usize, usize)>(SIGNAL_COMPLETE)(
+                image + UI_SIGNAL,
+                image + UI_SIGNAL_SLOT,
+            );
+        }
+    }
+    // Once the boot states are done, the title starts the world session on
+    // its own (run state 2). The menu's start would restart it with the
+    // story; we leave it running.
+    if session == 0 && read_u32(RUN_STATE) == 2 {
+        STARTED.store(true, Ordering::Relaxed);
+    }
+    // With the story blocked nothing ends the loading screen: once the
+    // world runs and the script system has started, we do.
+    if STARTED.load(Ordering::Relaxed)
+        && !GAME_SCRIPTS.load(Ordering::Relaxed)
+        && SCRIPTS_SEEN.load(Ordering::Relaxed)
+        && !LOAD_ENDED.swap(true, Ordering::Relaxed)
+    {
+        // SAFETY: this build's function, no arguments, on the main thread.
+        // SAFETY: as the fade node calls them, on the main thread.
+        unsafe {
+            let image = IMAGE.load(Ordering::Acquire);
+            hold_spawn(image, true);
+            *LOAD_ENDED_AT.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now());
+            let black: u32 = 0xff00_0000;
+            f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(1000, &black, 2, 0);
+            f::<extern "C" fn()>(LOAD_REQUEST_END)();
+        }
+    }
+    if LOAD_ENDED.load(Ordering::Relaxed) {
+        hold_spawn(IMAGE.load(Ordering::Acquire), false);
+        if settled() {
+            // SAFETY: this build, on the main thread.
+            unsafe { crate::world::tick(IMAGE.load(Ordering::Acquire)) };
+            let image = IMAGE.load(Ordering::Acquire);
+            crate::debug::tick(image, spawn_point(), |[x, y, z]| {
+                // SAFETY: this build's global and function, on the main thread.
+                unsafe {
+                    let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
+                    if ped != 0 {
+                        let pos = Pos([x, y, z, 0.0]);
+                        f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                    }
+                }
+            });
+        }
+        crate::remote::tick(settled(), |ped, [x, y, z]| {
+            let pos = Pos([x, y, z, 0.0]);
+            // SAFETY: a character the remote module made, on the main thread.
+            unsafe { f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos) };
+        });
+    }
+}
+
+/// The script thread creator, filtered: in a sandbox the title's own
+/// programs (story, missions, the phone, everything else) get no thread.
+extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
+    SCRIPTS_SEEN.store(true, Ordering::Relaxed);
+    let allowed =
+        GAME_SCRIPTS.load(Ordering::Relaxed) || ALLOWED.get().is_some_and(|a| a.contains(&hash));
+    if let Ok(mut s) = SCRIPTS.lock() {
+        s.push((hash, allowed));
+    }
+    if !allowed {
+        return 0;
+    }
+    // The title's system programs put the player at their own start when
+    // they begin: the spawn hold lasts until well after the last one.
+    static STARTED_ONCE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let first = STARTED_ONCE.lock().is_ok_and(|mut s| {
+        let new = !s.contains(&hash);
+        if new {
+            s.push(hash);
+        }
+        new
+    });
+    if first && LOAD_ENDED.load(Ordering::Relaxed) {
+        *HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now() + HOLD);
+    }
+    // SAFETY: the original, with the caller's two arguments.
+    unsafe { f::<extern "C" fn(u32, usize) -> u32>(CREATE_THREAD)(hash, params) }
+}
+
+/// How many times a pad was paired by us.
+static PAIRED: AtomicUsize = AtomicUsize::new(0);
+
+/// The pairing pass, then: once the boot states are over, a first user
+/// with no pad gets the first one, the way the title's own pass gives it
+/// on a button release (the same calls, in the same order, under the same
+/// lock).
+extern "C" fn pair_pads(manager: usize) {
+    // SAFETY: the original, with the caller's argument.
+    unsafe { f::<extern "C" fn(usize)>(PAIR_PADS)(manager) };
+    if read_u32(SESSION_STATE) != 0 {
+        return;
+    }
+    // SAFETY: the user manager the title passed, read and changed with its
+    // own functions on its own thread, under its lock.
+    unsafe {
+        let devices = ((manager + USER_SLOT0_DEVICES) as *const u32).read();
+        let count = ((manager + DEVICE_COUNT) as *const u32).read();
+        if devices != 0 || count == 0 {
+            return;
+        }
+        let first = ((manager + DEVICE_LIST) as *const usize).read();
+        #[repr(C, align(16))]
+        struct Pairing([u8; 0x48]);
+        let mut p = Pairing([0; 0x48]);
+        let at = p.0.as_mut_ptr() as usize;
+        f::<extern "C" fn(usize, usize) -> usize>(PAIRING_FROM_DEVICE)(at, first);
+        if f::<extern "C" fn(usize) -> bool>(PAIRING_IS_SET)(at) {
+            f::<extern "C" fn(usize, usize)>(PAIRING_CLAIM)(manager, at);
+            f::<extern "C" fn(usize, usize)>(PAIRING_GIVE)(manager + USER_SLOT0, at);
+            PAIRED.fetch_add(1, Ordering::Relaxed);
+        }
+        // The pairing holds a reference to the device's reading.
+        let reading = ((at + 0x20) as *const usize).read();
+        if reading != 0 {
+            let release = ((reading as *const usize).read() + 0x10) as *const usize;
+            std::mem::transmute::<usize, extern "C" fn(usize)>(release.read())(reading);
+        }
+    }
+}
+
+/// Pads paired by us so far.
+pub fn pads_paired() -> usize {
+    PAIRED.load(Ordering::Relaxed)
+}
+
+/// Reverse-engineering aid: the function at `AMERICANM_SPY` (an RVA, and how
+/// many of its first bytes are whole, position independent instructions) has its latest caller kept.
+static SPY: std::sync::OnceLock<&'static std::sync::atomic::AtomicUsize> =
+    std::sync::OnceLock::new();
+
+/// The latest return address into the spied function's callers (an RVA).
+pub fn spied_caller() -> Option<usize> {
+    let at = SPY.get()?.load(Ordering::Relaxed);
+    (at != 0).then(|| at.wrapping_sub(IMAGE.load(Ordering::Acquire)))
+}
+
+/// Script start requests since the last call: (hash, allowed).
+pub fn take_script_requests() -> Vec<(u32, bool)> {
+    SCRIPTS
+        .lock()
+        .map(|mut s| std::mem::take(&mut *s))
+        .unwrap_or_default()
+}
+
+extern "C" fn session_update() -> u64 {
+    // SAFETY: the original, called where the title called it.
+    let r = unsafe { f::<extern "C" fn() -> u64>(SESSION_UPDATE)() };
+    tick();
+    r
+}
+
+extern "C" fn mini_update() -> u64 {
+    // SAFETY: as above.
+    let r = unsafe { f::<extern "C" fn() -> u64>(MINI_UPDATE)() };
+    tick();
+    r
+}
+
+/// (UI signal fired by us, world start asked for, ticks so far)
+pub fn status() -> (bool, bool, usize) {
+    (
+        UI_SIGNALLED.load(Ordering::Relaxed),
+        STARTED.load(Ordering::Relaxed),
+        TICKS.load(Ordering::Relaxed),
+    )
+}
+
+/// The title's loading screen type now (0: none shown).
+pub fn load_screen() -> u32 {
+    read_u32(LOAD_SCREEN_TYPE)
+}
+
+/// (session state, run state) now.
+pub fn states() -> (u32, u32) {
+    (read_u32(SESSION_STATE), read_u32(RUN_STATE))
+}
+
+/// Puts the redirects in. Call as soon as the title is mapped, before its
+/// init runs the boot flow.
+pub fn install(image: usize) -> Result<(), String> {
+    check_sites(image)?;
+    IMAGE.store(image, Ordering::Release);
+    let redirect = |site: usize, expected: usize, ours: usize, what: &str| {
+        // SAFETY: sites of this build's code, checked by `redirect_call`;
+        // the title has not reached them yet.
+        unsafe { hook::redirect_call(image + site, image + expected, ours) }
+            .map_err(|e| format!("{what} call at {site:#x}: {e:?}"))
+    };
+    redirect(
+        FLOW_START_SITE,
+        FLOW_START,
+        no_flow as *const () as usize,
+        "boot flow",
+    )?;
+    redirect(
+        SESSION_UPDATE_SITE,
+        SESSION_UPDATE,
+        session_update as *const () as usize,
+        "session update",
+    )?;
+    for site in MINI_UPDATE_SITES {
+        redirect(
+            site,
+            MINI_UPDATE,
+            mini_update as *const () as usize,
+            "mini update",
+        )?;
+    }
+    GAME_SCRIPTS.store(
+        std::env::var_os("AMERICANM_GAME_SCRIPTS").is_some_and(|v| v == "1"),
+        Ordering::Relaxed,
+    );
+    // AMERICANM_SPY=<rva>[:<len>]: len (5..16, default 5) bytes of whole
+    // instructions at the entry.
+    if let Some((rva, len)) = std::env::var("AMERICANM_SPY").ok().and_then(|s| {
+        let (r, l) = s.split_once(':').unwrap_or((&s, "5"));
+        Some((
+            usize::from_str_radix(r.trim_start_matches("0x"), 16).ok()?,
+            l.parse::<usize>().ok()?.clamp(5, 16),
+        ))
+    }) {
+        // SAFETY: an address of this image the developer chose; its bytes
+        // are checked against themselves only, so the choice is theirs.
+        unsafe {
+            let first = std::slice::from_raw_parts((image + rva) as *const u8, len).to_vec();
+            if let Ok(s) = hook::spy_entry(image + rva, &first) {
+                let _ = SPY.set(s);
+            }
+        }
+    }
+    // The sandbox's default: the root program and its system programs
+    // (they set up streaming, the camera and the player); the story
+    // (0xb5ddd565, it plays the prologue) and everything else stays off.
+    let _ = ALLOWED.set(
+        std::env::var("AMERICANM_SCRIPT_ALLOW")
+            .unwrap_or_else(|_| SANDBOX_SCRIPTS.into())
+            .split(',')
+            .filter_map(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+            .collect(),
+    );
+    for site in CREATE_THREAD_SITES {
+        redirect(
+            site,
+            CREATE_THREAD,
+            create_thread as *const () as usize,
+            "script thread",
+        )?;
+    }
+    redirect(
+        PAIR_PADS_SITE,
+        PAIR_PADS,
+        pair_pads as *const () as usize,
+        "pad pairing",
+    )?;
+    Ok(())
+}
+
+/// Every site must lie inside the mapped image and hold a `call rel32`,
+/// read without trusting the address (a different or partly mapped image
+/// fails here instead of faulting).
+fn check_sites(image: usize) -> Result<(), String> {
+    use am_memscan::Memory;
+    let mem = am_memscan::SelfProcess;
+    let mut h = [0u8; 0x200];
+    if !mem.read(image, &mut h) || &h[..2] != b"MZ" {
+        return Err("no image header".into());
+    }
+    let nt = u32::from_le_bytes(h[0x3c..0x40].try_into().unwrap()) as usize;
+    let mut size = [0u8; 4];
+    if !mem.read(image + nt + 0x50, &mut size) {
+        return Err("no image size".into());
+    }
+    let size = u32::from_le_bytes(size) as usize;
+    let sites = [FLOW_START_SITE, SESSION_UPDATE_SITE]
+        .into_iter()
+        .chain(MINI_UPDATE_SITES)
+        .chain(CREATE_THREAD_SITES)
+        .chain([PAIR_PADS_SITE]);
+    for site in sites {
+        let mut b = [0u8; 5];
+        if site + 5 > size || !mem.read(image + site, &mut b) || b[0] != 0xe8 {
+            return Err(format!("no call at {site:#x} in this image"));
+        }
+    }
+    Ok(())
+}
+
+/// Which spawn spot is ours (the server's player id): players stand apart instead
+/// of inside each other.
+static SPAWN_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Until when the local player is held at the spawn: the title places its
+/// player at its own start a few seconds after the world opens.
+static HOLD_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+const HOLD: std::time::Duration = std::time::Duration::from_secs(20);
+/// Times the local player was put (back) at the spawn.
+static SPAWNS: AtomicUsize = AtomicUsize::new(0);
+/// When the hold last put the player back, and how far away it was (m, f32 bits).
+static LAST_PUT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static LAST_OFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Where the player was before the last put (x, y, z as f32 bits).
+static LAST_FROM: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+/// When we ended the loading screen.
+static LOAD_ENDED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// The world has had time to stream in around the player and the spawn hold
+/// hasn't moved them lately: characters made before that aren't drawn.
+fn settled() -> bool {
+    let since = |m: &std::sync::Mutex<Option<std::time::Instant>>, s: u64| {
+        m.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(s))
+    };
+    LOAD_ENDED.load(Ordering::Relaxed) && since(&LOAD_ENDED_AT, 10) && since(&LAST_PUT, 3)
+}
+
+pub fn set_spawn_slot(slot: usize) {
+    SPAWN_SLOT.store(slot, Ordering::Relaxed);
+}
+
+/// Times the local player was put (back) at the spawn, how far away it
+/// was the last time and where.
+pub fn spawns() -> (usize, f32, [f32; 3]) {
+    (
+        SPAWNS.load(Ordering::Relaxed),
+        f32::from_bits(LAST_OFF.load(Ordering::Relaxed)),
+        std::array::from_fn(|i| f32::from_bits(LAST_FROM[i].load(Ordering::Relaxed))),
+    )
+}
+
+/// How far (m) from the spawn a player may be while the hold lasts (the
+/// spots of the first eight players are within 10 m).
+const NEAR_SPAWN: f32 = 12.0;
+
+fn spawn_point() -> [f32; 3] {
+    let [x, y, z] = SPAWN;
+    // Along the sidewalk (east-west), 2.5 m apart: 0, +1, -1, +2, -2 steps.
+    let slot = (SPAWN_SLOT.load(Ordering::Relaxed) % 8) as i32;
+    let step = if slot % 2 == 1 {
+        (slot + 1) / 2
+    } else {
+        -(slot / 2)
+    };
+    [x + 2.5 * step as f32, y, z]
+}
+
+/// Puts the local player at the spawn (`start`), then while the hold lasts
+/// puts it back whenever the title moves it away.
+fn hold_spawn(image: usize, start: bool) {
+    let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if start {
+        *until = Some(std::time::Instant::now() + HOLD);
+    }
+    let Some(t) = *until else { return };
+    if std::time::Instant::now() >= t {
+        *until = None;
+        return;
+    }
+    // SAFETY: this build's global and the record it points at (matrix at
+    // +0x40), on the main thread.
+    unsafe {
+        let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
+        if ped == 0 {
+            return;
+        }
+        let Some(here) =
+            crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+        else {
+            return;
+        };
+        let here = here.pos;
+        let want = spawn_point();
+        // Measured from the spawn itself, not this player's spot on it: the
+        // title may push a player off a spot it finds blocked, and putting
+        // them back there every second would never end.
+        let d2 = (0..3).map(|i| (here[i] - SPAWN[i]).powi(2)).sum::<f32>();
+        let mut last = LAST_PUT.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if start || (d2 > NEAR_SPAWN * NEAR_SPAWN && due) {
+            *last = Some(std::time::Instant::now());
+            LAST_OFF.store(d2.sqrt().to_bits(), Ordering::Relaxed);
+            for (a, v) in LAST_FROM.iter().zip(here) {
+                a.store(v.to_bits(), Ordering::Relaxed);
+            }
+            let pos = Pos([want[0], want[1], want[2], 0.0]);
+            f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+            SPAWNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}

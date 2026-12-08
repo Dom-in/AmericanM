@@ -42,20 +42,57 @@ and that state is in memory somewhere. The report's strings are obfuscated
 in the exe (only `DEBUG INFO` and `ScriptStore` appear as plain text), so
 they cannot be used to find the code statically by a simple string search.
 
+## Experiment 2: no boot screens (result: straight into the world)
+
+All addresses are RVAs in build b99f876b and were read with the tools in
+`crates/am-memscan/examples` (`disasm`, `refs`, `switches`, `dump`,
+`slots`, `sample`) in larp's prepared image and in running games.
+
+**How the title boots.** A session state machine (state word `0x98f828c`)
+runs blocking states: 3 waits for the first UI screen and then signs the
+local user in (larp's offline user), 6 loads the profile settings, 13 waits
+while the boot UI flow is active, runs the title's own checks, applies the
+game mode and goes idle. The boot UI flow (hash `0xBAAB6434`) is every
+screen before the game: account choice, legal pages, intro movies, menus.
+It is started by one call (`0x21b8e70`). After state 13 the title starts the
+world session by itself (run state `0x71275b8` becomes 2); the menu's
+"start" would restart it (state 7). The title has one mode, 1, named
+"Americas World".
+
+**What AmericanM changes** (`apps/am-client-dll/src/boot.rs`, at run time
+only, keyed to this build, off with `AMERICANM_BOOT_SCREENS=1`):
+
+1. The flow-start call is pointed at a function that does nothing.
+2. The blocking states call a reduced update each pass (five call sites);
+   those calls also run a tick of ours on the main thread. In state 3 the
+   tick restarts and completes the "UI screen shown" signal (`0x78ac9c8`)
+   the way a UI node does on entering and leaving, which is all state 3
+   waits for before its sign-in step.
+3. Nothing else: sign-in, profile, the title's checks and the session start
+   all run as before.
+
+Redirects go through a 14-byte jump near the image and only replace a
+`call rel32` that still holds the expected target (`hook.rs`).
+
+| Run | Result |
+|---|---|
+| Flow off only | Black screen: state 3 waited for the UI signal forever |
+| + UI signal | States 3 → 6 → 13 → idle in 15 s, world session running at 26 s |
+| + our own "start game" (mode 1) | Crash: restarting the running session freed a manager (`0x92d8270`, watched with `AMERICANM_BOOT_WATCH`) that the next frame used |
+| Without our start | **No screens: the world loads and the game runs**, about 30 s after launch instead of about 200 s through the screens |
+
+What still runs: the story. The world session starts the story's scripts,
+so the prologue's prison plays. That is the next step.
+
 ## Next steps
 
-1. Find the script thread list at runtime: during the prologue, threads
-   are running and named programs are loaded; scan for the thread array
-   (count changes as missions start and end) with the `am-memscan` tools.
-2. Find where a thread is started (the function that takes a program and
-   creates a thread). Hooking it lets AmericanM allow only an allow-list,
-   the way FiveM handles GTA V's single-player scripts.
-3. Find which program the game starts first on a new game, and replace its
-   effect with ours: player model, spawn point from the server, no HUD
-   missions.
-4. First-run screens (legal notice) only appear in a fresh data folder:
-   keeping a prepared sandbox profile (settings only, no story save) may
-   remove them without any hook.
-
-Rollback is easy throughout: all of this is runtime-only and keyed to the
-exact build.
+1. Script threads: during a no-screens boot the crash context showed 0
+   threads at 26 s, so the story scripts start after the session. The
+   script store (`0x9dd7bc8`, a pool of 1100 `.zscript` slots, 368 loaded
+   during the prologue) holds programs by hash; find where a program gets a
+   thread and allow only a list (none of the story's).
+2. Without the story nothing ends the loading screen or places the player
+   (the session put the player at (0, 0, 1)): the `spawn` resource (#12)
+   and an end-of-loading call do that instead.
+3. Custom loading screens: the overlay (am-nui) can show a server's
+   loading page from launch until the player is placed.

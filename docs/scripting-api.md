@@ -1,30 +1,222 @@
 # Scripting API (Lua, API version 1)
 
-Server-side Lua. Each resource runs in its own sandboxed Lua 5.4 state.
-Available standard libraries: `string` (without `dump`), `table`, `math`, `utf8`, `coroutine`.
+AmericanM is a sandbox: the game gives the map and the players, and
+everything else (HUDs, jobs, phones, chat…) is a **resource** that server
+owners add. A resource is a folder with a `resource.toml` and its Lua, HTML,
+CSS and JS files.
 
-| Function | Side | Status | Notes |
+```toml
+# resources/carhud/resource.toml
+version = "1.0.0"
+description = "A basic vehicle HUD"
+dependencies = []          # resources started before this one
+
+[server]
+scripts = ["server.lua"]   # run on the server
+
+[client]
+scripts = ["client.lua"]   # run in every player's game
+files = ["html/index.html", "html/style.css", "html/hud.js"]
+ui_page = "html/index.html"  # an HTML page drawn over the game
+```
+
+The server sends client scripts and files to players when they join, and
+again whenever the resource restarts. A full example is in
+[`examples/resources/carhud`](../examples/resources/carhud).
+
+## Contents
+
+- [The sandbox and its limits](#the-sandbox-and-its-limits)
+- [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags
+- [Server functions](#server-functions)
+- [Client functions](#client-functions)
+- [Events](#events)
+- [Values](#values)
+- [Not available yet](#not-available-yet)
+
+## The sandbox and its limits
+
+Each resource runs in its own Lua 5.4 state: one resource cannot see
+another's globals.
+
+**Libraries available:** `string` (without `string.dump`), `table`, `math`,
+`utf8` and `coroutine`.
+
+**Removed:** `io`, `os`, `package`/`require`, `debug`, `load`,
+`loadstring`, `dofile`, `loadfile`, `collectgarbage` and loading bytecode. So
+a script cannot touch files, start programs or load native code.
+
+| Limit | Server | Client | What happens past it |
 |---|---|---|---|
-| `print(...)` | server | stable | Goes to the server log, tagged with the resource name |
-| `GetCurrentResourceName()` | server | stable | |
-| `RegisterCommand(name, fn(source, args, raw), restricted?)` | server | stable | `source` 0 = console. Restricted commands need permission `command.<name>` |
-| `AddEventHandler(name, fn(...))` | server | stable | `source` is the sending player, or nil |
-| `RegisterNetEvent(name, fn?)` | server | stable | Lets clients trigger `name`; client events nobody registered are dropped |
-| `TriggerEvent(name, ...)` | server | stable | To every resource, after the current call |
-| `TriggerClientEvent(name, target, ...)` | server | stable | `target` is a player id, or -1 for all. Arguments are limited to 16 KiB |
-| `SendChatMessage(target, text)` | server | stable | |
-| `DropPlayer(id, reason)` | server | stable | |
-| `GetPlayers()` | server | stable | Ids of connected players |
-| `GetPlayerName(id)` | server | stable | |
-| `GetPlayerIdentifier(id)` | server | stable | `key:<16 hex>`, the same across sessions |
-| `GetPlayerPosition(id)` | server | **experimental** | Last position the player's client reported. The game client cannot read it yet (M1), so it returns nil for real players |
+| Memory per resource | 64 MiB | 32 MiB | The allocation fails with a Lua error |
+| Time per call (the watchdog) | 250 ms | 100 ms | The call stops with "script exceeded its time budget"; a thread that does this stops for good |
+| Threads and timers per resource | 256 | 256 | `CreateThread` / `SetTimeout` raise "too many threads" |
+| Event arguments, encoded | 16 KiB | 16 KiB | Refused |
+| UI message (`SendNUIMessage`), as JSON | – | 64 KiB | Refused |
+| State bag value, encoded | 16 KiB | – | Refused |
+| ConVar or state key name | 64 characters: `A-Z a-z 0-9 _ - . :` | | Refused |
+| ConVar value | 256 bytes | | Refused |
 
-Built-in events: `playerJoining`, `playerDropped(reason)`,
-`chatMessage(name, text)`, `onResourceStart(name)`, `onResourceStop(name)`.
+The watchdog checks every 10,000 Lua instructions, so a `while true do end`
+without `Wait` is stopped instead of freezing the server or the game. A
+script error stops only the call (or thread) that raised it; it is logged
+with the resource's name and the rest keep running.
 
-Values that cross events: nil, booleans, integers, floats, strings, and tables
-(lists or maps), nested at most 16 levels deep. Functions cannot be sent.
+## Shared by both sides
 
-Not available yet: anything that acts on the game world (vehicles, peds, weather,
-time, UI). These arrive as the matching game functions are found
-(`02-feasibility.md` §2.3), and never as stubs.
+### Threads and timers
+
+| Function | Notes |
+|---|---|
+| `CreateThread(fn)` | Starts `fn` as a thread from the next tick (server: every server tick; client: about 100 times a second) |
+| `Wait(ms)` | Suspends the current thread for at least `ms` milliseconds. `Wait(0)` waits for the next tick. Only inside a thread |
+| `SetTimeout(ms, fn)` | Runs `fn` once after `ms` milliseconds. Returns an id |
+| `ClearTimeout(id)` | Cancels a timeout that hasn't run yet |
+| `GetCurrentResourceName()` | |
+| `print(...)` | To the log, tagged with the resource's name |
+
+```lua
+CreateThread(function()
+    while true do
+        print("still here")
+        Wait(60000)
+    end
+end)
+
+local t = SetTimeout(5000, function() print("five seconds later") end)
+-- ClearTimeout(t) would cancel it
+```
+
+### ConVars
+
+Named text settings, set by the server owner.
+
+- **In `server.toml`:** put them under `[convars]` (server only) or `[replicated_convars]` (sent to clients too).
+- **In the server console:** use `set <name> <value>` or `setr <name> <value>`. `convars` lists them.
+
+```toml
+[convars]
+max_cars = "12"
+
+[replicated_convars]
+game_mode = "race"
+```
+
+| Function | Side | Notes |
+|---|---|---|
+| `GetConvar(name, default?)` | both | The value as text, or `default` (or `""`). Clients see replicated ConVars only |
+| `GetConvarInt(name, default?)` | both | The value as an integer, or `default` (or 0) when unset or not a number |
+| `SetConvar(name, value)` | server | Server only |
+| `SetConvarReplicated(name, value)` | server | Also sent to every client, now and when they join |
+
+### State bags
+
+Shared values the server owns and every client can read. A bag holds keys
+and [values](#values):
+
+- `GlobalState`: one bag for the whole server.
+- `Player(id).state`: one bag per player, removed when they leave.
+- `LocalPlayer.state`: on a client, its own player's bag (nil before joining).
+
+The server writes and clients only read. A client that tries to write gets
+an error, and should ask the server with an event instead.
+
+```lua
+-- server
+GlobalState.round = 3
+Player(source).state:set("job", { name = "taxi", rank = 2 })
+GlobalState.round = nil            -- removes the key
+
+-- client
+print(GlobalState.round, LocalPlayer.state.job and LocalPlayer.state.job.name)
+```
+
+| Function | Side | Notes |
+|---|---|---|
+| `GlobalState.key`, `GlobalState.key = value` | read: both; write: server | |
+| `Player(id).state.key`, `Player(id).state:set(key, value)` | read: both; write: server | |
+| `LocalPlayer.state.key` | client | |
+| `AddStateBagChangeHandler(key, bag, fn(bag, key, value))` | both | `key` or `bag` nil matches any. `bag` is `"global"` or `"player:<id>"`. Runs for every change, after it is made. Returns an id |
+| `RemoveStateBagChangeHandler(id)` | both | |
+
+Every change reaches all clients. A client that joins later gets every
+current value right after joining; its scripts may already be running
+by then, so read values in a change handler or a thread rather than only
+at the top of a file. Change handlers may change bags again, up to 256
+rounds in a row.
+
+(A key named `set` can't be read with `bag.set`, because that's the method.)
+
+## Server functions
+
+| Function | Notes |
+|---|---|
+| `RegisterCommand(name, fn(source, args, raw), restricted?)` | `source` is 0 for the console. Restricted commands need the permission `command.<name>` |
+| `AddEventHandler(name, fn(...))` | `source` (a global during the call) is the sending player, or nil |
+| `RegisterNetEvent(name, fn?)` | Lets clients trigger `name`; client events no resource registered are dropped |
+| `TriggerEvent(name, ...)` | To every server resource, after the current call |
+| `TriggerClientEvent(name, target, ...)` | `target` is a player id, or -1 for everyone |
+| `SendChatMessage(target, text)` | `target` as above; at most 256 bytes |
+| `DropPlayer(id, reason)` | |
+| `GetPlayers()` | Ids of connected players |
+| `GetPlayerName(id)` | |
+| `GetPlayerIdentifier(id)` | `key:<16 hex>`, the same for a player across sessions |
+| `GetPlayerPosition(id)` | x, y, z the player's game last reported, or nils |
+
+## Client functions
+
+Client scripts never call into the game directly. They read what
+AmericanM reads from the running game, and their requests are carried out
+after the call.
+
+| Function | Notes |
+|---|---|
+| `GetPlayerServerId()` | This player's id on the server (0 before joining) |
+| `GetPlayerCoords()` | x, y, z, or nils before there is a player |
+| `GetPlayerHeading()` | Radians from +y, counter-clockwise |
+| `GetPlayerSpeed()` | Metres a second |
+| `IsPlayerInVehicle()` | |
+| `GetPlayerVehicleSeat()` | `"driver"`, `"passenger"`, `"pilot"` or nil |
+| `IsPauseMenuActive()` | The pause menu or another full-screen menu is up |
+| `GetGameTimer()` | Milliseconds since the resource started |
+| `SendNUIMessage(table)` | To the resource's `ui_page` as JSON; the page gets it as a `message` event (`event.data`) |
+| `TriggerServerEvent(name, ...)` | Delivered only if a server resource called `RegisterNetEvent(name)` |
+| `RegisterNetEvent(name, fn?)` | Lets the server's `TriggerClientEvent(name, …)` reach this script |
+| `AddEventHandler(name, fn(...))` | |
+
+```lua
+-- client.lua: a speedometer
+CreateThread(function()
+    while true do
+        SendNUIMessage({ speed = GetPlayerSpeed() * 3.6, show = IsPlayerInVehicle() })
+        Wait(100)
+    end
+end)
+```
+
+## Events
+
+Built-in server events:
+
+| Event | Notes |
+|---|---|
+| `playerJoining` | `source` is the new player |
+| `playerDropped(reason)` | `source` is the player who left |
+| `chatMessage(name, text)` | |
+| `onResourceStart(name)`, `onResourceStop(name)` | |
+
+## Values
+
+These cross events and live in state bags:
+- nil, booleans, integers, floats and strings;
+- tables: lists (keys exactly 1..n) or maps, nested at most 16 levels.
+
+Functions can't be sent.
+
+## Not available yet
+
+Anything that acts on the game world, such as spawning vehicles or peds,
+setting the weather from a script, or playing animations. The game's own
+gameplay systems are switched off in the sandbox. Functions for these
+arrive as the matching game functions are found and tested, never as
+stubs.

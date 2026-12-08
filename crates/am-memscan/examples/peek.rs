@@ -98,7 +98,12 @@ fn main() {
                     let c = |w: u32| (w as u16 as i16, (w >> 16) as u16 as i16);
                     println!(
                         "{rec:#x} cell {:?} -> {:?}  local ({:.2}, {:.2}) -> ({:.2}, {:.2})",
-                        c(wa), c(wb), a[0], a[1], b[0], b[1]
+                        c(wa),
+                        c(wb),
+                        a[0],
+                        a[1],
+                        b[0],
+                        b[1]
                     );
                 }
                 *slot = now;
@@ -118,11 +123,17 @@ fn main() {
             let ped = read_u64(global)?;
             let m = matrix_at(ped + off)?;
             let w = m[15].to_bits();
-            Some(([m[12], m[13], m[14]], (w as u16 as i16, (w >> 16) as u16 as i16)))
+            Some((
+                [m[12], m[13], m[14]],
+                (w as u16 as i16, (w >> 16) as u16 as i16),
+            ))
         };
         let mut last: Option<([f32; 3], (i16, i16))> = None;
         let show = |s: &([f32; 3], (i16, i16))| {
-            format!("local ({:8.3}, {:8.3}, {:8.3}) cell ({}, {})", s.0[0], s.0[1], s.0[2], s.1.0, s.1.1)
+            format!(
+                "local ({:8.3}, {:8.3}, {:8.3}) cell ({}, {})",
+                s.0[0], s.0[1], s.0[2], s.1.0, s.1.1
+            )
         };
         loop {
             if let Some(s) = sample() {
@@ -146,7 +157,9 @@ fn main() {
             let mut line = format!("ped {ped:#x}");
             for &o in &offsets {
                 match matrix_at(ped + o).and_then(|m| transform_position(&m)) {
-                    Some((p, _)) => line += &format!("  +{o:#x} ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]),
+                    Some((p, _)) => {
+                        line += &format!("  +{o:#x} ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2])
+                    }
                     None => line += &format!("  +{o:#x} -"),
                 }
             }
@@ -169,7 +182,10 @@ fn main() {
     let list = |base: usize, len: usize, label: &str| {
         for off in (0..len).step_by(4) {
             if let Some((p, layout)) = matrix_at(base + off).and_then(|m| transform_position(&m)) {
-                println!("  {label}+{off:#x}: {layout:?} ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]);
+                println!(
+                    "  {label}+{off:#x}: {layout:?} ({:.2}, {:.2}, {:.2})",
+                    p[0], p[1], p[2]
+                );
             }
         }
     };

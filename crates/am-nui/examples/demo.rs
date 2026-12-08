@@ -18,7 +18,10 @@ fn main() {
     let page = {
         let m = std::fs::read_to_string(dir.join("resource.toml")).unwrap();
         m.lines()
-            .find_map(|l| l.strip_prefix("ui_page = ").map(|v| v.trim_matches('"').to_owned()))
+            .find_map(|l| {
+                l.strip_prefix("ui_page = ")
+                    .map(|v| v.trim_matches('"').to_owned())
+            })
             .expect("ui_page")
     };
     let root = dir.clone();
@@ -36,7 +39,10 @@ fn main() {
     });
     let tmp = std::env::temp_dir().join("americanm-nui-demo");
     let nui = am_nui::start(tmp, files, target).expect("overlay");
-    nui.send(am_nui::Command::Open { resource: name.clone(), path: page });
+    nui.send(am_nui::Command::Open {
+        resource: name.clone(),
+        path: page,
+    });
     let start = std::time::Instant::now();
     while start.elapsed().as_secs() < secs {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -46,7 +52,10 @@ fn main() {
             r#"{{"show":true,"speed":{kmh},"units":"kmh","dir":"NE","deg":{},"seat":"driver"}}"#,
             (t * 20.0) as i32 % 360
         );
-        nui.send(am_nui::Command::Message { resource: name.clone(), json });
+        nui.send(am_nui::Command::Message {
+            resource: name.clone(),
+            json,
+        });
     }
 }
 

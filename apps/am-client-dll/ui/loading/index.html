@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Loading</title>
+<style>
+  :root {
+    --bg: #0d0f12;
+    --ink: #ece9e2;
+    --muted: #8d8b86;
+    --faint: #3a3d42;
+    --line: #1c1f23;
+    --accent: #e0a53e;
+    --ok: #7fb685;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+    cursor: default;
+    user-select: none;
+  }
+  /* A slow light drifting across the backdrop; one composited layer, no
+     repaint of the text above it. */
+  .glow {
+    position: fixed;
+    inset: -20%;
+    background:
+      radial-gradient(40% 35% at 30% 70%, rgba(224, 165, 62, .10), transparent 70%),
+      radial-gradient(35% 30% at 75% 30%, rgba(90, 130, 170, .08), transparent 70%);
+    animation: drift 24s ease-in-out infinite alternate;
+    will-change: transform;
+  }
+  @keyframes drift {
+    from { transform: translate3d(-3%, 2%, 0) scale(1); }
+    to { transform: translate3d(3%, -2%, 0) scale(1.06); }
+  }
+  .page {
+    position: relative;
+    height: 100%;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    padding: 5vh 6vw 7vh;
+    transition: opacity 1.2s ease;
+  }
+  body.done .page, body.done .glow { opacity: 0; transition: opacity 1.2s ease; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    color: var(--muted);
+    font-size: 13px;
+    letter-spacing: .02em;
+  }
+  header b { color: var(--ink); font-weight: 600; font-size: 15px; }
+  #clock { font-variant-numeric: tabular-nums; }
+  .main {
+    align-self: end;
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr);
+    gap: 6vw;
+    align-items: end;
+  }
+  h1 {
+    margin: 0;
+    font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+    font-size: clamp(34px, 4.2vw, 72px);
+    font-weight: 600;
+    line-height: 1.05;
+    letter-spacing: -.02em;
+  }
+  #server { margin: .6em 0 0; color: var(--muted); font-size: clamp(14px, 1.1vw, 17px); min-height: 1.5em; }
+  #now {
+    margin: 2.2em 0 .7em;
+    font-size: clamp(16px, 1.35vw, 21px);
+    min-height: 1.5em;
+  }
+  .track {
+    position: relative;
+    height: 4px;
+    background: var(--line);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  #fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 0;
+    background: var(--accent);
+    border-radius: 2px;
+    transition: width .8s cubic-bezier(.2, .7, .2, 1);
+  }
+  /* Shows work in progress inside the current stage's share. */
+  #fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .45), transparent);
+    animation: sheen 1.8s linear infinite;
+    will-change: transform;
+  }
+  body.done #fill::after { display: none; }
+  @keyframes sheen {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(100%); }
+  }
+  .under {
+    display: flex;
+    justify-content: space-between;
+    margin-top: .7em;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  li {
+    display: grid;
+    grid-template-columns: 22px 1fr auto;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 0;
+    border-bottom: 1px solid var(--line);
+    color: var(--faint);
+    transition: color .4s ease;
+  }
+  li:last-child { border-bottom: 0; }
+  li .dot {
+    width: 9px;
+    height: 9px;
+    margin-left: 4px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+  }
+  li .t { font-size: 12px; font-variant-numeric: tabular-nums; }
+  li.done { color: var(--muted); }
+  li.done .dot { background: var(--ok); border-color: var(--ok); }
+  li.active { color: var(--ink); }
+  li.active .dot {
+    border-color: var(--accent);
+    background: var(--accent);
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    50% { box-shadow: 0 0 0 5px rgba(224, 165, 62, .18); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .glow, #fill::after, li.active .dot { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div class="glow"></div>
+<div class="page">
+  <header><b>AmericanM</b><span id="clock">0:00</span></header>
+  <div></div>
+  <div class="main">
+    <section>
+      <h1>Getting the world ready</h1>
+      <p id="server"></p>
+      <p id="now">Starting</p>
+      <div class="track"><div id="fill"></div></div>
+      <div class="under"><span id="detail"></span><span id="pct">0%</span></div>
+    </section>
+    <ol id="stages"></ol>
+  </div>
+</div>
+<script>
+  // The stages in order, with the share of the bar each one is worth (by
+  // how long it usually takes) and the step names that belong to it.
+  const STAGES = [
+    { id: "start", label: "Starting the game", weight: 8, steps: ["layer", "game", "graphics"] },
+    { id: "pipelines", label: "Compiling graphics pipelines", weight: 30, steps: ["pipelines", "pipelines-done"] },
+    { id: "session", label: "Starting the session", weight: 17, steps: ["session"] },
+    { id: "server", label: "Server and resources", weight: 10, steps: ["server", "resources"] },
+    { id: "world", label: "Loading the world", weight: 35, steps: ["world", "ready"] },
+  ];
+  const $ = (id) => document.getElementById(id);
+  const list = $("stages");
+  const rows = STAGES.map((s) => {
+    const li = document.createElement("li");
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    const name = document.createElement("span");
+    name.textContent = s.label;
+    const t = document.createElement("span");
+    t.className = "t";
+    li.append(dot, name, t);
+    list.append(li);
+    return { li, t };
+  });
+  const stageOf = (step) => STAGES.findIndex((s) => s.steps.includes(step));
+  let seen = -1;
+  let last = "";
+  const fmt = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+
+  window.addEventListener("message", (e) => {
+    const d = e.data;
+    if (!d || d.type !== "americanm:loading") return;
+    $("clock").textContent = fmt(d.elapsed);
+    if (d.server) $("server").textContent = d.server;
+    if (d.steps.length === seen && !d.done) return;
+    seen = d.steps.length;
+
+    // A stage is under way from its first step; every stage before the
+    // latest one under way is finished. "pipelines-done" ends its stage.
+    let current = 0;
+    const started = {};
+    for (const s of d.steps) {
+      const i = stageOf(s.stage);
+      if (i < 0) continue;
+      if (!(i in started)) started[i] = s.t;
+      current = Math.max(current, i);
+    }
+    const pipelinesDone = d.steps.some((s) => s.stage === "pipelines-done");
+    const total = STAGES.reduce((a, s) => a + s.weight, 0);
+    let filled = 0;
+    STAGES.forEach((s, i) => {
+      const done = d.done || i < current || (s.id === "pipelines" && pipelinesDone);
+      const active = !done && i === current;
+      rows[i].li.className = done ? "done" : active ? "active" : "";
+      rows[i].t.textContent = i in started ? fmt(started[i]) : "";
+      if (done) filled += s.weight;
+      else if (active) filled += s.weight * 0.4;
+    });
+    const pct = d.done ? 100 : Math.min(99, Math.round((filled / total) * 100));
+    $("fill").style.width = pct + "%";
+    $("pct").textContent = pct + "%";
+
+    const step = d.steps[d.steps.length - 1];
+    const text = d.done ? "Ready" : step ? step.text : "Starting";
+    if (text !== last) {
+      last = text;
+      $("now").textContent = text;
+    }
+    $("detail").textContent = d.steps.length + " steps";
+    if (d.done) document.body.classList.add("done");
+  });
+</script>
+</body>
+</html>

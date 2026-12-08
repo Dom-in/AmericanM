@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use am_client_script::SharedStore;
 use am_client_script::{ClientScript, GameView, Output};
 use am_protocol::{ClientResource, Value};
 
@@ -31,16 +32,34 @@ pub type FileIndex = Arc<RwLock<HashMap<(String, String), [u8; 32]>>>;
 pub struct Host {
     cache: PathBuf,
     files: FileIndex,
+    /// The ConVars and state bags the server sent, read by every resource.
+    store: SharedStore,
     running: Vec<(String, ClientScript)>,
     /// Resources whose UI page is open.
     ui: HashSet<String>,
 }
 
+/// Makes a resource's files readable through the index.
+pub fn index(files: &FileIndex, r: &ClientResource) {
+    if let Ok(mut index) = files.write() {
+        for f in &r.files {
+            index.insert((r.name.clone(), f.path.clone()), f.blake3);
+        }
+    }
+}
+
 impl Host {
     pub fn new(cache: PathBuf) -> Self {
+        Self::with_files(cache, FileIndex::default())
+    }
+
+    /// A host whose file index is shared with others (the loading screen
+    /// serves resource pages from it before the scripts start).
+    pub fn with_files(cache: PathBuf, files: FileIndex) -> Self {
         Self {
             cache,
-            files: FileIndex::default(),
+            files,
+            store: SharedStore::default(),
             running: Vec::new(),
             ui: HashSet::new(),
         }
@@ -64,11 +83,7 @@ impl Host {
     /// opens its UI page.
     pub fn start(&mut self, r: &ClientResource) -> Vec<Effect> {
         let mut fx = self.stop(&r.name);
-        if let Ok(mut index) = self.files.write() {
-            for f in &r.files {
-                index.insert((r.name.clone(), f.path.clone()), f.blake3);
-            }
-        }
+        index(&self.files, r);
         if let Some(page) = &r.ui_page {
             self.ui.insert(r.name.clone());
             fx.push(Effect::OpenUi {
@@ -79,7 +94,7 @@ impl Host {
         if r.scripts.is_empty() {
             return fx;
         }
-        let mut script = match ClientScript::new(&r.name) {
+        let mut script = match ClientScript::with_store(&r.name, self.store.clone()) {
             Ok(s) => s,
             Err(e) => {
                 fx.push(Effect::Log(format!("[{}] could not start: {e}", r.name)));
@@ -88,7 +103,10 @@ impl Host {
         };
         for path in &r.scripts {
             let Some(bytes) = Self::read(&self.cache, &self.files, &r.name, path) else {
-                fx.push(Effect::Log(format!("[{}] {path} is not in the cache", r.name)));
+                fx.push(Effect::Log(format!(
+                    "[{}] {path} is not in the cache",
+                    r.name
+                )));
                 continue;
             };
             let source = String::from_utf8_lossy(&bytes);
@@ -127,6 +145,33 @@ impl Host {
             fx.extend(map(res, s.server_event(name, args)));
         }
         fx
+    }
+
+    /// The replicated ConVars the server sent (all of them).
+    pub fn convars(&mut self, list: &[(String, String)]) {
+        self.store.lock().unwrap().replace_convars(list);
+    }
+
+    /// A state bag key the server set (nil: removed); runs the change
+    /// handlers.
+    pub fn state(&mut self, bag: &str, key: &str, value: Value) -> Vec<Effect> {
+        {
+            let mut st = self.store.lock().unwrap();
+            if let Err(e) = st.set(bag, key, value.clone()) {
+                return vec![Effect::Log(format!("state {bag}.{key}: {e}"))];
+            }
+            st.take_changes();
+        }
+        let mut fx = Vec::new();
+        for (res, s) in &mut self.running {
+            fx.extend(map(res, s.state_changed(bag, key, &value)));
+        }
+        fx
+    }
+
+    /// A player left: their bag goes.
+    pub fn player_left(&mut self, id: am_protocol::PlayerId) {
+        self.store.lock().unwrap().drop_bag(&format!("player:{id}"));
     }
 
     pub fn tick(&mut self, now: Instant, view: &GameView) -> Vec<Effect> {
@@ -193,6 +238,7 @@ mod tests {
             ],
             scripts: vec!["client.lua".into()],
             ui_page: Some("ui/index.html".into()),
+            loadscreen: None,
         }
     }
 
@@ -216,24 +262,38 @@ mod tests {
         };
         let now = Instant::now();
         let fx = host.tick(now, &view);
-        assert!(fx.contains(&Effect::Ui {
-            resource: "hud".into(),
-            json: r#"{"seat":"driver"}"#.into()
-        }), "{fx:?}");
+        assert!(
+            fx.contains(&Effect::Ui {
+                resource: "hud".into(),
+                json: r#"{"seat":"driver"}"#.into()
+            }),
+            "{fx:?}"
+        );
         assert!(fx.contains(&Effect::ServerEvent {
             name: "hud:seen".into(),
             args: vec![Value::Int(1)]
         }));
         // Waiting: nothing until a second has passed.
-        assert!(host.tick(now + Duration::from_millis(500), &view).is_empty());
+        assert!(
+            host.tick(now + Duration::from_millis(500), &view)
+                .is_empty()
+        );
 
         let fx = host.event("hud:units", &[Value::Str("mph".into())]);
-        assert_eq!(fx, vec![Effect::Ui {
-            resource: "hud".into(),
-            json: r#"{"units":"mph"}"#.into()
-        }]);
+        assert_eq!(
+            fx,
+            vec![Effect::Ui {
+                resource: "hud".into(),
+                json: r#"{"units":"mph"}"#.into()
+            }]
+        );
 
-        assert_eq!(host.stop("hud"), vec![Effect::CloseUi { resource: "hud".into() }]);
+        assert_eq!(
+            host.stop("hud"),
+            vec![Effect::CloseUi {
+                resource: "hud".into()
+            }]
+        );
         assert_eq!(host.running().count(), 0);
         assert!(Host::read(dir.path(), &host.files(), "hud", "ui/index.html").is_none());
     }

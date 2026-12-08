@@ -1,0 +1,727 @@
+//! Other players, shown as characters in our world (build b99f876b).
+//!
+//! The session task stores each remote player's latest state with
+//! [`set`]; the game's main thread calls [`tick`] from the boot hook, which
+//! creates one character per remote player (the local player's own model)
+//! and moves it to the latest state.
+//!
+//! Found on build b99f876b: the title's own character spawn (used when a
+//! character arrives over its network) fills a creation block with
+//! 0x9ac2e0(block, &model_index, &matrix), sets its kind fields and calls
+//! 0x3b6a750(block), which returns the character, then puts it in the
+//! world with 0x128ac60(character, 0, 0) and sets it up with
+//! 0x2a6520(character, &out, 2). The kind byte at +8 must be 0x22
+//! ("dressed"): then 0x3b6a750 gives the character the model's default
+//! look and requests its assets; with any other kind it has no look and
+//! is never drawn. The matrix is four rows
+//! of four floats: right, forward, up and the world position. A model
+//! index is the slot of the model's info in the model pool (base at
+//! 0x76d5c98, slot size at 0x76d5ca0, slot-in-use bits at 0x76d5cc0).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use am_memscan::Memory;
+
+use crate::debug::StandIns;
+
+const PED_PARAMS_INIT: usize = 0x009a_c2e0;
+const PED_CREATE: usize = 0x03b6_a750;
+/// What the title's spawn calls next with (character, 0, 0): puts it in the
+/// world (until then it exists but is not drawn).
+const PED_ADD_TO_WORLD: usize = 0x0128_ac60;
+/// What the title's spawn calls after that with (character, &out, 2).
+const PED_SETUP: usize = 0x002a_6520;
+/// Creation kind: a character dressed in its model's default look.
+const KIND_DRESSED: u8 = 0x22;
+const MODEL_POOL: usize = 0x076d_5c98;
+const MODEL_SLOT_SIZE: usize = 0x076d_5ca0;
+const MODEL_SLOT_BITS: usize = 0x076d_5cc0;
+/// Model indexes are 22 bits; all ones is "none".
+const NO_MODEL: u32 = 0x3f_ffff;
+/// Where we stop looking for a model (the pool is far smaller).
+const MODEL_SCAN: u32 = 0x10_0000;
+/// Where a model info keeps its name hash.
+const MODEL_NAME: usize = 0x60;
+/// The player model whose characters are drawn when made by us (the other
+/// player model in this build, 0x01403c17 flags at +0x58 instead of
+/// 0x01403c8f, makes characters that never are).
+const REMOTE_MODEL_NAME: u32 = 0x3f95_9856;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Target {
+    pub pos: [f32; 3],
+    /// Metres per second, as the player's own client measured it.
+    pub vel: [f32; 3],
+    pub heading: f32,
+}
+
+/// How far ahead (s) a character is carried by its player's velocity
+/// after the last state: past that it waits for the next one.
+const AHEAD: f32 = 0.25;
+/// Per second, the share of the way to where its player should be that
+/// a character covers (higher: snappier, lower: smoother).
+const FOLLOW: f32 = 12.0;
+/// Farther than this (m) from where it should be, a character jumps there.
+const SNAP: f32 = 8.0;
+
+/// Where a character shown at `shown` goes this frame: toward its
+/// player's last position carried on by its velocity for `age` seconds
+/// (at most `AHEAD`), `dt` seconds after the last frame.
+fn follow(shown: [f32; 3], t: &Target, age: f32, dt: f32) -> [f32; 3] {
+    let ahead = age.clamp(0.0, AHEAD);
+    let goal: [f32; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * ahead);
+    let d2: f32 = (0..3).map(|i| (goal[i] - shown[i]).powi(2)).sum();
+    if d2 > SNAP * SNAP {
+        return goal;
+    }
+    let k = (dt * FOLLOW).clamp(0.0, 1.0);
+    std::array::from_fn(|i| shown[i] + (goal[i] - shown[i]) * k)
+}
+
+/// After this long (s) without a state, a character stops walking.
+const STALE: f32 = 1.0;
+
+/// How fast (m/s, horizontal) a character's walk plays: its player's
+/// speed, or none once the states have stopped coming.
+fn walk_speed(t: &Target, age: f32) -> f32 {
+    if age > STALE {
+        return 0.0;
+    }
+    t.vel[0].hypot(t.vel[1])
+}
+
+/// Per second, the share of the way a shown walk speed moves to the
+/// latest one: states come 20 times a second with noisy speeds (a 1.4 m/s
+/// walk read 1.9), so the gait follows their average, not each one.
+const SPEED_FOLLOW: f32 = 4.0;
+
+/// The walk speed to show this frame, from the one shown (none yet: NaN)
+/// and the latest.
+fn smooth_speed(shown: f32, latest: f32, dt: f32) -> f32 {
+    if !shown.is_finite() {
+        return latest;
+    }
+    shown + (latest - shown) * (dt * SPEED_FOLLOW).clamp(0.0, 1.0)
+}
+
+struct State {
+    /// Latest state of every remote player the server listed last.
+    wanted: HashMap<u32, Target>,
+    /// Characters we made, per remote player.
+    peds: HashMap<u32, usize>,
+    /// Where each character was last put. Characters are not moved until
+    /// they are seen drawn (moving one every frame from the start keeps it
+    /// from ever being drawn).
+    placed: HashMap<u32, [f32; 3]>,
+    /// The walk speed each character was last shown at.
+    speeds: HashMap<u32, f32>,
+    /// Characters whose state is yet to be checked (whether they are drawn),
+    /// with their player and when they were made.
+    fresh: Vec<(u32, usize, std::time::Instant)>,
+    /// Characters made per remote player (one that isn't drawn is made again).
+    tries: HashMap<u32, u32>,
+    /// When the last states came, and when the last frame was.
+    received: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
+    /// When the characters' state was last logged.
+    last_status: Option<std::time::Instant>,
+    /// The local player's model index, once found (`NO_MODEL`: not found).
+    model: Option<u32>,
+    /// The debug menu's stand-in choice they were made for.
+    stand_in_key: Option<(StandIns, Option<usize>, u32)>,
+    /// The walking stand-in's circle: centre and start.
+    circle: Option<([f32; 3], std::time::Instant)>,
+    /// The leading stand-in's last sample of the player.
+    lead: Option<Sample>,
+    notes: Vec<String>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = g.get_or_insert_with(|| State {
+        wanted: HashMap::new(),
+        peds: HashMap::new(),
+        placed: HashMap::new(),
+        speeds: HashMap::new(),
+        fresh: Vec::new(),
+        tries: HashMap::new(),
+        received: std::time::Instant::now(),
+        last_frame: None,
+        last_status: None,
+        model: None,
+        stand_in_key: None,
+        circle: None,
+        lead: None,
+        notes: Vec::new(),
+    });
+    f(s)
+}
+
+/// The remote players the server listed, replacing the last list.
+pub fn set(players: impl IntoIterator<Item = (u32, Target)>) {
+    let list: HashMap<u32, Target> = players.into_iter().collect();
+    with(|s| {
+        s.wanted = list;
+        s.received = std::time::Instant::now();
+    });
+}
+
+/// What happened since the last call, for the log.
+pub fn take_notes() -> Vec<String> {
+    with(|s| std::mem::take(&mut s.notes))
+}
+
+pub fn install(image: usize) {
+    IMAGE.store(image, Ordering::Release);
+}
+
+fn read<T: Copy + Default>(at: usize) -> Option<T> {
+    let mut b = vec![0u8; std::mem::size_of::<T>()];
+    if !am_memscan::SelfProcess.read(at, &mut b) {
+        return None;
+    }
+    // SAFETY: `b` holds size_of::<T>() bytes; T is plain data.
+    Some(unsafe { (b.as_ptr() as *const T).read_unaligned() })
+}
+
+/// The model pool's slots in use, as (index, model info).
+fn models(image: usize, notes: &mut Vec<String>) -> Vec<(u32, usize)> {
+    let (Some(pool), Some(size), Some(bits)) = (
+        read::<usize>(image + MODEL_POOL),
+        read::<u32>(image + MODEL_SLOT_SIZE),
+        read::<usize>(image + MODEL_SLOT_BITS),
+    ) else {
+        notes.push("model pool unreadable".into());
+        return Vec::new();
+    };
+    if pool == 0 || size == 0 || bits == 0 {
+        notes.push(format!("model pool empty ({pool:#x}, {size}, {bits:#x})"));
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..MODEL_SCAN {
+        let Some(byte) = read::<u8>(bits + (i / 8) as usize) else {
+            break;
+        };
+        if byte >> (i % 8) & 1 == 0 {
+            continue;
+        }
+        let Some(info) = read::<usize>(pool + i as usize * size as usize) else {
+            break;
+        };
+        out.push((i, info));
+    }
+    out
+}
+
+/// The model for other players' characters: the one named
+/// `REMOTE_MODEL_NAME`, else the local player's own (the pool slot holding
+/// one of the pointers at the start of the character at `ped`).
+fn remote_model(image: usize, ped: usize, notes: &mut Vec<String>) -> u32 {
+    let all = models(image, notes);
+    if let Some((i, _)) = all
+        .iter()
+        .find(|(_, info)| read::<u32>(info + MODEL_NAME) == Some(REMOTE_MODEL_NAME))
+    {
+        notes.push(format!("model for other players: {i:#x} (by name)"));
+        return *i;
+    }
+    let mut fields = Vec::new();
+    for off in (0x08..0x100).step_by(8) {
+        if let Some(p) = read::<usize>(ped + off)
+            && p > 0x10000
+        {
+            fields.push((off, p));
+        }
+    }
+    for (i, info) in all {
+        if let Some((off, _)) = fields.iter().find(|(_, p)| *p == info) {
+            notes.push(format!(
+                "model for other players: the local one, {i:#x} (field +{off:#x})"
+            ));
+            return i;
+        }
+    }
+    notes.push("no model for other players in the model pool".into());
+    NO_MODEL
+}
+
+#[repr(C, align(16))]
+struct Matrix([f32; 16]);
+
+fn matrix(t: &Target) -> Matrix {
+    let (s, c) = t.heading.sin_cos();
+    let [x, y, z] = t.pos;
+    Matrix([
+        c, s, 0.0, 0.0, // right
+        -s, c, 0.0, 0.0, // forward
+        0.0, 0.0, 1.0, 0.0, // up
+        x, y, z, 1.0, // position
+    ])
+}
+
+#[repr(C, align(16))]
+struct Params([u8; 0x200]);
+
+/// # Safety
+/// On the game's main thread, with the world running.
+unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
+    let mut p = Params([0; 0x200]);
+    let at = p.0.as_mut_ptr() as usize;
+    let m = matrix(t);
+    // SAFETY: this build's functions, called as its own spawn calls them.
+    unsafe {
+        let init: extern "C" fn(usize, *const u32, *const Matrix) -> usize =
+            std::mem::transmute(image + PED_PARAMS_INIT);
+        init(at, &model, &m);
+        (at as *mut u16).write(1);
+        ((at + 4) as *mut u32).write(7);
+        ((at + 8) as *mut u8).write(KIND_DRESSED);
+        ((at + 0x60) as *mut u8).write(1);
+        ((at + 0x64) as *mut u8).write(1);
+        ((at + 0x69) as *mut u8).write(1);
+        let create: extern "C" fn(usize) -> usize = std::mem::transmute(image + PED_CREATE);
+        let ped = create(at);
+        if ped != 0 {
+            let add: extern "C" fn(usize, u32, u32) = std::mem::transmute(image + PED_ADD_TO_WORLD);
+            add(ped, 0, 0);
+            #[repr(C, align(16))]
+            struct Out([u8; 16]);
+            let mut out = Out([0; 16]);
+            let setup: extern "C" fn(usize, *mut Out, u32) -> usize =
+                std::mem::transmute(image + PED_SETUP);
+            setup(ped, &mut out, 2);
+        }
+        ped
+    }
+}
+
+/// Turns the character at `ped` to `heading` (radians): the rotation rows
+/// of its matrix at +0x40 (right, then forward).
+///
+/// # Safety
+/// `ped` is a live character record, on the main thread.
+unsafe fn face(ped: usize, heading: f32) {
+    let (s, c) = heading.sin_cos();
+    let m = (ped + 0x40) as *mut f32;
+    // SAFETY: the caller's promise; the matrix is 16 floats at +0x40.
+    unsafe {
+        for (i, v) in [c, s, 0.0, -s, c, 0.0].into_iter().enumerate() {
+            m.add(if i < 3 { i } else { i + 1 }).write_volatile(v);
+        }
+    }
+}
+
+/// How near the local player (m) another player has to be to get a
+/// character: farther out the world isn't streamed in and it isn't drawn.
+const NEAR: f32 = 120.0;
+/// Characters made for one player before we give up on it being drawn.
+const MAX_TRIES: u32 = 3;
+
+/// On the game's main thread, every update once the world runs. `settled`:
+/// the world around the local player has streamed in (characters made
+/// before that aren't drawn), so new characters may be made.
+pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
+    let image = IMAGE.load(Ordering::Acquire);
+    if image == 0 {
+        return;
+    }
+    with(|s| {
+        // Stand-ins (the debug menu's, AMERICANM_TEST_PED at the start):
+        // characters shown as other players' would be, with one game.
+        stand_ins(s, image);
+        if s.wanted.is_empty() && s.peds.is_empty() {
+            return;
+        }
+        if s.model.is_none() {
+            let local = read::<usize>(image + crate::boot::LOCAL_PLAYER).unwrap_or(0);
+            if local == 0 {
+                return;
+            }
+            let found = remote_model(image, local, &mut s.notes);
+            // AMERICANM_PED_MODEL=<hex>: the model for other players (testing).
+            let over = std::env::var("AMERICANM_PED_MODEL")
+                .ok()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            s.model = Some(over.unwrap_or(found));
+        }
+        let model = s.model.unwrap_or(NO_MODEL);
+        if model == NO_MODEL {
+            return;
+        }
+        // Where the local player is: the world is only streamed in around it.
+        let here = crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+            .map(|r| r.pos);
+        let near = |p: [f32; 3]| {
+            here.is_some_and(|h| (0..3).map(|i| (h[i] - p[i]).powi(2)).sum::<f32>() < NEAR * NEAR)
+        };
+        let now = std::time::Instant::now();
+        let dt = s
+            .last_frame
+            .map_or(0.0, |f| now.duration_since(f).as_secs_f32().min(0.1));
+        s.last_frame = Some(now);
+        let age = now.duration_since(s.received).as_secs_f32();
+        let due_status = s
+            .last_status
+            .is_none_or(|l| now.duration_since(l) >= std::time::Duration::from_secs(5));
+        if due_status {
+            s.last_status = Some(now);
+        }
+        let settings = crate::debug::settings();
+        let wanted: Vec<(u32, Target)> = s.wanted.iter().map(|(k, v)| (*k, *v)).collect();
+        for (id, t) in wanted {
+            match s.peds.get(&id) {
+                // Fixed stand-ins stay where they were made.
+                Some(&ped) if stand_in(id) && settings.stand_ins == StandIns::Around => {
+                    if !s.fresh.iter().any(|(_, p, _)| *p == ped) {
+                        // SAFETY: a character we made, on the main thread.
+                        let speed = gait(&settings, id, 0.0);
+                        let ok = unsafe { crate::anim::walk(ped, speed) };
+                        if due_status {
+                            s.notes.push(format!(
+                                "stand-in {id} in place, gait {speed:.1} m/s{}",
+                                if ok { "" } else { " (not applied)" }
+                            ));
+                        }
+                    }
+                }
+                // Not moved until seen drawn.
+                Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
+                Some(&ped) => {
+                    let shown = s.placed.get(&id).copied().unwrap_or(t.pos);
+                    let to = follow(shown, &t, age, dt);
+                    if (0..3).any(|i| (to[i] - shown[i]).abs() > 0.002) {
+                        teleport(ped, to);
+                        s.placed.insert(id, to);
+                    }
+                    if due_status {
+                        // The heading the game has now (atan2(-fwd.x, fwd.y)).
+                        let fx = read::<f32>(ped + 0x50).unwrap_or(0.0);
+                        let fy = read::<f32>(ped + 0x54).unwrap_or(0.0);
+                        s.notes.push(format!(
+                            "player {id} shown at ({:.1}, {:.1}, {:.1}) facing {:.2} (wanted {:.2}), walking at {:.1} m/s",
+                            to[0],
+                            to[1],
+                            to[2],
+                            (-fx).atan2(fy),
+                            t.heading,
+                            walk_speed(&t, age)
+                        ));
+                    }
+                    // SAFETY: a character we made, on the main thread.
+                    unsafe { face(ped, t.heading) };
+                    // The game's own walk at the player's speed (standing once
+                    // its states stop coming).
+                    // SAFETY: as above.
+                    let shown = s.speeds.get(&id).copied().unwrap_or(f32::NAN);
+                    let speed = smooth_speed(shown, walk_speed(&t, age), dt);
+                    s.speeds.insert(id, speed);
+                    // SAFETY: as above.
+                    unsafe { crate::anim::walk(ped, gait(&settings, id, speed)) };
+                }
+                // Not before the world around the player has streamed in,
+                // not out of it, and not past the tries.
+                None if !settled
+                    || !near(t.pos)
+                    || s.tries.get(&id).copied().unwrap_or(0) >= MAX_TRIES => {}
+                None => {
+                    // SAFETY: main thread, world running (the caller's promise).
+                    let model = match settings.model.and_then(|m| settings.models.get(m)) {
+                        Some(&m) if stand_in(id) => m,
+                        _ => model,
+                    };
+                    let ped = unsafe { create(image, model, &t) };
+                    s.notes.push(format!(
+                        "player {id}: character {} at ({:.1}, {:.1}, {:.1})",
+                        if ped == 0 {
+                            "not made".to_string()
+                        } else {
+                            format!("{ped:#x}")
+                        },
+                        t.pos[0],
+                        t.pos[1],
+                        t.pos[2]
+                    ));
+                    if ped != 0 {
+                        s.peds.insert(id, ped);
+                        s.placed.insert(id, t.pos);
+                        *s.tries.entry(id).or_insert(0) += 1;
+                        s.fresh.push((id, ped, std::time::Instant::now()));
+                    } else {
+                        // Don't retry every frame.
+                        s.model = Some(NO_MODEL);
+                    }
+                }
+            }
+        }
+        // 5 s after it was made, whether a character is drawn (drawn ones have
+        // +0x33 = 1, bit 0x20 at +0x34 and +0x94 = 0x20). One that isn't goes
+        // below the map and is made again, a few times at most.
+        let now = std::time::Instant::now();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut s.fresh)
+            .into_iter()
+            .partition(|(_, _, t)| now.duration_since(*t) > std::time::Duration::from_secs(5));
+        s.fresh = wait;
+        for (id, ped, _) in due {
+            let b = |o: usize| read::<u8>(ped + o).unwrap_or(0);
+            let drawn = b(0x34) & 0x20 != 0;
+            s.notes.push(format!(
+                "character {ped:#x} {}: +31 {:02x} +33 {:02x} +34 {:02x} +94 {:02x}",
+                if drawn { "drawn" } else { "not drawn" },
+                b(0x31),
+                b(0x33),
+                b(0x34),
+                b(0x94),
+            ));
+            if !drawn && s.peds.get(&id) == Some(&ped) {
+                teleport(ped, [0.0, 0.0, -500.0]);
+                s.peds.remove(&id);
+                s.placed.remove(&id);
+                s.speeds.remove(&id);
+            }
+        }
+        // Players who left: their character goes far below the map until
+        // we can delete it.
+        let gone: Vec<u32> = s
+            .peds
+            .keys()
+            .filter(|k| !s.wanted.contains_key(k))
+            .copied()
+            .collect();
+        for id in gone {
+            s.placed.remove(&id);
+            s.speeds.remove(&id);
+            s.tries.remove(&id);
+            if let Some(ped) = s.peds.remove(&id) {
+                teleport(ped, [0.0, 0.0, -500.0]);
+                s.notes.push(format!("player {id} left: character hidden"));
+            }
+        }
+    });
+}
+
+/// The first stand-in player's id (counting down; no server gives these out).
+const TEST_ID: u32 = u32::MAX;
+
+/// A position, when it was read, and the velocity worked out then.
+type Sample = ([f32; 3], std::time::Instant, [f32; 3]);
+
+/// Stand-in ids: the four highest (no server gives these out).
+fn stand_in(id: u32) -> bool {
+    id > TEST_ID - 4
+}
+
+/// The speed a character's walk plays at: its own, or for a stand-in the
+/// one the debug menu fixed.
+fn gait(settings: &crate::debug::Settings, id: u32, own: f32) -> f32 {
+    match settings.gait {
+        crate::debug::Gait::Fixed(v) if stand_in(id) => v,
+        _ => own,
+    }
+}
+
+/// Puts the stand-ins the debug menu asks for in the wanted list. When
+/// that choice (kind, model, or a remake) changes, the old ones are taken
+/// out first, so they are hidden and made again.
+fn stand_ins(s: &mut State, image: usize) {
+    let settings = crate::debug::settings();
+    let key = (settings.stand_ins, settings.model, settings.remake);
+    if s.stand_in_key != Some(key) {
+        s.stand_in_key = Some(key);
+        s.circle = None;
+        s.wanted.retain(|id, _| !stand_in(*id));
+        s.tries.retain(|id, _| !stand_in(*id));
+        // Hidden below the map by `tick` as players who left.
+        return;
+    }
+    let Some(r) = crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+    else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    match settings.stand_ins {
+        StandIns::Off => {}
+        StandIns::Around => {
+            // 3 m north, east, south and west, where the player was when they
+            // were made (they stay there).
+            for (i, (dx, dy)) in [(0.0, 3.0), (3.0, 0.0), (0.0, -3.0), (-3.0, 0.0)]
+                .into_iter()
+                .enumerate()
+            {
+                s.wanted.entry(TEST_ID - i as u32).or_insert(Target {
+                    pos: [r.pos[0] + dx, r.pos[1] + dy, r.pos[2]],
+                    vel: [0.0; 3],
+                    heading: r.heading,
+                });
+            }
+            s.received = now;
+        }
+        StandIns::Circle => {
+            // A 4 m circle 7 m in front of where the player was, at 1.5 m/s.
+            let (c, t0) = *s.circle.get_or_insert_with(|| {
+                // In front of the player (heading = atan2(-fwd.x, fwd.y)).
+                let (sh, ch) = r.heading.sin_cos();
+                ([r.pos[0] - sh * 7.0, r.pos[1] + ch * 7.0, r.pos[2]], now)
+            });
+            let (radius, speed) = (4.0f32, 1.5f32);
+            let a = now.duration_since(t0).as_secs_f32() * speed / radius;
+            let (sa, ca) = a.sin_cos();
+            s.wanted.insert(
+                TEST_ID,
+                Target {
+                    pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
+                    vel: [-speed * sa, speed * ca, 0.0],
+                    heading: a,
+                },
+            );
+            s.received = now;
+        }
+        StandIns::Lead => {
+            // 3 m ahead of the player, at its velocity (from its positions
+            // 0.1 s or more apart).
+            let vel = match s.lead {
+                Some((p, t, v)) => {
+                    let dt = now.duration_since(t).as_secs_f32();
+                    if dt >= 0.1 {
+                        std::array::from_fn(|i| if i < 2 { (r.pos[i] - p[i]) / dt } else { 0.0 })
+                    } else {
+                        v
+                    }
+                }
+                None => [0.0; 3],
+            };
+            if s.lead
+                .is_none_or(|(_, t, _)| now.duration_since(t).as_secs_f32() >= 0.1)
+            {
+                s.lead = Some((r.pos, now, vel));
+            }
+            let (sh, ch) = r.heading.sin_cos();
+            s.wanted.insert(
+                TEST_ID,
+                Target {
+                    pos: [r.pos[0] - sh * 3.0, r.pos[1] + ch * 3.0, r.pos[2]],
+                    vel,
+                    heading: r.heading,
+                },
+            );
+            s.received = now;
+        }
+    }
+}
+
+/// Character models in memory that stand-ins can use: the pool's models
+/// of the same kind as other players' (same model class), by index.
+pub fn character_models() -> Vec<u32> {
+    let image = IMAGE.load(Ordering::Acquire);
+    if image == 0 {
+        return Vec::new();
+    }
+    with(|s| {
+        let base = match s.model {
+            Some(m) if m != NO_MODEL => m,
+            _ => {
+                let local = read::<usize>(image + crate::boot::LOCAL_PLAYER).unwrap_or(0);
+                if local == 0 {
+                    return Vec::new();
+                }
+                remote_model(image, local, &mut s.notes)
+            }
+        };
+        let all = models(image, &mut s.notes);
+        let Some(class) = all
+            .iter()
+            .find(|(i, _)| *i == base)
+            .and_then(|(_, info)| read::<usize>(*info))
+        else {
+            return Vec::new();
+        };
+        all.into_iter()
+            .filter(|(_, info)| read::<usize>(*info) == Some(class))
+            .map(|(i, _)| i)
+            .collect()
+    })
+}
+
+/// A line for the debug menu: characters shown, and how many are stand-ins.
+pub fn summary() -> String {
+    with(|s| {
+        let stand = s.peds.keys().filter(|id| stand_in(**id)).count();
+        format!("{} characters shown ({stand} stand-ins)", s.peds.len())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_faces_the_heading() {
+        let m = matrix(&Target {
+            pos: [1.0, 2.0, 3.0],
+            vel: [0.0; 3],
+            heading: std::f32::consts::FRAC_PI_2,
+        });
+        // Heading is read back as atan2(-forward.x, forward.y).
+        let h = (-m.0[4]).atan2(m.0[5]);
+        assert!((h - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert_eq!(&m.0[12..15], &[1.0, 2.0, 3.0]);
+    }
+
+    fn at(pos: [f32; 3], vel: [f32; 3]) -> Target {
+        Target {
+            pos,
+            vel,
+            heading: 0.0,
+        }
+    }
+
+    #[test]
+    fn walk_speed_follows_the_average() {
+        assert_eq!(smooth_speed(f32::NAN, 1.4, 0.016), 1.4);
+        // Speeds jumping between 1.0 and 1.9 show near their mean.
+        let mut v = 1.4;
+        for i in 0..200 {
+            v = smooth_speed(v, if i % 2 == 0 { 1.0 } else { 1.9 }, 1.0 / 60.0);
+            assert!((1.2..1.7).contains(&v), "{v}");
+        }
+        // A stop is reached within a second.
+        for _ in 0..60 {
+            v = smooth_speed(v, 0.0, 1.0 / 60.0);
+        }
+        assert!(v < crate::anim::MOVING, "{v}");
+    }
+
+    #[test]
+    fn follow_closes_in_without_overshooting() {
+        let t = at([10.0, 0.0, 0.0], [0.0; 3]);
+        let mut p = [8.0, 0.0, 0.0];
+        for _ in 0..120 {
+            let n = follow(p, &t, 1.0, 1.0 / 60.0);
+            assert!(n[0] >= p[0] && n[0] <= 10.0);
+            p = n;
+        }
+        assert!((p[0] - 10.0).abs() < 0.01, "{p:?}");
+    }
+
+    #[test]
+    fn follow_leads_by_velocity_for_a_while_only() {
+        let t = at([0.0; 3], [4.0, 0.0, 0.0]);
+        // Long after the last state: no farther than AHEAD seconds on.
+        let mut p = [0.0; 3];
+        for _ in 0..600 {
+            p = follow(p, &t, 5.0, 1.0 / 60.0);
+        }
+        assert!((p[0] - 4.0 * AHEAD).abs() < 0.01, "{p:?}");
+    }
+
+    #[test]
+    fn follow_jumps_when_far_behind() {
+        let t = at([100.0, 0.0, 0.0], [0.0; 3]);
+        assert_eq!(follow([0.0; 3], &t, 0.0, 1.0 / 60.0), [100.0, 0.0, 0.0]);
+    }
+}

@@ -8,14 +8,17 @@ use std::time::{Duration, Instant};
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::run_return::EventLoopExtRunReturn;
-use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows};
+use tao::platform::windows::{
+    EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
+};
 use tao::window::WindowBuilder;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsIconic,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW,
-    SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, HWND_TOP, HWND_TOPMOST, IsIconic, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::{Response, StatusCode, header::CONTENT_TYPE};
@@ -51,13 +54,53 @@ pub fn start(data_dir: PathBuf, files: Files, target: Target) -> Result<Nui, Str
     rx.recv().map_err(|_| "the UI thread ended".to_owned())?
 }
 
+/// Makes `ours` a child of the game window `game`; false if it failed.
+fn embed(ours: HWND, game: isize) -> bool {
+    let game = HWND(game as *mut _);
+    // SAFETY: style changes on our own window, then parenting it.
+    unsafe {
+        let style = GetWindowLongPtrW(ours, GWL_STYLE);
+        SetWindowLongPtrW(
+            ours,
+            GWL_STYLE,
+            (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize,
+        );
+        let ex = GetWindowLongPtrW(ours, GWL_EXSTYLE);
+        SetWindowLongPtrW(ours, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW.0 as isize));
+        SetParent(ours, Some(game)).is_ok()
+    }
+}
+
+/// Whether `ours` is above `game` in the z-order.
+fn above(ours: HWND, game: isize) -> bool {
+    let mut h = HWND(game as *mut _);
+    // SAFETY: z-order queries; a stale handle ends the walk.
+    unsafe {
+        for _ in 0..4096 {
+            match GetWindow(h, GW_HWNDPREV) {
+                Ok(prev) if !prev.is_invalid() => {
+                    if prev == ours {
+                        return true;
+                    }
+                    h = prev;
+                }
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
 fn client_rect(hwnd: isize) -> Option<(i32, i32, u32, u32)> {
     let h = HWND(hwnd as *mut _);
     let mut r = RECT::default();
     let mut p = POINT::default();
     // SAFETY: plain queries on a window handle; a stale handle just fails.
     unsafe {
-        if IsIconic(h).as_bool() || GetClientRect(h, &mut r).is_err() || !ClientToScreen(h, &mut p).as_bool() {
+        if IsIconic(h).as_bool()
+            || GetClientRect(h, &mut r).is_err()
+            || !ClientToScreen(h, &mut p).as_bool()
+        {
             return None;
         }
     }
@@ -65,7 +108,12 @@ fn client_rect(hwnd: isize) -> Option<(i32, i32, u32, u32)> {
     (w > 0 && ht > 0).then_some((p.x, p.y, w, ht))
 }
 
-fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::Sender<Result<Nui, String>>) {
+fn run(
+    data_dir: PathBuf,
+    files: Files,
+    target: Target,
+    ready: std::sync::mpsc::Sender<Result<Nui, String>>,
+) {
     let mut event_loop = EventLoopBuilder::<Command>::with_user_event()
         .with_any_thread(true)
         .build();
@@ -92,10 +140,26 @@ fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::
     // SAFETY: our own window's extended style.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let add = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) as isize;
+        let add = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0)
+            as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | add);
     }
     let _ = window.set_ignore_cursor_events(true);
+    // Inside the game window: a child of it, so the pages are part of the
+    // game's window (they move, hide and minimise with it and never sit
+    // above other programs). `AMERICANM_NUI_TOPLEVEL=1` keeps the old
+    // separate window that follows the game.
+    let toplevel = std::env::var_os("AMERICANM_NUI_TOPLEVEL").is_some_and(|v| v == "1");
+    let mut parent: Option<isize> = None;
+    if !toplevel {
+        let t0 = Instant::now();
+        while parent.is_none() && t0.elapsed() < Duration::from_secs(120) {
+            match target() {
+                Some(g) if embed(hwnd, g) => parent = Some(g),
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
     let mut context = WebContext::new(Some(data_dir));
     let _ = ready.send(Ok(Nui {
         proxy: event_loop.create_proxy(),
@@ -104,6 +168,7 @@ fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::
     let mut pages: HashMap<String, WebView> = HashMap::new();
     let mut size = PhysicalSize::new(800u32, 600u32);
     let mut shown = false;
+    let mut placed: Option<(i32, i32, u32, u32)> = None;
     let mut last_follow = Instant::now() - FOLLOW;
     // Debug aid: show whenever the target is visible, even behind other
     // windows (for checking a page without taking the focus).
@@ -156,6 +221,64 @@ fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::
             return;
         }
         last_follow = Instant::now();
+        if let Some(g) = parent {
+            // A game window made anew (the old one gone): move in there.
+            if let Some(now) = target()
+                && now != g
+                && embed(hwnd, now)
+            {
+                parent = Some(now);
+                placed = None;
+            }
+            let g = parent.unwrap_or(g);
+            let mut r = RECT::default();
+            // SAFETY: queries on the game window; a stale handle just fails.
+            let ok = unsafe { GetClientRect(HWND(g as *mut _), &mut r).is_ok() };
+            let (w, h) = (
+                (r.right - r.left).max(0) as u32,
+                (r.bottom - r.top).max(0) as u32,
+            );
+            if ok && w > 0 && h > 0 && !pages.is_empty() {
+                if size != PhysicalSize::new(w, h) {
+                    size = PhysicalSize::new(w, h);
+                    for p in pages.values() {
+                        let _ = p.set_bounds(full(size));
+                    }
+                }
+                if placed != Some((0, 0, w, h)) || !shown {
+                    placed = Some((0, 0, w, h));
+                    // SAFETY: our child window, placed over the parent's client area.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOP),
+                            0,
+                            0,
+                            w as i32,
+                            h as i32,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    shown = true;
+                }
+            } else if shown {
+                // SAFETY: as above.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+                shown = false;
+                placed = None;
+            }
+            return;
+        }
         // Follow the game: same client rectangle, shown only while the game
         // (or this window) is in front and there is a page to show.
         // SAFETY: window queries and positioning without activation.
@@ -172,18 +295,44 @@ fn run(data_dir: PathBuf, files: Files, target: Target, ready: std::sync::mpsc::
                         let _ = p.set_bounds(full(size));
                     }
                 }
+                // Moved or raised only when needed: re-raising a topmost
+                // window over the game every pass fights the game's own
+                // topmost window and makes both flicker.
+                let moved = placed != Some((x, y, w, h));
+                let game = game.unwrap_or_default();
+                if !moved && shown && above(hwnd, game) {
+                    return;
+                }
+                placed = Some((x, y, w, h));
                 // SAFETY: as above.
                 unsafe {
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        w as i32,
+                        h as i32,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
                 }
                 shown = true;
             }
             None if shown => {
                 // SAFETY: as above.
                 unsafe {
-                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                    );
                 }
                 shown = false;
+                placed = None;
             }
             None => {}
         }

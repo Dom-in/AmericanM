@@ -20,6 +20,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod sched;
+pub mod store;
+
 use am_protocol::{PlayerId, Value, limits};
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table,
@@ -99,6 +102,9 @@ struct Shared {
 pub struct LuaResource {
     lua: Lua,
     shared: Arc<Shared>,
+    threads: Mutex<sched::Scheduler>,
+    /// The state bag change handlers' entry point.
+    state_handlers: RegistryKey,
 }
 
 /// A command a resource registered: name and whether it is restricted
@@ -110,7 +116,13 @@ pub struct CommandInfo {
 }
 
 impl LuaResource {
+    /// A resource with a store of its own (tests, tools).
     pub fn new(resource: &str) -> Result<Self> {
+        Self::with_store(resource, store::SharedStore::default())
+    }
+
+    /// A resource sharing the server's ConVars and state bags.
+    pub fn with_store(resource: &str, store: store::SharedStore) -> Result<Self> {
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
         let lua = Lua::new_with(libs, LuaOptions::default())?;
         lua.set_memory_limit(MEMORY_LIMIT)?;
@@ -138,7 +150,14 @@ impl LuaResource {
                 },
             )?;
         }
-        let r = Self { lua, shared };
+        let threads = Mutex::new(sched::Scheduler::install(&lua)?);
+        let state_handlers = store::install(&lua, store, true)?;
+        let r = Self {
+            lua,
+            shared,
+            threads,
+            state_handlers,
+        };
         r.install_api()?;
         Ok(r)
     }
@@ -454,6 +473,38 @@ impl LuaResource {
         std::mem::take(&mut *self.shared.actions.lock().unwrap())
     }
 
+    /// Resumes the threads and timers due at `now` (every server tick).
+    /// A failing thread stops; its error is returned with the actions.
+    pub fn tick(&self, now: Instant) -> (Vec<Action>, Vec<Error>) {
+        let mut errors = Vec::new();
+        self.threads.lock().unwrap().resume_due(
+            &self.lua,
+            now,
+            || self.arm(),
+            |e| errors.push(Error::Lua(e)),
+        );
+        (self.take_actions(), errors)
+    }
+
+    /// Runs this resource's state bag change handlers for one change.
+    pub fn state_changed(
+        &self,
+        bag: &str,
+        key: &str,
+        value: &Value,
+    ) -> (Vec<Action>, Option<Error>) {
+        self.arm();
+        let err = store::notify(&self.lua, &self.state_handlers, bag, key, value)
+            .err()
+            .map(Error::Lua);
+        (self.take_actions(), err)
+    }
+
+    /// Threads running or about to start.
+    pub fn threads(&self) -> usize {
+        self.threads.lock().unwrap().count()
+    }
+
     pub fn memory_used(&self) -> usize {
         self.lua.used_memory()
     }
@@ -602,6 +653,71 @@ mod tests {
             }]
         );
         assert!(r.run_command("nope", None, &[], "nope").is_none());
+    }
+
+    #[test]
+    fn server_timers_run_on_ticks() {
+        let r = LuaResource::new("timers").unwrap();
+        r.exec(
+            "server.lua",
+            r#"SetTimeout(50, function() print("later") end)
+               CreateThread(function() Wait(0) error("oops") end)"#,
+        )
+        .unwrap();
+        assert_eq!(r.threads(), 2);
+        let t0 = Instant::now();
+        let (acts, errs) = r.tick(t0);
+        assert!(acts.is_empty() && errs.is_empty());
+        let (acts, errs) = r.tick(t0 + Duration::from_millis(60));
+        assert_eq!(
+            acts,
+            [Action::Log {
+                resource: "timers".into(),
+                text: "later".into()
+            }]
+        );
+        assert_eq!(errs.len(), 1);
+        assert_eq!(r.threads(), 0);
+    }
+
+    #[test]
+    fn state_bags_and_convars_are_shared() {
+        let store = store::SharedStore::default();
+        store
+            .lock()
+            .unwrap()
+            .set_convar("max_cars", "12", false)
+            .unwrap();
+        let a = LuaResource::with_store("a", store.clone()).unwrap();
+        let b = LuaResource::with_store("b", store.clone()).unwrap();
+        a.exec(
+            "a.lua",
+            r#"GlobalState.round = 3
+               Player(7).state:set("job", { name = "taxi", rank = 2 })
+               SetConvarReplicated("mode", "race")
+               assert(GlobalState.round == 3 and Player(7).state.job.rank == 2)
+               assert(GetConvarInt("max_cars", 0) == 12 and GetConvar("nope", "x") == "x")"#,
+        )
+        .unwrap();
+        b.exec(
+            "b.lua",
+            r#"seen = {}
+               AddStateBagChangeHandler("round", nil, function(bag, key, value)
+                   seen[#seen + 1] = bag .. "." .. key .. "=" .. tostring(value)
+               end)
+               assert(GlobalState.round == 3 and GetConvar("mode") == "race")"#,
+        )
+        .unwrap();
+        let changes = store.lock().unwrap().take_changes();
+        assert_eq!(changes.len(), 3);
+        for c in changes {
+            if let store::Change::Bag { bag, key, value } = c {
+                let (_, err) = b.state_changed(&bag, &key, &value);
+                assert!(err.is_none());
+            }
+        }
+        let seen: Vec<String> = b.lua.load("return seen").eval().unwrap();
+        assert_eq!(seen, ["global.round=3"]);
     }
 
     #[test]

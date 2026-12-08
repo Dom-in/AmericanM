@@ -109,7 +109,11 @@ mod tests {
                     bytes.insert(record + B99F876B.matrix + j * 4 + i, b);
                 }
             }
-            Self { image, record, bytes }
+            Self {
+                image,
+                record,
+                bytes,
+            }
         }
     }
 

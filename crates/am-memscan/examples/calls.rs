@@ -74,7 +74,8 @@ fn main() {
             let mut i = 0;
             let thunks = off(if ilt != 0 { ilt } else { iat }).unwrap();
             loop {
-                let t = u64::from_le_bytes(b[thunks + i * 8..thunks + i * 8 + 8].try_into().unwrap());
+                let t =
+                    u64::from_le_bytes(b[thunks + i * 8..thunks + i * 8 + 8].try_into().unwrap());
                 if t == 0 {
                     break;
                 }

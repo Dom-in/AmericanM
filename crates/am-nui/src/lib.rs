@@ -22,10 +22,18 @@ pub type Target = std::sync::Arc<dyn Fn() -> Option<isize> + Send + Sync>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Shows the page `path` of `resource` (replacing any page it had).
-    Open { resource: String, path: String },
+    Open {
+        resource: String,
+        path: String,
+    },
     /// Delivers one JSON message to the resource's page.
-    Message { resource: String, json: String },
-    Close { resource: String },
+    Message {
+        resource: String,
+        json: String,
+    },
+    Close {
+        resource: String,
+    },
 }
 
 /// The script delivered to a page for a message.
@@ -62,7 +70,9 @@ pub fn split_request(url_path: &str) -> Option<(String, String)> {
     let (res, path) = decoded.split_once('/')?;
     let ok = !res.is_empty()
         && !path.is_empty()
-        && !path.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+        && !path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
         && !path.contains('\\')
         && !path.contains(':');
     ok.then(|| (res.to_owned(), path.to_owned()))

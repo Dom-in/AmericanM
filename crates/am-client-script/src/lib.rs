@@ -18,14 +18,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use am_protocol::Value;
-use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, VmState};
+pub use am_script_lua::store::SharedStore;
+use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, VmState};
 
 pub const MEMORY_LIMIT: usize = 32 << 20;
 /// Longest a single resume (or the top-level chunk) may run.
 pub const CALL_BUDGET: Duration = Duration::from_millis(100);
 /// Largest UI message, as JSON.
 pub const UI_MESSAGE_MAX: usize = 64 * 1024;
-pub const MAX_THREADS: usize = 256;
+pub use am_script_lua::sched::MAX_THREADS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -73,7 +74,10 @@ pub struct GameView {
 pub enum Output {
     /// JSON for the resource's UI page (`SendNUIMessage`).
     Ui(String),
-    ServerEvent { name: String, args: Vec<Value> },
+    ServerEvent {
+        name: String,
+        args: Vec<Value>,
+    },
     Log(String),
 }
 
@@ -83,8 +87,6 @@ struct Shared {
     view: Mutex<GameView>,
     deadline: Mutex<Instant>,
     started: Instant,
-    /// New threads, picked up by the next tick.
-    spawned: Mutex<Vec<mlua::RegistryKey>>,
     handlers: Mutex<HashMap<String, Vec<mlua::RegistryKey>>>,
     net_events: Mutex<HashSet<String>>,
 }
@@ -95,19 +97,22 @@ impl Shared {
     }
 }
 
-struct Running {
-    thread: Thread,
-    wake: Instant,
-}
-
 pub struct ClientScript {
     lua: Lua,
     shared: Arc<Shared>,
-    threads: Vec<Running>,
+    threads: am_script_lua::sched::Scheduler,
+    state_handlers: mlua::RegistryKey,
 }
 
 impl ClientScript {
+    /// A resource with a store of its own (tests).
     pub fn new(resource: &str) -> Result<Self> {
+        Self::with_store(resource, SharedStore::default())
+    }
+
+    /// A resource reading the ConVars and state bags the server sent
+    /// (`store`, shared by every resource of this client).
+    pub fn with_store(resource: &str, store: SharedStore) -> Result<Self> {
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
         let lua = Lua::new_with(libs, LuaOptions::default())?;
         lua.set_memory_limit(MEMORY_LIMIT)?;
@@ -117,7 +122,6 @@ impl ClientScript {
             view: Mutex::new(GameView::default()),
             deadline: Mutex::new(Instant::now() + CALL_BUDGET),
             started: Instant::now(),
-            spawned: Mutex::new(Vec::new()),
             handlers: Mutex::new(HashMap::new()),
             net_events: Mutex::new(HashSet::new()),
         });
@@ -136,10 +140,13 @@ impl ClientScript {
                 },
             )?;
         }
+        let threads = am_script_lua::sched::Scheduler::install(&lua)?;
+        let state_handlers = am_script_lua::store::install(&lua, store, false)?;
         let s = Self {
             lua,
             shared,
-            threads: Vec::new(),
+            threads,
+            state_handlers,
         };
         s.install_api()?;
         Ok(s)
@@ -174,36 +181,6 @@ impl ClientScript {
             "GetGameTimer",
             lua.create_function(move |_, ()| Ok(s.started.elapsed().as_millis() as i64))?,
         )?;
-
-        // Threads.
-        let s = self.shared.clone();
-        g.set(
-            "CreateThread",
-            lua.create_function(move |lua, f: Function| {
-                let t = lua.create_thread(f)?;
-                let mut spawned = s.spawned.lock().unwrap();
-                if spawned.len() >= MAX_THREADS {
-                    return Err(mlua::Error::RuntimeError("too many threads".into()));
-                }
-                spawned.push(lua.create_registry_value(t)?);
-                Ok(())
-            })?,
-        )?;
-        // `coroutine.yield` from Lua: the tick loop reads the milliseconds.
-        lua.load(
-            r#"
-            local yield, yieldable, floor = coroutine.yield, coroutine.isyieldable, math.floor
-            function Wait(ms)
-                if not yieldable() then
-                    error("Wait is only allowed inside CreateThread", 2)
-                end
-                ms = tonumber(ms) or 0
-                yield(ms > 0 and floor(ms) or 0)
-            end
-            "#,
-        )
-        .set_name("=wait")
-        .exec()?;
 
         // Game reads.
         let view = |s: &Arc<Shared>| s.view.lock().unwrap().clone();
@@ -247,6 +224,24 @@ impl ClientScript {
             "IsPauseMenuActive",
             lua.create_function(move |_, ()| Ok(view(&s).paused))?,
         )?;
+        // `LocalPlayer.state`: this player's bag (nil before joining).
+        lua.load(
+            r#"
+            local GetPlayerServerId, Player = GetPlayerServerId, Player
+            LocalPlayer = setmetatable({}, {
+                __index = function(_, key)
+                    if key == "state" then
+                        local id = GetPlayerServerId()
+                        if id and id > 0 then
+                            return Player(id).state
+                        end
+                    end
+                end,
+            })
+            "#,
+        )
+        .set_name("=localplayer")
+        .exec()?;
 
         // UI.
         let s = self.shared.clone();
@@ -280,7 +275,12 @@ impl ClientScript {
             "AddEventHandler",
             lua.create_function(move |lua, (name, f): (String, Function)| {
                 let key = lua.create_registry_value(f)?;
-                s.handlers.lock().unwrap().entry(name).or_default().push(key);
+                s.handlers
+                    .lock()
+                    .unwrap()
+                    .entry(name)
+                    .or_default()
+                    .push(key);
                 Ok(())
             })?,
         )?;
@@ -291,7 +291,12 @@ impl ClientScript {
                 s.net_events.lock().unwrap().insert(name.clone());
                 if let Some(f) = f {
                     let key = lua.create_registry_value(f)?;
-                    s.handlers.lock().unwrap().entry(name).or_default().push(key);
+                    s.handlers
+                        .lock()
+                        .unwrap()
+                        .entry(name)
+                        .or_default()
+                        .push(key);
                 }
                 Ok(())
             })?,
@@ -321,33 +326,18 @@ impl ClientScript {
     /// Resumes every thread that is due, with `view` as the game state.
     pub fn tick(&mut self, now: Instant, view: &GameView) -> Vec<Output> {
         *self.shared.view.lock().unwrap() = view.clone();
-        let spawned: Vec<_> = std::mem::take(&mut *self.shared.spawned.lock().unwrap());
-        for key in spawned {
-            if let Ok(thread) = self.lua.registry_value::<Thread>(&key) {
-                self.threads.push(Running { thread, wake: now });
-            }
-            let _ = self.lua.remove_registry_value(key);
-        }
-        let mut keep = Vec::with_capacity(self.threads.len());
-        for mut r in std::mem::take(&mut self.threads) {
-            if r.wake > now {
-                keep.push(r);
-                continue;
-            }
-            self.arm();
-            match r.thread.resume::<Option<i64>>(()) {
-                Ok(ms) if r.thread.status() == mlua::ThreadStatus::Resumable => {
-                    r.wake = now + Duration::from_millis(ms.unwrap_or(0).max(0) as u64);
-                    keep.push(r);
-                }
-                Ok(_) => {}
-                Err(e) => self
-                    .shared
-                    .push(Output::Log(format!("[{}] thread stopped: {e}", self.shared.resource))),
-            }
-        }
-        // Threads started during this tick run from the next one.
-        self.threads = keep;
+        let shared = self.shared.clone();
+        self.threads.resume_due(
+            &self.lua,
+            now,
+            || *shared.deadline.lock().unwrap() = Instant::now() + CALL_BUDGET,
+            |e| {
+                shared.push(Output::Log(format!(
+                    "[{}] thread stopped: {e}",
+                    shared.resource
+                )))
+            },
+        );
         self.take()
     }
 
@@ -363,7 +353,11 @@ impl ClientScript {
             .lock()
             .unwrap()
             .get(name)
-            .map(|v| v.iter().filter_map(|k| self.lua.registry_value(k).ok()).collect())
+            .map(|v| {
+                v.iter()
+                    .filter_map(|k| self.lua.registry_value(k).ok())
+                    .collect()
+            })
             .unwrap_or_default();
         for f in fns {
             self.arm();
@@ -373,15 +367,32 @@ impl ClientScript {
                 .collect::<mlua::Result<Vec<_>>>()
                 .and_then(|a| f.call::<()>(MultiValue::from_vec(a)));
             if let Err(e) = call {
-                self.shared
-                    .push(Output::Log(format!("[{}] event {name}: {e}", self.shared.resource)));
+                self.shared.push(Output::Log(format!(
+                    "[{}] event {name}: {e}",
+                    self.shared.resource
+                )));
             }
         }
         self.take()
     }
 
+    /// Runs the state bag change handlers for one change the server sent
+    /// (already in the store).
+    pub fn state_changed(&mut self, bag: &str, key: &str, value: &Value) -> Vec<Output> {
+        self.arm();
+        if let Err(e) =
+            am_script_lua::store::notify(&self.lua, &self.state_handlers, bag, key, value)
+        {
+            self.shared.push(Output::Log(format!(
+                "[{}] state bag handler: {e}",
+                self.shared.resource
+            )));
+        }
+        self.take()
+    }
+
     pub fn threads(&self) -> usize {
-        self.threads.len() + self.shared.spawned.lock().unwrap().len()
+        self.threads.count()
     }
 
     pub fn memory_used(&self) -> usize {
@@ -405,7 +416,9 @@ fn display(v: &mlua::Value) -> String {
 pub fn to_json(v: &mlua::Value, depth: usize) -> mlua::Result<serde_json::Value> {
     use serde_json::Value as J;
     if depth > 16 {
-        return Err(mlua::Error::RuntimeError("UI message nested too deep".into()));
+        return Err(mlua::Error::RuntimeError(
+            "UI message nested too deep".into(),
+        ));
     }
     Ok(match v {
         mlua::Value::Nil => J::Null,
@@ -487,13 +500,18 @@ mod tests {
         let t0 = Instant::now();
         let out = s.tick(t0, &driving());
         assert_eq!(out.len(), 1, "{out:?}");
-        let Output::Ui(json) = &out[0] else { panic!("{out:?}") };
+        let Output::Ui(json) = &out[0] else {
+            panic!("{out:?}")
+        };
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(v["kmh"], 90);
         assert_eq!(v["seat"], "driver");
         assert_eq!(v["show"], true);
         // Not due again until 100 ms have passed.
-        assert!(s.tick(t0 + Duration::from_millis(50), &driving()).is_empty());
+        assert!(
+            s.tick(t0 + Duration::from_millis(50), &driving())
+                .is_empty()
+        );
         assert_eq!(s.tick(t0 + Duration::from_millis(101), &driving()).len(), 1);
         assert_eq!(s.threads(), 1);
     }
@@ -502,9 +520,13 @@ mod tests {
     fn wait_outside_a_thread_and_runaway_loops_are_refused() {
         let mut s = ClientScript::new("bad").unwrap();
         assert!(s.exec("a.lua", "Wait(10)").is_err());
-        s.exec("b.lua", "CreateThread(function() while true do end end)").unwrap();
+        s.exec("b.lua", "CreateThread(function() while true do end end)")
+            .unwrap();
         let out = s.tick(Instant::now(), &GameView::default());
-        assert!(matches!(&out[0], Output::Log(t) if t.contains("time budget")), "{out:?}");
+        assert!(
+            matches!(&out[0], Output::Log(t) if t.contains("time budget")),
+            "{out:?}"
+        );
         assert_eq!(s.threads(), 0);
         // The sandbox: no files, no loading code.
         assert!(s.exec("c.lua", "io.open('x')").is_err());
@@ -516,7 +538,10 @@ mod tests {
     fn json_arrays_objects_and_limits() {
         let mut s = ClientScript::new("j").unwrap();
         let out = s
-            .exec("a.lua", "SendNUIMessage({ list = {1, 2, 3}, obj = { a = 'x' }, empty = {} })")
+            .exec(
+                "a.lua",
+                "SendNUIMessage({ list = {1, 2, 3}, obj = { a = 'x' }, empty = {} })",
+            )
             .unwrap();
         let Output::Ui(json) = &out[0] else { panic!() };
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -524,7 +549,10 @@ mod tests {
         assert_eq!(v["obj"]["a"], "x");
         assert_eq!(v["empty"], serde_json::json!({}));
         assert!(s.exec("b.lua", "SendNUIMessage({ f = print })").is_err());
-        assert!(s.exec("c.lua", "SendNUIMessage({ s = string.rep('x', 70000) })").is_err());
+        assert!(
+            s.exec("c.lua", "SendNUIMessage({ s = string.rep('x', 70000) })")
+                .is_err()
+        );
     }
 
     #[test]
@@ -545,9 +573,47 @@ mod tests {
     }
 
     #[test]
+    fn state_bags_are_read_only_and_handlers_run() {
+        let store = SharedStore::default();
+        {
+            let mut st = store.lock().unwrap();
+            st.replace_convars(&[("game_mode".into(), "race".into())]);
+            st.set("player:5", "job", Value::Str("taxi".into()))
+                .unwrap();
+        }
+        let mut s = ClientScript::with_store("hud", store.clone()).unwrap();
+        s.exec(
+            "c.lua",
+            r#"assert(GetConvar("game_mode", "") == "race")
+               assert(LocalPlayer.state == nil)
+               ok = pcall(function() GlobalState.x = 1 end)
+               assert(not ok)
+               AddStateBagChangeHandler(nil, "global", function(bag, key, value)
+                   print(bag, key, value)
+               end)"#,
+        )
+        .unwrap();
+        let mut view = driving();
+        view.server_id = 5;
+        s.tick(Instant::now(), &view);
+        let out = s.exec("d.lua", r#"print(LocalPlayer.state.job)"#).unwrap();
+        assert_eq!(out, [Output::Log("[hud] taxi".into())]);
+        store
+            .lock()
+            .unwrap()
+            .set("global", "round", Value::Int(2))
+            .unwrap();
+        let out = s.state_changed("global", "round", &Value::Int(2));
+        assert_eq!(out, [Output::Log("[hud] global\tround\t2".into())]);
+        assert!(s.state_changed("player:5", "job", &Value::Nil).is_empty());
+    }
+
+    #[test]
     fn trigger_server_event_queues_values() {
         let mut s = ClientScript::new("ev").unwrap();
-        let out = s.exec("a.lua", r#"TriggerServerEvent("hud:ready", 1, "two")"#).unwrap();
+        let out = s
+            .exec("a.lua", r#"TriggerServerEvent("hud:ready", 1, "two")"#)
+            .unwrap();
         assert_eq!(
             out,
             vec![Output::ServerEvent {

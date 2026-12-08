@@ -94,6 +94,8 @@ pub struct Session {
     pub info: ServerInfo,
     pub players: Vec<PlayerSummary>,
     pub resources: Vec<ClientResource>,
+    /// The shared clock and weather at the time of joining.
+    pub world: am_protocol::WorldState,
     seq: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
@@ -134,6 +136,7 @@ pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
                 info,
                 players,
                 resources,
+                world,
             } => Ok(Session {
                 _endpoint: endpoint,
                 conn,
@@ -144,6 +147,7 @@ pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
                 info,
                 players,
                 resources,
+                world,
                 seq: Default::default(),
             }),
             ServerMsg::Rejected { reason } => Err(Error::Rejected(reason)),

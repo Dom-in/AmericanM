@@ -56,6 +56,10 @@ pub struct Side {
     /// `files`, with everything it loads).
     #[serde(default)]
     pub ui_page: Option<String>,
+    /// Client only: a page shown full-screen while the game loads, in place
+    /// of the built-in one (FiveM's `loadscreen`; must also be in `files`).
+    #[serde(default)]
+    pub loadscreen: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -163,14 +167,31 @@ impl Resource {
                 }
             }
         }
-        if manifest.server.ui_page.is_some() || manifest.shared.ui_page.is_some() {
-            return Err(invalid("ui_page belongs in [client]".into()));
-        }
-        if let Some(page) = &manifest.client.ui_page
-            && !manifest.client.files.contains(page)
-            && !manifest.shared.files.contains(page)
-        {
-            return Err(invalid(format!("ui_page {page} must also be listed in files")));
+        for (key, server, shared, client) in [
+            (
+                "ui_page",
+                &manifest.server.ui_page,
+                &manifest.shared.ui_page,
+                &manifest.client.ui_page,
+            ),
+            (
+                "loadscreen",
+                &manifest.server.loadscreen,
+                &manifest.shared.loadscreen,
+                &manifest.client.loadscreen,
+            ),
+        ] {
+            if server.is_some() || shared.is_some() {
+                return Err(invalid(format!("{key} belongs in [client]")));
+            }
+            if let Some(page) = client
+                && !manifest.client.files.contains(page)
+                && !manifest.shared.files.contains(page)
+            {
+                return Err(invalid(format!(
+                    "{key} {page} must also be listed in files"
+                )));
+            }
         }
         Ok(Self {
             name,
@@ -224,6 +245,7 @@ impl Resource {
                 .map(|s| s.replace('\\', "/"))
                 .collect(),
             ui_page: m.client.ui_page.as_ref().map(|p| p.replace('\\', "/")),
+            loadscreen: m.client.loadscreen.as_ref().map(|p| p.replace('\\', "/")),
         })
     }
 }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub mod fsx;
+pub mod loading;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
