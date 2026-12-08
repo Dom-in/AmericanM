@@ -96,12 +96,32 @@ pub struct Sim {
     entity_ids: BTreeSet<am_protocol::EntityId>,
 }
 
+/// A command name (lowercase, without a leading `/`) and its arguments.
+/// Arguments are split on whitespace; a part in double quotes is one
+/// argument, without the quotes, as in FiveM's console.
 fn split_command(line: &str) -> (String, Vec<String>) {
-    let mut it = line
-        .trim()
-        .trim_start_matches('/')
-        .split_whitespace()
-        .map(str::to_owned);
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut started) = (false, false);
+    for c in line.trim().trim_start_matches('/').chars() {
+        match c {
+            '"' => (quoted, started) = (!quoted, true),
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                }
+                started = false;
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    let mut it = words.into_iter();
     let name = it.next().unwrap_or_default().to_ascii_lowercase();
     (name, it.collect())
 }
@@ -1257,5 +1277,25 @@ impl Sim {
         {
             warn!("saving bans: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command;
+
+    #[test]
+    fn console_arguments_in_quotes_stay_whole() {
+        let s = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            split_command(r#"/SET spawn_points "1,2,3; 4,5,6""#),
+            ("set".into(), s(&["spawn_points", "1,2,3; 4,5,6"]))
+        );
+        assert_eq!(
+            split_command("  kick 3   too fast "),
+            ("kick".into(), s(&["3", "too", "fast"]))
+        );
+        assert_eq!(split_command(r#"say """#), ("say".into(), s(&[""])));
+        assert_eq!(split_command(""), (String::new(), vec![]));
     }
 }
