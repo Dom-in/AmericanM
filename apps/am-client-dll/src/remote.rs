@@ -40,6 +40,12 @@ const MODEL_SLOT_BITS: usize = 0x076d_5cc0;
 const NO_MODEL: u32 = 0x3f_ffff;
 /// Where we stop looking for a model (the pool is far smaller).
 const MODEL_SCAN: u32 = 0x10_0000;
+/// Where a model info keeps its name hash.
+const MODEL_NAME: usize = 0x60;
+/// The player model whose characters are drawn when made by us (the other
+/// player model in this build, 0x01403c17 flags at +0x58 instead of
+/// 0x01403c8f, makes characters that never are).
+const REMOTE_MODEL_NAME: u32 = 0x3f95_9856;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
@@ -106,29 +112,21 @@ fn read<T: Copy + Default>(at: usize) -> Option<T> {
     Some(unsafe { (b.as_ptr() as *const T).read_unaligned() })
 }
 
-/// The model index of the character at `ped`: the pool slot holding one of
-/// the pointers at the start of the character (its model info).
-fn model_of(image: usize, ped: usize, notes: &mut Vec<String>) -> u32 {
+/// The model pool's slots in use, as (index, model info).
+fn models(image: usize, notes: &mut Vec<String>) -> Vec<(u32, usize)> {
     let (Some(pool), Some(size), Some(bits)) = (
         read::<usize>(image + MODEL_POOL),
         read::<u32>(image + MODEL_SLOT_SIZE),
         read::<usize>(image + MODEL_SLOT_BITS),
     ) else {
         notes.push("model pool unreadable".into());
-        return NO_MODEL;
+        return Vec::new();
     };
     if pool == 0 || size == 0 || bits == 0 {
         notes.push(format!("model pool empty ({pool:#x}, {size}, {bits:#x})"));
-        return NO_MODEL;
+        return Vec::new();
     }
-    let mut fields = Vec::new();
-    for off in (0x08..0x100).step_by(8) {
-        if let Some(p) = read::<usize>(ped + off)
-            && p > 0x10000
-        {
-            fields.push((off, p));
-        }
-    }
+    let mut out = Vec::new();
     for i in 0..MODEL_SCAN {
         let Some(byte) = read::<u8>(bits + (i / 8) as usize) else {
             break;
@@ -139,12 +137,40 @@ fn model_of(image: usize, ped: usize, notes: &mut Vec<String>) -> u32 {
         let Some(info) = read::<usize>(pool + i as usize * size as usize) else {
             break;
         };
+        out.push((i, info));
+    }
+    out
+}
+
+/// The model for other players' characters: the one named
+/// `REMOTE_MODEL_NAME`, else the local player's own (the pool slot holding
+/// one of the pointers at the start of the character at `ped`).
+fn remote_model(image: usize, ped: usize, notes: &mut Vec<String>) -> u32 {
+    let all = models(image, notes);
+    if let Some((i, _)) = all
+        .iter()
+        .find(|(_, info)| read::<u32>(info + MODEL_NAME) == Some(REMOTE_MODEL_NAME))
+    {
+        notes.push(format!("model for other players: {i:#x} (by name)"));
+        return *i;
+    }
+    let mut fields = Vec::new();
+    for off in (0x08..0x100).step_by(8) {
+        if let Some(p) = read::<usize>(ped + off)
+            && p > 0x10000
+        {
+            fields.push((off, p));
+        }
+    }
+    for (i, info) in all {
         if let Some((off, _)) = fields.iter().find(|(_, p)| *p == info) {
-            notes.push(format!("local model index {i:#x} (field +{off:#x})"));
+            notes.push(format!(
+                "model for other players: the local one, {i:#x} (field +{off:#x})"
+            ));
             return i;
         }
     }
-    notes.push("local model not found in the model pool".into());
+    notes.push("no model for other players in the model pool".into());
     NO_MODEL
 }
 
@@ -198,6 +224,9 @@ unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
     }
 }
 
+/// How near the local player (m) another player has to be to get a
+/// character: farther out the world isn't streamed in and it isn't drawn.
+const NEAR: f32 = 120.0;
 /// Characters made for one player before we give up on it being drawn.
 const MAX_TRIES: u32 = 3;
 
@@ -238,7 +267,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             if local == 0 {
                 return;
             }
-            let found = model_of(image, local, &mut s.notes);
+            let found = remote_model(image, local, &mut s.notes);
             // AMERICANM_PED_MODEL=<hex>: the model for other players (testing).
             let over = std::env::var("AMERICANM_PED_MODEL")
                 .ok()
@@ -249,6 +278,12 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         if model == NO_MODEL {
             return;
         }
+        // Where the local player is: the world is only streamed in around it.
+        let here = crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+            .map(|r| r.pos);
+        let near = |p: [f32; 3]| {
+            here.is_some_and(|h| (0..3).map(|i| (h[i] - p[i]).powi(2)).sum::<f32>() < NEAR * NEAR)
+        };
         let wanted: Vec<(u32, Target)> = s.wanted.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, t) in wanted {
             match s.peds.get(&id) {
@@ -265,8 +300,10 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     }
                 }
                 // Not before the world around the player has streamed in,
-                // and not past the tries.
-                None if !settled || s.tries.get(&id).copied().unwrap_or(0) >= MAX_TRIES => {}
+                // not out of it, and not past the tries.
+                None if !settled
+                    || !near(t.pos)
+                    || s.tries.get(&id).copied().unwrap_or(0) >= MAX_TRIES => {}
                 None => {
                     // SAFETY: main thread, world running (the caller's promise).
                     let ped = unsafe { create(image, model, &t) };
