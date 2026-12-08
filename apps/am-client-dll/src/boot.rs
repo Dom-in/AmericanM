@@ -253,6 +253,17 @@ pub fn pads_paired() -> usize {
     PAIRED.load(Ordering::Relaxed)
 }
 
+/// Reverse-engineering aid: the function at `AMERICANM_SPY` (an RVA whose
+/// first five bytes are position independent) has its latest caller kept.
+static SPY: std::sync::OnceLock<&'static std::sync::atomic::AtomicUsize> =
+    std::sync::OnceLock::new();
+
+/// The latest return address into the spied function's callers (an RVA).
+pub fn spied_caller() -> Option<usize> {
+    let at = SPY.get()?.load(Ordering::Relaxed);
+    (at != 0).then(|| at.wrapping_sub(IMAGE.load(Ordering::Acquire)))
+}
+
 /// Script start requests since the last call: (hash, allowed).
 pub fn take_script_requests() -> Vec<(u32, bool)> {
     SCRIPTS
@@ -329,6 +340,20 @@ pub fn install(image: usize) -> Result<(), String> {
         std::env::var_os("AMERICANM_GAME_SCRIPTS").is_some_and(|v| v == "1"),
         Ordering::Relaxed,
     );
+    if let Some(rva) = std::env::var("AMERICANM_SPY")
+        .ok()
+        .and_then(|s| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    {
+        // SAFETY: an address of this image the developer chose; its bytes
+        // are checked against themselves only, so the choice is theirs.
+        unsafe {
+            let mut first = [0u8; 5];
+            std::ptr::copy_nonoverlapping((image + rva) as *const u8, first.as_mut_ptr(), 5);
+            if let Ok(s) = hook::spy_entry(image + rva, first) {
+                let _ = SPY.set(s);
+            }
+        }
+    }
     let _ = ALLOWED.set(
         std::env::var("AMERICANM_SCRIPT_ALLOW")
             .unwrap_or_default()

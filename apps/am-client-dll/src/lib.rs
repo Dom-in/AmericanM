@@ -32,6 +32,8 @@ pub mod game_state;
 pub mod hook;
 #[cfg(windows)]
 mod loading;
+#[cfg(windows)]
+mod natives;
 pub mod player;
 #[cfg(windows)]
 mod probe;
@@ -103,6 +105,7 @@ fn boot_watch(log: &mut Log, image: usize) {
     let t0 = Instant::now();
     let mut last = (u32::MAX, u32::MAX, false, false);
     let mut paired = 0;
+    let mut spied = None;
     let mut load_seen = false;
     let mut load_last = u32::MAX;
     while t0.elapsed() < Duration::from_secs(600) {
@@ -118,6 +121,15 @@ fn boot_watch(log: &mut Log, image: usize) {
                 loading::step(if started { "world" } else { "session" }, text);
             }
             last = now;
+        }
+        if boot::spied_caller() != spied {
+            spied = boot::spied_caller();
+            if let Some(at) = spied {
+                log.line(&format!(
+                    "boot {:.1} s: spied function called from {at:#x}",
+                    t0.elapsed().as_secs_f32()
+                ));
+            }
         }
         if boot::pads_paired() != paired {
             paired = boot::pads_paired();
@@ -163,6 +175,42 @@ fn boot_watch(log: &mut Log, image: usize) {
     }
 }
 
+/// Writes the recorded native calls to logs/natives.log, one per line:
+/// seconds, hash, handler RVA, argument count, arguments (hex).
+#[cfg(windows)]
+fn native_log() {
+    use std::collections::HashMap;
+    use std::io::Write;
+    let Some(home) = std::env::var_os("AMERICANM_HOME") else {
+        return;
+    };
+    let Ok(mut f) = std::fs::File::create(PathBuf::from(home).join("logs").join("natives.log"))
+    else {
+        return;
+    };
+    let t0 = Instant::now();
+    let mut hashes: HashMap<usize, Option<u64>> = HashMap::new();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let calls = natives::take();
+        let t = t0.elapsed().as_secs_f32();
+        for c in calls {
+            let h = *hashes
+                .entry(c.handler)
+                .or_insert_with(|| natives::hash_at(c.handler));
+            let args: Vec<String> = c.args.iter().map(|a| format!("{a:x}")).collect();
+            let _ = writeln!(
+                f,
+                "{t:.1}	{}	{:#x}	{}	{}",
+                h.map_or("?".into(), |h| format!("{h:016x}")),
+                c.handler,
+                c.argc,
+                args.join(" ")
+            );
+        }
+    }
+}
+
 /// What the loading screen says for a boot state, if anything.
 #[cfg(windows)]
 fn boot_step(session: u32, run: u32, started: bool) -> Option<&'static str> {
@@ -200,6 +248,17 @@ pub fn run() {
                 match boot::install(base) {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
+                        if std::env::var_os("AMERICANM_NATIVE_LOG").is_some_and(|v| v == "1") {
+                            match natives::install(base) {
+                                Ok(()) => {
+                                    log.line("native calls logged to logs/natives.log");
+                                    let _ = std::thread::Builder::new()
+                                        .name("americanm-natives".into())
+                                        .spawn(native_log);
+                                }
+                                Err(e) => log.line(&format!("native log off: {e}")),
+                            }
+                        }
                         if let Some(home) = std::env::var_os("AMERICANM_HOME") {
                             let dir = PathBuf::from(home).join("nui");
                             let mut l = log.try_clone();

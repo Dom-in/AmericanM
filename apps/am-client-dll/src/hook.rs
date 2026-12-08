@@ -73,24 +73,30 @@ fn alloc_near(near: usize) -> Option<usize> {
     })
 }
 
-/// A `jmp [rip]; dq target` within reach of `site`.
-fn jump_near(site: usize, target: usize) -> Result<usize, Error> {
+/// `len` bytes of executable memory within reach of `site` (16-aligned).
+fn near_bytes(site: usize, len: usize) -> Result<usize, Error> {
+    let len = len.next_multiple_of(16);
     let mut pages = PAGES.lock().unwrap();
-    let slot = match pages
+    match pages
         .iter_mut()
-        .find(|(p, used)| *used + JUMP <= PAGE && reach(site + 5, p + used))
+        .find(|(p, used)| *used + len <= PAGE && reach(site + 5, p + used))
     {
         Some((p, used)) => {
             let at = *p + *used;
-            *used += JUMP;
-            at
+            *used += len;
+            Ok(at)
         }
         None => {
             let p = alloc_near(site).ok_or(Error::NoNearMemory)?;
-            pages.push((p, JUMP));
-            p
+            pages.push((p, len));
+            Ok(p)
         }
-    };
+    }
+}
+
+/// A `jmp [rip]; dq target` within reach of `site`.
+fn jump_near(site: usize, target: usize) -> Result<usize, Error> {
+    let slot = near_bytes(site, JUMP)?;
     let mut code = [0u8; JUMP];
     code[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
     code[6..].copy_from_slice(&(target as u64).to_le_bytes());
@@ -135,6 +141,93 @@ pub unsafe fn redirect_call(site: usize, expected: usize, ours: usize) -> Result
         let mut tmp = PAGE_PROTECTION_FLAGS::default();
         let _ = VirtualProtect((site + 1) as *const _, 4, old, &mut tmp);
         let _ = FlushInstructionCache(GetCurrentProcess(), Some(site as *const _), 5);
+    }
+    Ok(())
+}
+
+/// Records the return address of every call to `func`: its first five
+/// bytes, which must be `prologue` and must not depend on where they run
+/// (no rip-relative operands, no branches), move to a thunk that stores
+/// `[rsp]` and goes on into `func`. Returns where the latest return address
+/// is kept. A reverse-engineering aid: which code calls a function that
+/// nothing refers to directly.
+///
+/// # Safety
+/// `func` must be code in this process that no thread is executing now;
+/// rax is clobbered on entry (free in the x64 calling convention).
+pub unsafe fn spy_entry(
+    func: usize,
+    prologue: [u8; 5],
+) -> Result<&'static std::sync::atomic::AtomicUsize, Error> {
+    // SAFETY: the caller's promise covers reading the entry.
+    let found = unsafe { std::slice::from_raw_parts(func as *const u8, 5) };
+    if found != prologue {
+        return Err(Error::NotACall);
+    }
+    let thunk = near_bytes(func, 48)?;
+    let slot = thunk + 32;
+    let mut code = [0u8; 21];
+    code[..4].copy_from_slice(&[0x48, 0x8b, 0x04, 0x24]); // mov rax, [rsp]
+    code[4..7].copy_from_slice(&[0x48, 0x89, 0x05]); // mov [rip+d], rax
+    code[7..11].copy_from_slice(&((slot as i64 - (thunk as i64 + 11)) as i32).to_le_bytes());
+    code[11..16].copy_from_slice(&prologue);
+    code[16] = 0xe9; // jmp func+5
+    code[17..21].copy_from_slice(&((func as i64 + 5 - (thunk as i64 + 21)) as i32).to_le_bytes());
+    let mut entry = [0u8; 5];
+    entry[0] = 0xe9;
+    entry[1..].copy_from_slice(&((thunk as i64 - (func as i64 + 5)) as i32).to_le_bytes());
+    let mut old = PAGE_PROTECTION_FLAGS::default();
+    // SAFETY: our thunk memory; then the title's entry, unprotected around
+    // one write.
+    unsafe {
+        std::ptr::write_bytes(slot as *mut u8, 0, 8);
+        std::ptr::copy_nonoverlapping(code.as_ptr(), thunk as *mut u8, code.len());
+        VirtualProtect(func as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old)
+            .map_err(|_| Error::Protect)?;
+        std::ptr::copy_nonoverlapping(entry.as_ptr(), func as *mut u8, 5);
+        let mut tmp = PAGE_PROTECTION_FLAGS::default();
+        let _ = VirtualProtect(func as *const _, 5, old, &mut tmp);
+        let _ = FlushInstructionCache(GetCurrentProcess(), Some(func as *const _), 5);
+        Ok(&*(slot as *const std::sync::atomic::AtomicUsize))
+    }
+}
+
+/// Replaces the `len` bytes at `site` (whole instructions) with a jump to
+/// new code: `thunk`, then a jump back to `back`. `thunk` must redo what
+/// the replaced instructions did, written for where it runs.
+///
+/// # Safety
+/// `site` must be code in this process that no thread is executing now,
+/// `len` (at least 5) must end on an instruction boundary, and `thunk`
+/// must keep the state the code after the site expects.
+pub unsafe fn patch_with_thunk(
+    site: usize,
+    len: usize,
+    thunk: &[u8],
+    back: usize,
+) -> Result<(), Error> {
+    if len < 5 {
+        return Err(Error::NotACall);
+    }
+    let at = near_bytes(site, thunk.len() + 5)?;
+    let mut code = thunk.to_vec();
+    code.push(0xe9);
+    let from = at + code.len() + 4;
+    code.extend_from_slice(&((back as i64 - from as i64) as i32).to_le_bytes());
+    let mut patch = vec![0x90u8; len];
+    patch[0] = 0xe9;
+    patch[1..5].copy_from_slice(&((at as i64 - (site as i64 + 5)) as i32).to_le_bytes());
+    let mut old = PAGE_PROTECTION_FLAGS::default();
+    // SAFETY: our new code; then the title's bytes, unprotected around one
+    // write (the caller's promise covers the rest).
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        VirtualProtect(site as *const _, len, PAGE_EXECUTE_READWRITE, &mut old)
+            .map_err(|_| Error::Protect)?;
+        std::ptr::copy_nonoverlapping(patch.as_ptr(), site as *mut u8, len);
+        let mut tmp = PAGE_PROTECTION_FLAGS::default();
+        let _ = VirtualProtect(site as *const _, len, old, &mut tmp);
+        let _ = FlushInstructionCache(GetCurrentProcess(), Some(site as *const _), len);
     }
     Ok(())
 }
@@ -196,5 +289,25 @@ mod tests {
             assert!(redirect_call(site, p + 0x40, nine as *const () as usize).is_err());
         }
         assert_eq!(f(), 9);
+    }
+
+    #[test]
+    fn spy_records_the_caller_and_keeps_the_function_working() {
+        // SAFETY: a fresh RWX page of our own.
+        let p =
+            unsafe { VirtualAlloc(None, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) }
+                as usize;
+        assert_ne!(p, 0);
+        // nopl 0(rax,rax); mov eax, 42; ret
+        let body = [0x0f, 0x1f, 0x44, 0x00, 0x00, 0xb8, 42, 0, 0, 0, 0xc3];
+        // SAFETY: writing our own page, then calling the code in it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(body.as_ptr(), p as *mut u8, body.len());
+            assert!(spy_entry(p, [0x48, 0, 0, 0, 0]).is_err());
+            let seen = spy_entry(p, [0x0f, 0x1f, 0x44, 0x00, 0x00]).unwrap();
+            let f: extern "C" fn() -> u32 = std::mem::transmute(p);
+            assert_eq!(f(), 42);
+            assert_ne!(seen.load(std::sync::atomic::Ordering::Relaxed), 0);
+        }
     }
 }
