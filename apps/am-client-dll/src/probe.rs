@@ -265,12 +265,26 @@ mod tests {
             log: None,
             scan: None,
         };
-        p.step(1);
-        p.step(2);
-        ped.matrix[12] += 9.0;
-        p.step(3);
-        p.step(2);
-        let left = p.scan.as_ref().unwrap().candidates.len();
+        // Tests running alongside make and move transforms of their own
+        // (and can fill the scan up), so do as a player would: refine
+        // until few are left, and start over when ours was lost.
+        let mut left = 0;
+        for _ in 0..3 {
+            p.step(1);
+            p.step(2);
+            for _ in 0..5 {
+                ped.matrix[12] += 9.0;
+                p.step(3);
+                p.step(2);
+                left = p.scan.as_ref().unwrap().candidates.len();
+                if left <= FEW {
+                    break;
+                }
+            }
+            if left > 0 {
+                break;
+            }
+        }
         assert!((1..=FEW).contains(&left), "{left} candidates left");
 
         p.step(4);

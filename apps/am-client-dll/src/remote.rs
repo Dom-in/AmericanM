@@ -57,29 +57,6 @@ pub struct Target {
     pub heading: f32,
 }
 
-/// How far ahead (s) a character is carried by its player's velocity
-/// after the last state: past that it waits for the next one.
-const AHEAD: f32 = 0.25;
-/// Per second, the share of the way to where its player should be that
-/// a character covers (higher: snappier, lower: smoother).
-const FOLLOW: f32 = 12.0;
-/// Farther than this (m) from where it should be, a character jumps there.
-const SNAP: f32 = 8.0;
-
-/// Where a character shown at `shown` goes this frame: toward its
-/// player's last position carried on by its velocity for `age` seconds
-/// (at most `AHEAD`), `dt` seconds after the last frame.
-fn follow(shown: [f32; 3], t: &Target, age: f32, dt: f32) -> [f32; 3] {
-    let ahead = age.clamp(0.0, AHEAD);
-    let goal: [f32; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * ahead);
-    let d2: f32 = (0..3).map(|i| (goal[i] - shown[i]).powi(2)).sum();
-    if d2 > SNAP * SNAP {
-        return goal;
-    }
-    let k = (dt * FOLLOW).clamp(0.0, 1.0);
-    std::array::from_fn(|i| shown[i] + (goal[i] - shown[i]) * k)
-}
-
 /// After this long (s) without a state, a character stops walking.
 const STALE: f32 = 1.0;
 
@@ -117,6 +94,10 @@ struct State {
     placed: HashMap<u32, [f32; 3]>,
     /// The walk speed each character was last shown at.
     speeds: HashMap<u32, f32>,
+    /// Each player's recent states, played back (`interp`), and the
+    /// clock origin their times count from.
+    tracks: HashMap<u32, crate::interp::Track>,
+    clock: std::time::Instant,
     /// Characters whose state is yet to be checked (whether they are drawn),
     /// with their player and when they were made.
     fresh: Vec<(u32, usize, std::time::Instant)>,
@@ -148,6 +129,8 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         peds: HashMap::new(),
         placed: HashMap::new(),
         speeds: HashMap::new(),
+        tracks: HashMap::new(),
+        clock: std::time::Instant::now(),
         fresh: Vec::new(),
         tries: HashMap::new(),
         received: std::time::Instant::now(),
@@ -393,8 +376,18 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 // Not moved until seen drawn.
                 Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
                 Some(&ped) => {
+                    // Played back a little in the past, between real states.
+                    let track = s.tracks.entry(id).or_default();
+                    track.push(
+                        s.received.duration_since(s.clock).as_secs_f32(),
+                        t.pos,
+                        t.heading,
+                    );
+                    let Some(pose) = track.at(now.duration_since(s.clock).as_secs_f32()) else {
+                        continue;
+                    };
                     let shown = s.placed.get(&id).copied().unwrap_or(t.pos);
-                    let to = follow(shown, &t, age, dt);
+                    let to = pose.pos;
                     if (0..3).any(|i| (to[i] - shown[i]).abs() > 0.002) {
                         teleport(ped, to);
                         s.placed.insert(id, to);
@@ -414,12 +407,12 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         ));
                     }
                     // SAFETY: a character we made, on the main thread.
-                    unsafe { face(ped, t.heading) };
-                    // The game's own walk at the player's speed (standing once
-                    // its states stop coming).
-                    // SAFETY: as above.
+                    unsafe { face(ped, pose.heading) };
+                    // The game's own walk at the speed it is moved at
+                    // (standing once its states stop coming).
                     let shown = s.speeds.get(&id).copied().unwrap_or(f32::NAN);
-                    let speed = smooth_speed(shown, walk_speed(&t, age), dt);
+                    let moving = if age > STALE { 0.0 } else { pose.speed };
+                    let speed = smooth_speed(shown, moving, dt);
                     s.speeds.insert(id, speed);
                     // SAFETY: as above.
                     unsafe { crate::anim::walk(ped, gait(&settings, id, speed)) };
@@ -483,6 +476,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 s.peds.remove(&id);
                 s.placed.remove(&id);
                 s.speeds.remove(&id);
+                s.tracks.remove(&id);
             }
         }
         // Players who left: their character goes far below the map until
@@ -496,6 +490,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         for id in gone {
             s.placed.remove(&id);
             s.speeds.remove(&id);
+            s.tracks.remove(&id);
             s.tries.remove(&id);
             if let Some(ped) = s.peds.remove(&id) {
                 teleport(ped, [0.0, 0.0, -500.0]);
@@ -672,14 +667,6 @@ mod tests {
         assert_eq!(&m.0[12..15], &[1.0, 2.0, 3.0]);
     }
 
-    fn at(pos: [f32; 3], vel: [f32; 3]) -> Target {
-        Target {
-            pos,
-            vel,
-            heading: 0.0,
-        }
-    }
-
     #[test]
     fn walk_speed_follows_the_average() {
         assert_eq!(smooth_speed(f32::NAN, 1.4, 0.016), 1.4);
@@ -694,34 +681,5 @@ mod tests {
             v = smooth_speed(v, 0.0, 1.0 / 60.0);
         }
         assert!(v < crate::anim::MOVING, "{v}");
-    }
-
-    #[test]
-    fn follow_closes_in_without_overshooting() {
-        let t = at([10.0, 0.0, 0.0], [0.0; 3]);
-        let mut p = [8.0, 0.0, 0.0];
-        for _ in 0..120 {
-            let n = follow(p, &t, 1.0, 1.0 / 60.0);
-            assert!(n[0] >= p[0] && n[0] <= 10.0);
-            p = n;
-        }
-        assert!((p[0] - 10.0).abs() < 0.01, "{p:?}");
-    }
-
-    #[test]
-    fn follow_leads_by_velocity_for_a_while_only() {
-        let t = at([0.0; 3], [4.0, 0.0, 0.0]);
-        // Long after the last state: no farther than AHEAD seconds on.
-        let mut p = [0.0; 3];
-        for _ in 0..600 {
-            p = follow(p, &t, 5.0, 1.0 / 60.0);
-        }
-        assert!((p[0] - 4.0 * AHEAD).abs() < 0.01, "{p:?}");
-    }
-
-    #[test]
-    fn follow_jumps_when_far_behind() {
-        let t = at([100.0, 0.0, 0.0], [0.0; 3]);
-        assert_eq!(follow([0.0; 3], &t, 0.0, 1.0 / 60.0), [100.0, 0.0, 0.0]);
     }
 }

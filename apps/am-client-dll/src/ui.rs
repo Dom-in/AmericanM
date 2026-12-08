@@ -44,10 +44,27 @@ pub fn start(data_dir: std::path::PathBuf) -> Result<(), String> {
                 return (path == crate::debug::PAGE)
                     .then(|| include_bytes!("../ui/debug/index.html").to_vec());
             }
+            if res == crate::frontend::RESOURCE {
+                return (path == crate::frontend::PAGE)
+                    .then(|| include_bytes!("../ui/menu/index.html").to_vec());
+            }
+            if res == crate::console::RESOURCE {
+                return (path == crate::console::PAGE)
+                    .then(|| include_bytes!("../ui/console/index.html").to_vec());
+            }
             let f = RESOURCE_FILES.read().ok()?.clone()?;
             f(res, path)
         });
-        Mutex::new(am_nui::start(data_dir, serve, Arc::new(crate::game_window)).ok())
+        // What pages post: the menu and console are ours; a resource's go
+        // nowhere yet (NUI callbacks for scripts come later).
+        let inbox: am_nui::Inbox = Arc::new(|res, text| {
+            if res == crate::frontend::RESOURCE {
+                crate::frontend::with(|f| f.page_message(&text));
+            } else if res == crate::console::RESOURCE {
+                crate::console::from_page(&text);
+            }
+        });
+        Mutex::new(am_nui::start(data_dir, serve, Arc::new(crate::game_window), inbox).ok())
     });
     match cell.lock() {
         Ok(n) if n.is_some() => Ok(()),

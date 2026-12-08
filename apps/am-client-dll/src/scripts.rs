@@ -18,11 +18,32 @@ use am_protocol::{ClientResource, Value};
 /// Something the host must do for a script.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    OpenUi { resource: String, path: String },
-    CloseUi { resource: String },
-    Ui { resource: String, json: String },
-    ServerEvent { name: String, args: Vec<Value> },
+    OpenUi {
+        resource: String,
+        path: String,
+    },
+    CloseUi {
+        resource: String,
+    },
+    Ui {
+        resource: String,
+        json: String,
+    },
+    ServerEvent {
+        name: String,
+        args: Vec<Value>,
+    },
     Log(String),
+    /// A resource turned a control (key action) off or back on.
+    Control {
+        resource: String,
+        name: String,
+        enabled: bool,
+    },
+    /// A resource stopped: the controls it turned off come back.
+    ControlsReset {
+        resource: String,
+    },
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -130,13 +151,15 @@ impl Host {
             index.retain(|(res, _), _| res != name);
         }
         self.running.retain(|(n, _)| n != name);
+        let mut fx = vec![Effect::ControlsReset {
+            resource: name.to_owned(),
+        }];
         if had_ui {
-            vec![Effect::CloseUi {
+            fx.push(Effect::CloseUi {
                 resource: name.to_owned(),
-            }]
-        } else {
-            Vec::new()
+            });
         }
+        fx
     }
 
     pub fn event(&mut self, name: &str, args: &[Value]) -> Vec<Effect> {
@@ -182,6 +205,17 @@ impl Host {
         fx
     }
 
+    /// Stops every resource (the session ended).
+    pub fn stop_all(&mut self) -> Vec<Effect> {
+        let names: Vec<String> = self
+            .running
+            .iter()
+            .map(|(n, _)| n.clone())
+            .chain(self.ui.iter().cloned())
+            .collect();
+        names.iter().flat_map(|n| self.stop(n)).collect()
+    }
+
     pub fn running(&self) -> impl Iterator<Item = &str> {
         self.running.iter().map(|(n, _)| n.as_str())
     }
@@ -195,6 +229,11 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
         },
         Output::ServerEvent { name, args } => Effect::ServerEvent { name, args },
         Output::Log(text) => Effect::Log(text),
+        Output::Control { name, enabled } => Effect::Control {
+            resource: resource.to_owned(),
+            name,
+            enabled,
+        },
     })
 }
 
@@ -290,9 +329,14 @@ mod tests {
 
         assert_eq!(
             host.stop("hud"),
-            vec![Effect::CloseUi {
-                resource: "hud".into()
-            }]
+            vec![
+                Effect::ControlsReset {
+                    resource: "hud".into()
+                },
+                Effect::CloseUi {
+                    resource: "hud".into()
+                }
+            ]
         );
         assert_eq!(host.running().count(), 0);
         assert!(Host::read(dir.path(), &host.files(), "hud", "ui/index.html").is_none());

@@ -44,6 +44,7 @@ dependencies = [
  "am-server",
  "am-shared",
  "blake3",
+ "serde_json",
  "tempfile",
  "tokio",
  "windows",
@@ -146,6 +147,8 @@ version = "0.1.0"
 dependencies = [
  "am-protocol",
  "mlua",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

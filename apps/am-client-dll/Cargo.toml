@@ -20,6 +20,7 @@ am-memscan.workspace = true
 am-client-script.workspace = true
 blake3.workspace = true
 tokio.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 am-nui.workspace = true

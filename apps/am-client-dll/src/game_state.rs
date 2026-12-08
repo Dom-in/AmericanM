@@ -120,6 +120,42 @@ fn hud_table(r: &R, base: usize) -> Option<(usize, usize)> {
     (1..=4096).contains(&count).then_some((entries, count))
 }
 
+/// One HUD component as the table holds it (a reverse-engineering view).
+#[derive(Debug, Clone, Copy)]
+pub struct HudComp {
+    pub hash: u32,
+    /// Whether its vtable has the standard state function.
+    pub standard: bool,
+    /// The bytes [`hud_comp_visible`] reads: flags at +0x34, state at
+    /// +0x3a, the word at +0x38.
+    pub flags: u32,
+    pub state: u8,
+    pub word: u16,
+}
+
+/// Every HUD component in the manager's table.
+pub fn hud_components(mem: &dyn Memory, base: usize) -> Vec<HudComp> {
+    let r = R(mem);
+    let Some((entries, count)) = hud_table(&r, base) else {
+        return Vec::new();
+    };
+    (0..count)
+        .filter_map(|i| {
+            let entry = entries + i * 16;
+            let hash = r.u32(entry)?;
+            let comp = r.ptr(entry + 8)?;
+            let vtbl = r.ptr(comp)?;
+            Some(HudComp {
+                hash,
+                standard: r.u64(vtbl + 0x28)? == (base + HUD_STD_STATE_VFN) as u64,
+                flags: r.u32(comp + 0x34)?,
+                state: r.u8(comp + 0x3a)?,
+                word: r.u16(comp + 0x38)?,
+            })
+        })
+        .collect()
+}
+
 /// The HUD manager's table is sorted by hash: 16-byte entries of
 /// `(hash: u32, _, component: *const)`.
 fn hud_comp_visible(r: &R, base: usize, entries: usize, count: usize, hash: u32) -> bool {
@@ -280,6 +316,17 @@ fn is_aircraft(r: &R, veh: usize) -> bool {
         Some(t <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0)
     };
     check().unwrap_or(false)
+}
+
+/// The vehicle the local player drives (the driver's seat), if any.
+pub fn driven_vehicle(mem: &dyn Memory, base: usize) -> Option<usize> {
+    let r = R(mem);
+    let player = r.ptr(base + LOCAL_PLAYER)?;
+    if r.u8(player + 0x30)? != ENTITY_TYPE_PED {
+        return None;
+    }
+    let veh = vehicle_ped_is_in(&r, base, r.u32(player + 0x9c)?)?;
+    is_driver(&r, base, veh, player).then_some(veh)
 }
 
 /// The local player's seat, or `None` on foot (or if anything is unreadable).

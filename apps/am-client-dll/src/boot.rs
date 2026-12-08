@@ -106,6 +106,11 @@ struct Pos([f32; 4]);
 pub const LOAD_SCREEN_TYPE: usize = 0x0745_3ed0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the boot hooks went in (false in a host without the title).
+pub fn installed() -> bool {
+    IMAGE.load(Ordering::Acquire) != 0
+}
 static UI_SIGNALLED: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicUsize = AtomicUsize::new(0);

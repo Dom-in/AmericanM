@@ -30,10 +30,20 @@ mod anim;
 #[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]
+mod console;
+#[cfg(windows)]
 mod debug;
+#[cfg(windows)]
+mod frontend;
 pub mod game_state;
 #[cfg(windows)]
 pub mod hook;
+#[cfg(windows)]
+mod horn_find;
+#[cfg(windows)]
+pub mod input;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod interp;
 #[cfg(windows)]
 mod loading;
 #[cfg(windows)]
@@ -94,6 +104,8 @@ impl Log {
             let _ = writeln!(f, "{t} {text}");
             let _ = f.flush();
         }
+        #[cfg(windows)]
+        console::push(console::Kind::Log, text);
     }
 }
 
@@ -191,6 +203,135 @@ fn boot_watch(log: &mut Log, image: usize) {
     }
 }
 
+/// Reverse-engineering aid (`AMERICANM_HUD_DUMP=1`): every HUD component and
+/// its state to `logs/hud.txt`, named where a string in the title's image
+/// hashes to it; written every 20 s so states can be compared.
+#[cfg(windows)]
+fn hud_dump(home: PathBuf, base: usize) {
+    use am_memscan::Memory;
+    use std::collections::HashMap;
+    use std::io::Write;
+    let mem = am_memscan::SelfProcess;
+    let mut names: HashMap<u32, String> = HashMap::new();
+    let mut scanned = false;
+    for round in 0.. {
+        std::thread::sleep(Duration::from_secs(20));
+        let comps = game_state::hud_components(&mem, base);
+        if comps.is_empty() {
+            continue;
+        }
+        if !scanned {
+            scanned = true;
+            let wanted: std::collections::HashSet<u32> = comps.iter().map(|c| c.hash).collect();
+            let mut pe = [0u8; 0x400];
+            let size = mem
+                .read(base, &mut pe)
+                .then(|| u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize)
+                .filter(|&nt| nt + 0x54 <= pe.len())
+                .map_or(0, |nt| {
+                    u32::from_le_bytes(pe[nt + 0x50..nt + 0x54].try_into().unwrap())
+                });
+            let mut chunk = vec![0u8; 1 << 20];
+            let mut at = 0usize;
+            while at < size as usize {
+                let n = chunk.len().min(size as usize - at);
+                if mem.read(base + at, &mut chunk[..n]) {
+                    let ident = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+                    let mut start = None;
+                    for (i, &b) in chunk[..n].iter().enumerate() {
+                        match (ident(b), start) {
+                            (true, None) => start = Some(i),
+                            (false, Some(s)) => {
+                                if (3..=48).contains(&(i - s)) {
+                                    let w = std::str::from_utf8(&chunk[s..i]).unwrap_or("");
+                                    let h = world::joaat(w);
+                                    if wanted.contains(&h) {
+                                        names.entry(h).or_insert_with(|| w.to_owned());
+                                    }
+                                }
+                                start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                at += n;
+            }
+        }
+        let Ok(mut f) = std::fs::File::create(home.join("logs").join("hud.txt")) else {
+            return;
+        };
+        let _ = writeln!(
+            f,
+            "round {round}: {} components (hash name std flags state word)",
+            comps.len()
+        );
+        for c in &comps {
+            let _ = writeln!(
+                f,
+                "{:08x}\t{}\t{}\t{:#x}\t{}\t{}",
+                c.hash,
+                names.get(&c.hash).map_or("?", String::as_str),
+                c.standard,
+                c.flags,
+                c.state,
+                c.word
+            );
+        }
+    }
+}
+
+/// Our keyboard controls: bindings from `keybinds.txt` (written with every
+/// action commented out when missing), the pad hook, and the horn finder
+/// when asked for.
+#[cfg(windows)]
+fn install_input(log: &mut Log, base: usize) {
+    let home = std::env::var_os("AMERICANM_HOME").map(PathBuf::from);
+    if let Some(home) = &home {
+        let file = home.join("keybinds.txt");
+        if !file.is_file() {
+            let _ = std::fs::write(&file, input::reference());
+        }
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for p in input::load_bindings(&text) {
+            log.line(&format!("keybinds.txt {p}"));
+        }
+    }
+    match input::install(base) {
+        Ok(()) => {
+            log.line("keyboard controls on (keybinds.txt)");
+            let mut l = log.try_clone();
+            let _ = std::thread::Builder::new()
+                .name("americanm-input-log".into())
+                .spawn(move || {
+                    // Proof the hook is live: pad readings pass through it.
+                    std::thread::sleep(Duration::from_secs(30));
+                    l.line(&format!("pad readings so far: {}", input::readings()));
+                });
+            let _ = std::thread::Builder::new()
+                .name("americanm-input".into())
+                .spawn(move || input::track(base));
+        }
+        Err(e) => log.line(&format!("keyboard controls off: {e}")),
+    }
+    if let Some(home) = home.clone()
+        && std::env::var_os("AMERICANM_HUD_DUMP").is_some_and(|v| v == "1")
+    {
+        log.line("HUD dump on (logs/hud.txt every 20 s)");
+        let _ = std::thread::Builder::new()
+            .name("americanm-hud-dump".into())
+            .spawn(move || hud_dump(home, base));
+    }
+    if let Some(home) = home
+        && std::env::var_os("AMERICANM_HORN_FIND").is_some_and(|v| v == "1")
+    {
+        log.line("horn finder on: drive and honk with H a few times (logs/horn-find.txt)");
+        let _ = std::thread::Builder::new()
+            .name("americanm-horn-find".into())
+            .spawn(move || horn_find::run(&home, base));
+    }
+}
+
 /// Writes the recorded native calls to logs/natives.log, one per line:
 /// seconds, hash, handler RVA, argument count, arguments (hex).
 #[cfg(windows)]
@@ -265,6 +406,7 @@ pub fn run() {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
                         remote::install(base);
+                        install_input(&mut log, base);
                         let mut notes_log = log.try_clone();
                         let _ = std::thread::Builder::new()
                             .name("americanm-remote-log".into())
@@ -279,18 +421,52 @@ pub fn run() {
                                     for n in debug::take_notes() {
                                         notes_log.line(&format!("debug menu: {n}"));
                                     }
+                                    for n in frontend::take_notes() {
+                                        notes_log.line(&format!("main menu: {n}"));
+                                    }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
                             });
-                        if std::env::var_os("AMERICANM_NATIVE_LOG").is_some_and(|v| v == "1") {
-                            match natives::install(base) {
+                        let record =
+                            std::env::var_os("AMERICANM_NATIVE_LOG").is_some_and(|v| v == "1");
+                        let force = std::env::var("AMERICANM_NATIVE_FORCE")
+                            .map(|s| natives::parse_force(&s))
+                            .unwrap_or_default();
+                        let skip: Vec<usize> = std::env::var("AMERICANM_NATIVE_SKIP")
+                            .map(|s| {
+                                s.split(',')
+                                    .filter_map(|r| {
+                                        let r = r.trim();
+                                        usize::from_str_radix(r.strip_prefix("0x").unwrap_or(r), 16)
+                                            .ok()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !skip.is_empty() {
+                            log.line(&format!(
+                                "native experiment: {} handlers skipped",
+                                skip.len()
+                            ));
+                            let _ = natives::SKIP.set(skip);
+                        }
+                        if record || !force.is_empty() || natives::SKIP.get().is_some() {
+                            let n = force.len();
+                            match natives::install(base, record, force) {
                                 Ok(()) => {
-                                    log.line("native calls logged to logs/natives.log");
-                                    let _ = std::thread::Builder::new()
-                                        .name("americanm-natives".into())
-                                        .spawn(native_log);
+                                    if n > 0 {
+                                        log.line(&format!(
+                                            "native experiment: {n} first arguments forced"
+                                        ));
+                                    }
+                                    if record {
+                                        log.line("native calls logged to logs/natives.log");
+                                        let _ = std::thread::Builder::new()
+                                            .name("americanm-natives".into())
+                                            .spawn(native_log);
+                                    }
                                 }
-                                Err(e) => log.line(&format!("native log off: {e}")),
+                                Err(e) => log.line(&format!("native hook off: {e}")),
                             }
                         }
                         if let Some(home) = std::env::var_os("AMERICANM_HOME") {
@@ -339,13 +515,106 @@ pub fn run() {
             _ => log.line("probe mode asked for, but the title image or AMERICANM_HOME is missing"),
         }
     }
-    let Some(server) = std::env::var("AMERICANM_SERVER").ok() else {
-        log.line("no server given; sandbox without a connection");
+    #[cfg(windows)]
+    front(&mut log, image, &build);
+    #[cfg(not(windows))]
+    if let Some(server) = std::env::var("AMERICANM_SERVER").ok() {
+        let _ = session(&server, &mut log, image, &build);
+    }
+}
+
+/// The main menu and the sessions it starts, for the rest of the game's
+/// life: the server the launcher gave first (if any), then whatever the
+/// player picks; every session's end brings the menu back with why.
+#[cfg(windows)]
+fn front(log: &mut Log, image: Option<usize>, build: &str) {
+    use frontend::{End, Request, Screen};
+    // Without the title (a test host) there is no window for a menu: just
+    // join the server the launcher gave, once.
+    if !boot::installed() {
+        if let Ok(server) = std::env::var("AMERICANM_SERVER") {
+            let _ = session(&server, log, image, build);
+        }
+        return;
+    }
+    let Some(home) = std::env::var_os("AMERICANM_HOME").map(PathBuf::from) else {
+        log.line("no AMERICANM_HOME: no menu");
         return;
     };
-    if let Err(e) = session(&server, &mut log, image, &build) {
-        log.line(&format!("session ended: {e}"));
+    // The menu comes once the boot is over (the loading screen has gone).
+    log.line("main menu: waiting for the world");
+    while !loading::is_ready() {
+        std::thread::sleep(Duration::from_millis(200));
     }
+    log.line("main menu: world ready");
+    std::thread::sleep(Duration::from_millis(1600));
+    {
+        let dir = home.join("nui");
+        let _ = std::thread::Builder::new()
+            .name("americanm-front".into())
+            .spawn(move || frontend::ui_loop(dir, am_shared::VERSION));
+    }
+    let mut next = std::env::var("AMERICANM_SERVER").ok();
+    loop {
+        let server = match next.take() {
+            Some(s) => s,
+            None => {
+                frontend::with(|f| f.show(Screen::Menu));
+                frontend::refresh();
+                let mut asked = Instant::now();
+                loop {
+                    match frontend::with(|f| f.next_request()) {
+                        Some(Request::Connect(a)) => break a,
+                        Some(Request::Refresh) => {
+                            frontend::refresh();
+                            asked = Instant::now();
+                        }
+                        Some(Request::Quit) => quit(log),
+                        Some(_) => {}
+                        None => {
+                            if asked.elapsed() >= Duration::from_secs(30) {
+                                frontend::refresh();
+                                asked = Instant::now();
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
+        };
+        frontend::with(|f| {
+            f.show(Screen::Connecting {
+                server: server.clone(),
+                step: "Connecting".into(),
+                files: None,
+            })
+        });
+        let end = match session(&server, log, image, build) {
+            Ok((end, then)) => {
+                next = then;
+                end
+            }
+            Err(e) => End::Failed(e.to_string()),
+        };
+        frontend::CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
+        log.line(&format!("session ended: {end:?}"));
+        // Nobody left in the world from that server.
+        remote::set(std::iter::empty());
+        world::clear();
+        frontend::with(|f| {
+            if let Some((title, text)) = frontend::ended_popup(&end)
+                && next.is_none()
+            {
+                f.popup(title, &text);
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+fn quit(log: &mut Log) -> ! {
+    log.line("quit from the menu");
+    std::process::exit(0)
 }
 
 fn session(
@@ -353,13 +622,24 @@ fn session(
     log: &mut Log,
     image: Option<usize>,
     build: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(SessionEnd, Option<String>), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("AMERICANM_HOME").ok_or("no AMERICANM_HOME")?);
     let paths = am_shared::Paths::at(home);
-    let addr: std::net::SocketAddr = server.parse()?;
+    let addr: std::net::SocketAddr = {
+        use std::net::ToSocketAddrs;
+        server
+            .to_socket_addrs()
+            .map_err(|e| format!("{server}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("{server}: no address"))?
+    };
     let identity = am_net::identity::Identity::load_or_create(&paths.identity_file())?;
     let mut known = am_net::known::KnownServers::load(&paths.known_servers_file())?;
-    let name = std::env::var("AMERICANM_NAME").unwrap_or_else(|_| "Player".into());
+    let fallback = std::env::var("AMERICANM_NAME").unwrap_or_else(|_| "Player".into());
+    #[cfg(windows)]
+    let name = frontend::with(|f| f.name_or(&fallback).to_owned());
+    #[cfg(not(windows))]
+    let name = fallback;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -391,7 +671,43 @@ fn session(
             "server",
             format!("Joined {}; downloading resources", s.info.name),
         );
-        let n = s.sync_resources(&paths.resource_cache()).await?;
+        #[cfg(windows)]
+        frontend::with(|f| f.joined(server, &s.info.name));
+        // Every file of every resource, from the cache or the server.
+        let total: usize = s.resources.iter().map(|r| r.files.len()).sum();
+        let mut n = 0;
+        let mut done = 0;
+        for r in &s.resources {
+            for f in &r.files {
+                #[cfg(windows)]
+                frontend::with(|fr| {
+                    fr.show(frontend::Screen::Connecting {
+                        server: s.info.name.clone(),
+                        step: format!("Downloading {} ({})", r.name, f.path),
+                        files: Some((done as u32, total as u32)),
+                    })
+                });
+                let label = format!("{}/{}", r.name, f.path);
+                if am_client_core::fetch_file(&s.conn, &paths.resource_cache(), &f.blake3, f.size, &label)
+                    .await?
+                {
+                    n += 1;
+                }
+                done += 1;
+                #[cfg(windows)]
+                if left_by_request() {
+                    return Ok((SessionEnd::Left, None));
+                }
+            }
+        }
+        #[cfg(windows)]
+        frontend::with(|fr| {
+            fr.show(frontend::Screen::Connecting {
+                server: s.info.name.clone(),
+                step: "Starting resources".into(),
+                files: Some((done as u32, total as u32)),
+            })
+        });
         log.line(&format!(
             "{} resources ready ({n} files downloaded)",
             s.resources.len()
@@ -521,8 +837,60 @@ fn session(
                 });
         }
 
+        #[cfg(windows)]
+        {
+            frontend::CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            frontend::with(|f| f.show(frontend::Screen::Hidden));
+        }
         let cache = paths.resource_cache();
-        while let Some(msg) = s.next().await? {
+        let conn = s.conn.clone();
+        let control = s.control_sender();
+        // Control messages are read in their own task: a frame read is not
+        // cancel-safe, so it is never a `select!` branch.
+        let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let m = s.next().await;
+                let last = !matches!(m, Ok(Some(_)));
+                if mtx.send(m).is_err() || last {
+                    break;
+                }
+            }
+        });
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut then = None;
+        let end = loop {
+            let msg = tokio::select! {
+                m = mrx.recv() => match m {
+                    Some(Ok(Some(msg))) => msg,
+                    Some(Ok(None)) | None => break SessionEnd::Closed,
+                    Some(Err(e)) => {
+                        log.line(&format!("connection: {e}"));
+                        break SessionEnd::Lost;
+                    }
+                },
+                _ = tick.tick() => {
+                    #[cfg(windows)]
+                    {
+                        let cmds = std::mem::take(
+                            &mut *frontend::SERVER_COMMANDS.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        for line in cmds {
+                            let _ = control.send(&ClientMsg::Command { line }).await;
+                        }
+                        match frontend::with(|f| f.next_request()) {
+                            Some(frontend::Request::Disconnect) => break SessionEnd::Left,
+                            Some(frontend::Request::Connect(a)) => {
+                                then = Some(a);
+                                break SessionEnd::Left;
+                            }
+                            Some(frontend::Request::Quit) => quit(log),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+            };
             match msg {
                 ServerMsg::Event { name, args } => match am_protocol::value::decode_list(&args) {
                     Ok(args) => {
@@ -536,7 +904,7 @@ fn session(
                     for f in &r.files {
                         let label = format!("{}/{}", r.name, f.path);
                         if let Err(e) =
-                            am_client_core::fetch_file(&s.conn, &cache, &f.blake3, f.size, &label)
+                            am_client_core::fetch_file(&conn, &cache, &f.blake3, f.size, &label)
                                 .await
                         {
                             log.line(&format!("{label}: {e}"));
@@ -569,13 +937,43 @@ fn session(
                 }
                 ServerMsg::Kicked { reason } => {
                     log.line(&format!("kicked: {reason}"));
-                    break;
+                    break SessionEnd::Kicked(reason);
                 }
                 other => log.line(&format!("{other:?}")),
             }
-        }
-        Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        // Closed for every thread that holds it (state sending ends too).
+        conn.close(0u32.into(), b"left");
+        Ok::<_, Box<dyn std::error::Error>>((end, then))
     })
+}
+
+/// Whether the player asked to leave (menu Cancel, console `disconnect`)
+/// while joining; a connect request is put back for the menu.
+#[cfg(windows)]
+fn left_by_request() -> bool {
+    frontend::with(|f| match f.next_request() {
+        Some(frontend::Request::Disconnect) => true,
+        Some(frontend::Request::Connect(a)) => {
+            f.request(frontend::Request::Connect(a));
+            true
+        }
+        _ => false,
+    })
+}
+
+/// How a session ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEnd {
+    /// The player left (menu, console).
+    Left,
+    Kicked(String),
+    /// The server ended it cleanly.
+    Closed,
+    /// The connection timed out or broke.
+    Lost,
+    /// It never got going.
+    Failed(String),
 }
 
 enum ToScripts {
@@ -623,8 +1021,18 @@ fn script_loop(
                 }
                 Ok(ToScripts::PlayerLeft(id)) => host.player_left(id),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => {
+                    // The session ended: its pages go with it.
+                    for e in host.stop_all() {
+                        ui.apply(e, log);
+                    }
+                    return;
+                }
             }
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) = view.lock() {
+            v.pressed = input::pressed().into_iter().map(str::to_owned).collect();
         }
         let v = view.lock().map(|v| v.clone()).unwrap_or_default();
         fx.extend(host.tick(now, &v));
@@ -665,6 +1073,23 @@ impl Overlay {
     #[cfg(windows)]
     fn apply(&mut self, e: Effect, log: &mut Log) {
         use am_nui::Command;
+        match &e {
+            Effect::Control {
+                resource,
+                name,
+                enabled,
+            } => {
+                if !input::set_enabled(resource, name, *enabled) {
+                    log.line(&format!("{resource}: no control {name:?}"));
+                }
+                return;
+            }
+            Effect::ControlsReset { resource } => {
+                input::resource_stopped(resource);
+                return;
+            }
+            _ => {}
+        }
         if self.off {
             return;
         }

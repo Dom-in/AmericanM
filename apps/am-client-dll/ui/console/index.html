@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Console</title>
+<style>
+  :root { --ink: #e6e3dc; --muted: #8d8b86; --accent: #e0a53e; --line: rgba(255,255,255,.08); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+  .con {
+    position: fixed; left: 0; right: 0; top: 0; height: 46vh;
+    display: grid; grid-template-rows: auto 1fr auto;
+    background: rgba(10, 12, 15, .9); border-bottom: 1px solid var(--line);
+    color: var(--ink); font: 13px/1.5 "Cascadia Mono", Consolas, ui-monospace, monospace;
+    transform: translateY(-100%); transition: transform .14s ease-out;
+    will-change: transform;
+  }
+  body.open .con { transform: none; }
+  nav { display: flex; gap: 2px; padding: 0 8px; background: rgba(255,255,255,.04); border-bottom: 1px solid var(--line);
+        font: 13px/1 "Segoe UI", system-ui, sans-serif; user-select: none; }
+  nav button { background: none; border: 0; color: var(--muted); padding: 8px 10px; cursor: pointer; font: inherit; }
+  nav button:hover { color: var(--ink); background: rgba(255,255,255,.06); }
+  nav .title { color: var(--ink); font-weight: 600; padding: 8px 10px 8px 4px; }
+  nav .title span { color: var(--accent); }
+  #log { overflow-y: auto; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; user-select: text; }
+  #log .in { color: var(--accent); }
+  #log .in::before { content: "> "; }
+  #log .reply { color: #b9d3e8; }
+  #log .log { color: #cfccc5; }
+  #log::-webkit-scrollbar { width: 8px; }
+  #log::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 4px; }
+  form { display: flex; border-top: 1px solid var(--line); }
+  input { flex: 1; background: rgba(255,255,255,.03); border: 0; padding: 9px 12px; color: var(--ink); font: inherit; outline: none; }
+</style>
+</head>
+<body>
+<div class="con">
+  <nav>
+    <div class="title">American<span>M</span> console</div>
+    <button data-cmd="disconnect">Disconnect</button>
+    <button data-cmd="clear">Clear</button>
+    <button data-cmd="help">Help</button>
+    <button data-cmd="quit">Quit</button>
+  </nav>
+  <div id="log"></div>
+  <form id="f"><input id="in" autocomplete="off" spellcheck="false" placeholder="Type a command (help lists them). F8 closes."></form>
+</div>
+<script>
+  const log = document.getElementById("log"), input = document.getElementById("in");
+  const post = (m) => window.ipc && window.ipc.postMessage(JSON.stringify(m));
+  const history = []; let at = 0;
+  const MAX = 500;
+
+  function add(lines, replace) {
+    const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+    if (replace) log.textContent = "";
+    const frag = document.createDocumentFragment();
+    for (const l of lines) {
+      const d = document.createElement("div");
+      d.className = l.k;
+      d.textContent = l.t;
+      frag.append(d);
+    }
+    log.append(frag);
+    while (log.childElementCount > MAX) log.firstElementChild.remove();
+    if (stick || replace) log.scrollTop = log.scrollHeight;
+  }
+
+  window.addEventListener("message", (e) => {
+    const m = e.data;
+    if (!m || m.type !== "americanm:console") return;
+    document.body.classList.toggle("open", m.open);
+    add(m.lines, m.replace);
+    if (m.open) setTimeout(() => input.focus(), 0);
+  });
+
+  function run(line) {
+    if (!line.trim()) return;
+    history.push(line); at = history.length;
+    post({ op: "command", line });
+  }
+  document.getElementById("f").onsubmit = (e) => { e.preventDefault(); run(input.value); input.value = ""; };
+  input.onkeydown = (e) => {
+    if (e.key === "ArrowUp" && at > 0) { at--; input.value = history[at]; e.preventDefault(); }
+    if (e.key === "ArrowDown") { at = Math.min(history.length, at + 1); input.value = history[at] || ""; e.preventDefault(); }
+  };
+  document.querySelector("nav").onclick = (e) => { const c = e.target.dataset && e.target.dataset.cmd; if (c) run(c); };
+  post({ op: "ready" });
+</script>
+</body>
+</html>
