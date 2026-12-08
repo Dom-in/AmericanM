@@ -1,0 +1,260 @@
+//! A real server on loopback, real QUIC clients, real Lua resources.
+
+use std::path::Path;
+use std::time::Duration;
+
+use am_client_core::{JoinOptions, Session, join, query};
+use am_net::identity::Identity;
+use am_protocol::value::{decode_list, encode_list};
+use am_protocol::{ClientMsg, ServerDatagram, ServerMsg, Value};
+use am_server::{Inbound, ServerConfig};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+fn server(password: Option<&str>) -> (tempfile::TempDir, am_server::ServerHandle) {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/base/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(dir.path(), "resources/base/s.lua", "BASE_LOADED = true\n");
+    write(
+        dir.path(),
+        "resources/chat/resource.toml",
+        "version=\"2.0.0\"\ndependencies=[\"base\"]\n[server]\nscripts=[\"server.lua\"]\n[client]\nscripts=[\"client.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/chat/server.lua",
+        r#"
+        RegisterNetEvent("chat:ping", function(text, n)
+            TriggerClientEvent("chat:pong", source, text, n + 1, GetPlayerName(source))
+        end)
+        AddEventHandler("server:only", function() DropPlayer(source, "should never run") end)
+        RegisterCommand("secret", function(src) SendChatMessage(src, "secret ok") end, true)
+        RegisterCommand("hello", function(src) SendChatMessage(src, "hello ok") end)
+        "#,
+    );
+    write(
+        dir.path(),
+        "resources/chat/client.lua",
+        "-- runs on clients\n",
+    );
+    let cfg = ServerConfig {
+        name: "Test server".into(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        max_players: 3,
+        password: password.map(str::to_owned),
+        ensure: vec!["chat".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    (dir, h)
+}
+
+fn opts(h: &am_server::ServerHandle, name: &str) -> JoinOptions {
+    JoinOptions {
+        addr: h.addr,
+        name: name.into(),
+        password: None,
+        game_build: None,
+        pinned: Some(h.fingerprint),
+    }
+}
+
+async fn wait_for(s: &mut Session, mut f: impl FnMut(&ServerMsg) -> bool) -> ServerMsg {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let m = s.next().await.unwrap().expect("session ended");
+            if f(&m) {
+                return m;
+            }
+        }
+    })
+    .await
+    .expect("expected message did not arrive")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn players_events_commands_resources_and_state() {
+    let (_dir, h) = server(None);
+    // Resources start asynchronously on the simulation thread.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (info, conn, _rtt) = query(h.addr, None).await.unwrap();
+    assert_eq!(
+        (info.name.as_str(), info.players, info.locked),
+        ("Test server", 0, false)
+    );
+    assert_eq!(conn.fingerprint, h.fingerprint);
+
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    assert_eq!(
+        a.resources
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["base", "chat"]
+    );
+    let mut b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
+    assert_eq!(b.players.len(), 1);
+    wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::PlayerJoined(p) if p.name == "Bob"),
+    )
+    .await;
+
+    // Duplicate name is refused.
+    assert!(
+        join(&opts(&h, "alice"), &Identity::generate())
+            .await
+            .is_err()
+    );
+
+    // A registered net event round trip through Lua.
+    a.send(&ClientMsg::Event {
+        name: "chat:ping".into(),
+        args: encode_list(&[Value::Str("hi".into()), Value::Int(41)]),
+    })
+    .await
+    .unwrap();
+    let pong = wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::Event { name, .. } if name == "chat:pong"),
+    )
+    .await;
+    let ServerMsg::Event { args, .. } = pong else {
+        unreachable!()
+    };
+    assert_eq!(
+        decode_list(&args).unwrap(),
+        [
+            Value::Str("hi".into()),
+            Value::Int(42),
+            Value::Str("Alice".into())
+        ]
+    );
+
+    // A server-only event sent by a client is dropped (the handler would kick).
+    a.send(&ClientMsg::Event {
+        name: "server:only".into(),
+        args: encode_list(&[]),
+    })
+    .await
+    .unwrap();
+
+    // Restricted command without permission, open command with.
+    a.send(&ClientMsg::Command {
+        line: "/secret".into(),
+    })
+    .await
+    .unwrap();
+    wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::Notify { text } if text.contains("may not use secret")),
+    )
+    .await;
+    a.send(&ClientMsg::Command {
+        line: "hello".into(),
+    })
+    .await
+    .unwrap();
+    wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::Chat { from: None, text } if text == "hello ok"),
+    )
+    .await;
+
+    // Client files download and verify.
+    let cache = tempfile::tempdir().unwrap();
+    assert_eq!(a.sync_resources(cache.path()).await.unwrap(), 1);
+    assert_eq!(
+        a.sync_resources(cache.path()).await.unwrap(),
+        0,
+        "second sync uses the cache"
+    );
+
+    // State: Bob is near Alice, so Alice hears about him.
+    for _ in 0..10 {
+        a.send_state([0.0, 0.0, 10.0], [0.0; 3], 0.0);
+        b.send_state([50.0, 0.0, 10.0], [0.0; 3], 0.0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let d = tokio::time::timeout(Duration::from_secs(3), a.next_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    let ServerDatagram::States { players, .. } = d;
+    assert_eq!(players.len(), 1);
+    assert_eq!(players[0].0, b.player_id);
+    assert_eq!(players[0].1.pos, [50.0, 0.0, 10.0]);
+
+    // Console kick reaches the player; the others are told.
+    h.inbound
+        .send(Inbound::Console(format!("kick {} testing", b.player_id)))
+        .unwrap();
+    wait_for(
+        &mut b,
+        |m| matches!(m, ServerMsg::Kicked { reason } if reason == "testing"),
+    )
+    .await;
+    wait_for(&mut a, |m| matches!(m, ServerMsg::PlayerLeft { .. })).await;
+    a.close("done");
+    h.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn password_ban_and_flood() {
+    let (dir, h) = server(Some("pw"));
+    let mut o = opts(&h, "Carl");
+    assert!(
+        join(&o, &Identity::generate())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("wrong password")
+    );
+    o.password = Some("pw".into());
+    let id = Identity::generate();
+    let s = join(&o, &id).await.unwrap();
+
+    h.inbound
+        .send(Inbound::Console(format!("ban {}", s.player_id)))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let err = join(&o, &id).await.unwrap_err().to_string();
+    assert!(err.contains("banned"), "{err}");
+    assert!(
+        std::fs::read_to_string(dir.path().join("bans.toml"))
+            .unwrap()
+            .contains("key:")
+    );
+
+    // Flooding control messages gets the client dropped.
+    o.name = "Flood".into();
+    let mut f = join(&o, &Identity::generate()).await.unwrap();
+    for i in 0..200 {
+        if f.send(&ClientMsg::Ping { nonce: i }).await.is_err() {
+            break;
+        }
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match f.next().await {
+                Ok(Some(_)) => continue,
+                _ => return,
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "flooding client was not disconnected");
+    h.shutdown();
+}

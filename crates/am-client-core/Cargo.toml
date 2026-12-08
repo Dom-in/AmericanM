@@ -1,0 +1,19 @@
+[package]
+name = "am-client-core"
+description = "AmericanM: the client side of a server session (query, join, resource download)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+am-protocol.workspace = true
+am-net.workspace = true
+am-shared.workspace = true
+blake3.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

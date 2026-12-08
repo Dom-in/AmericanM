@@ -1,0 +1,246 @@
+//! Connection tasks: handshake, per-connection limits, relaying between
+//! the socket and the simulation, and resource file downloads.
+
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use am_net::{Connection, Endpoint, RecvStream, SendStream, read_frame, write_frame};
+use am_protocol::{ClientDatagram, ClientMsg, FileRequest, PROTOCOL_VERSION, ServerMsg};
+use anyhow::{Context, anyhow, bail};
+use tokio::time::timeout;
+
+use crate::{Inbound, Out, Shared};
+
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// Control messages a client may send: a burst of 60, then 20 a second.
+const MSG_BURST: f32 = 60.0;
+const MSG_RATE: f32 = 20.0;
+/// State datagrams beyond this many a second are dropped.
+const STATE_RATE: u32 = 120;
+
+pub async fn accept_loop(ep: Endpoint, shared: Arc<Shared>, inbound: Sender<Inbound>) {
+    while let Some(incoming) = ep.accept().await {
+        let (shared, inbound) = (shared.clone(), inbound.clone());
+        tokio::spawn(async move {
+            let remote = incoming.remote_address();
+            let Ok(conn) = incoming.await else { return };
+            if let Err(e) = session(conn, shared, inbound).await {
+                tracing::debug!(%remote, "connection ended: {e:#}");
+            }
+        });
+    }
+}
+
+async fn reject(send: &mut SendStream, conn: &Connection, reason: &str) -> anyhow::Result<()> {
+    write_frame(
+        send,
+        &ServerMsg::Rejected {
+            reason: reason.into(),
+        },
+    )
+    .await?;
+    let _ = send.finish();
+    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+    bail!("rejected: {reason}")
+}
+
+async fn session(
+    conn: Connection,
+    shared: Arc<Shared>,
+    inbound: Sender<Inbound>,
+) -> anyhow::Result<()> {
+    let (mut send, mut recv) = timeout(HANDSHAKE, conn.accept_bi()).await??;
+    let first: ClientMsg = timeout(HANDSHAKE, read_frame(&mut recv))
+        .await??
+        .context("closed before hello")?;
+    let (name, public_key, game_build) = match first {
+        ClientMsg::Query => {
+            let info = shared.info.read().unwrap().clone();
+            write_frame(&mut send, &ServerMsg::Info(info)).await?;
+            let _ = send.finish();
+            let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+            return Ok(());
+        }
+        ClientMsg::Hello {
+            protocol,
+            name,
+            password,
+            game_build,
+            public_key,
+            ..
+        } => {
+            if protocol != PROTOCOL_VERSION {
+                return reject(
+                    &mut send,
+                    &conn,
+                    &format!("protocol {protocol}, this server speaks {PROTOCOL_VERSION}"),
+                )
+                .await;
+            }
+            if am_protocol::valid_name(&name).is_err() {
+                return reject(&mut send, &conn, "invalid player name").await;
+            }
+            if let Some(want) = &shared.password
+                && password.as_deref() != Some(want.as_str())
+            {
+                return reject(&mut send, &conn, "wrong password").await;
+            }
+            (name, public_key, game_build)
+        }
+        _ => bail!("first message was not hello or query"),
+    };
+
+    let nonce: [u8; 32] = rand::random();
+    write_frame(&mut send, &ServerMsg::Challenge { nonce }).await?;
+    let signature = match timeout(HANDSHAKE, read_frame::<ClientMsg>(&mut recv)).await?? {
+        Some(ClientMsg::Auth { signature }) => signature,
+        _ => bail!("no auth"),
+    };
+    if !am_net::identity::verify_challenge(&public_key, &nonce, &signature) {
+        return reject(&mut send, &conn, "authentication failed").await;
+    }
+
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(512);
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    inbound
+        .send(Inbound::Join {
+            name,
+            public_key,
+            game_build,
+            out: out_tx,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("server shutting down"))?;
+    let (player, welcome) = match reply_rx.await? {
+        Ok(x) => x,
+        Err(reason) => return reject(&mut send, &conn, &reason).await,
+    };
+    write_frame(&mut send, &welcome).await?;
+
+    let reason = tokio::select! {
+        r = read_control(recv, player, &inbound) => r,
+        r = read_states(&conn, player, &inbound) => r,
+        r = serve_files(&conn, &shared) => r,
+        r = write_out(send, &conn, out_rx) => r,
+    };
+    let _ = inbound.send(Inbound::Left {
+        player,
+        reason: reason.clone(),
+    });
+    conn.close(0u32.into(), reason.as_bytes());
+    Ok(())
+}
+
+async fn read_control(mut recv: RecvStream, player: u32, inbound: &Sender<Inbound>) -> String {
+    let mut tokens = MSG_BURST;
+    let mut last = Instant::now();
+    loop {
+        let msg = match read_frame::<ClientMsg>(&mut recv).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return "left".into(),
+            Err(e) => return format!("connection lost ({e})"),
+        };
+        let now = Instant::now();
+        tokens = (tokens + now.duration_since(last).as_secs_f32() * MSG_RATE).min(MSG_BURST);
+        last = now;
+        if tokens < 1.0 {
+            return "sending too many messages".into();
+        }
+        tokens -= 1.0;
+        match msg {
+            ClientMsg::Hello { .. } | ClientMsg::Auth { .. } | ClientMsg::Query => {
+                return "protocol violation".into();
+            }
+            msg => {
+                if inbound.send(Inbound::Msg { player, msg }).is_err() {
+                    return "server shutting down".into();
+                }
+            }
+        }
+    }
+}
+
+async fn read_states(conn: &Connection, player: u32, inbound: &Sender<Inbound>) -> String {
+    let mut window = Instant::now();
+    let mut count = 0;
+    loop {
+        let Ok(d) = conn.read_datagram().await else {
+            return "connection lost".into();
+        };
+        if window.elapsed() >= Duration::from_secs(1) {
+            window = Instant::now();
+            count = 0;
+        }
+        count += 1;
+        if count > STATE_RATE {
+            continue;
+        }
+        if let Ok(ClientDatagram::State(state)) = am_protocol::decode(&d)
+            && inbound.send(Inbound::State { player, state }).is_err()
+        {
+            return "server shutting down".into();
+        }
+    }
+}
+
+async fn serve_files(conn: &Connection, shared: &Arc<Shared>) -> String {
+    loop {
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            return "connection lost".into();
+        };
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(Some(FileRequest { blake3 }))) =
+                timeout(HANDSHAKE, read_frame::<FileRequest>(&mut recv)).await
+            else {
+                return;
+            };
+            let path = shared.files.read().unwrap().get(&blake3).cloned();
+            let bytes = match path {
+                Some(p) => tokio::fs::read(&p).await.ok(),
+                None => None,
+            };
+            // Served only if the file on disk still is what was announced.
+            match bytes {
+                Some(b) if blake3::hash(&b).as_bytes() == &blake3 => {
+                    let _ = send.write_all(&b).await;
+                    let _ = send.finish();
+                }
+                _ => {
+                    let _ = send.reset(1u32.into());
+                }
+            }
+        });
+    }
+}
+
+async fn write_out(
+    mut send: SendStream,
+    conn: &Connection,
+    mut out: tokio::sync::mpsc::Receiver<Out>,
+) -> String {
+    while let Some(o) = out.recv().await {
+        match o {
+            Out::Msg(m) => {
+                if write_frame(&mut send, &m).await.is_err() {
+                    return "connection lost".into();
+                }
+            }
+            Out::Datagram(d) => am_net::send_datagram(conn, &d),
+            Out::Close(reason) => {
+                let _ = write_frame(
+                    &mut send,
+                    &ServerMsg::Kicked {
+                        reason: reason.clone(),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return format!("kicked: {reason}");
+            }
+        }
+    }
+    "server shutting down".into()
+}

@@ -1,0 +1,831 @@
+//! The simulation thread: the one owner of players and resources.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use am_protocol::value::{decode_list, encode_list};
+use am_protocol::{
+    ClientMsg, ClientResource, PlayerId, PlayerState, PlayerSummary, ServerDatagram, ServerMsg,
+    Value, limits,
+};
+use am_resources::{Language, Resource, language_of};
+use am_script_lua::{Action, LuaResource, PlayerView, Target, World};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::Sender;
+use tracing::{info, warn};
+
+use crate::grid::Grid;
+use crate::{Inbound, Out, ServerConfig, Shared, perms};
+
+/// Players listed per state datagram: ~30 bytes each stays well under a
+/// QUIC datagram's ~1200-byte budget.
+const STATES_PER_DATAGRAM: usize = 32;
+/// Most other players one player hears about.
+const MAX_VISIBLE: usize = 128;
+/// Events one call may set off through TriggerEvent before the chain is cut.
+const EVENT_CHAIN: usize = 256;
+
+struct Player {
+    name: String,
+    principal: String,
+    out: Sender<Out>,
+    state: Option<(PlayerState, Instant)>,
+    suspicious_moves: u32,
+}
+
+struct Running {
+    lua: LuaResource,
+    view: ClientResource,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Bans {
+    #[serde(default)]
+    bans: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Stats {
+    ticks: u64,
+    tick_total: Duration,
+    tick_max: Duration,
+    inbound: u64,
+    since: Option<Instant>,
+}
+
+pub struct Sim {
+    cfg: ServerConfig,
+    dir: PathBuf,
+    shared: Arc<Shared>,
+    rx: Receiver<Inbound>,
+    players: BTreeMap<PlayerId, Player>,
+    next_id: PlayerId,
+    available: BTreeMap<String, Resource>,
+    running: BTreeMap<String, Running>,
+    /// Start order, for dispatch and stop.
+    order: Vec<String>,
+    bans: Bans,
+    world: Arc<World>,
+    world_dirty: bool,
+    tick: u32,
+    stats: Stats,
+    quit: bool,
+}
+
+fn split_command(line: &str) -> (String, Vec<String>) {
+    let mut it = line
+        .trim()
+        .trim_start_matches('/')
+        .split_whitespace()
+        .map(str::to_owned);
+    let name = it.next().unwrap_or_default().to_ascii_lowercase();
+    (name, it.collect())
+}
+
+impl Sim {
+    pub fn new(
+        cfg: ServerConfig,
+        dir: PathBuf,
+        shared: Arc<Shared>,
+        rx: Receiver<Inbound>,
+    ) -> anyhow::Result<Self> {
+        let bans = std::fs::read_to_string(dir.join("bans.toml"))
+            .ok()
+            .map(|t| toml::from_str(&t))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            cfg,
+            dir,
+            shared,
+            rx,
+            players: BTreeMap::new(),
+            next_id: 1,
+            available: BTreeMap::new(),
+            running: BTreeMap::new(),
+            order: Vec::new(),
+            bans,
+            world: Arc::new(World::default()),
+            world_dirty: false,
+            tick: 0,
+            stats: Stats {
+                since: Some(Instant::now()),
+                ..Default::default()
+            },
+            quit: false,
+        })
+    }
+
+    pub fn run(mut self) {
+        self.refresh();
+        for name in self.cfg.ensure.clone() {
+            if let Err(e) = self.start_resource(&name) {
+                warn!("cannot start {name}: {e}");
+            }
+        }
+        let period = Duration::from_secs_f64(1.0 / f64::from(self.cfg.tick_rate));
+        let mut next = Instant::now() + period;
+        while !self.quit {
+            match self
+                .rx
+                .recv_timeout(next.saturating_duration_since(Instant::now()))
+            {
+                Ok(msg) => {
+                    self.stats.inbound += 1;
+                    self.handle(msg);
+                    if Instant::now() < next {
+                        continue;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            let t = Instant::now();
+            self.step();
+            let spent = t.elapsed();
+            self.stats.ticks += 1;
+            self.stats.tick_total += spent;
+            self.stats.tick_max = self.stats.tick_max.max(spent);
+            next += period;
+            // Fell behind (debugger, overload): skip ticks rather than burst.
+            if next < Instant::now() {
+                next = Instant::now() + period;
+            }
+        }
+        for p in self.players.values() {
+            let _ = p.out.try_send(Out::Close("server shutting down".into()));
+        }
+        for name in self.order.clone().into_iter().rev() {
+            self.stop_one(&name);
+        }
+        info!("server stopped");
+    }
+
+    fn handle(&mut self, msg: Inbound) {
+        match msg {
+            Inbound::Join {
+                name,
+                public_key,
+                game_build,
+                out,
+                reply,
+            } => {
+                let r = self.join(name, public_key, game_build, out);
+                let id = r.as_ref().ok().map(|(id, _)| *id);
+                // The connection may have gone during the handshake.
+                if reply.send(r).is_err()
+                    && let Some(id) = id
+                {
+                    self.leave(id, "left during handshake");
+                }
+            }
+            Inbound::Msg { player, msg } => self.player_msg(player, msg),
+            Inbound::State { player, state } => self.player_state(player, state),
+            Inbound::Left { player, reason } => self.leave(player, &reason),
+            Inbound::Console(line) => self.console(&line),
+            Inbound::Shutdown => self.quit = true,
+        }
+    }
+
+    // ----- players -----
+
+    fn join(
+        &mut self,
+        name: String,
+        public_key: [u8; 32],
+        game_build: Option<String>,
+        out: Sender<Out>,
+    ) -> Result<(PlayerId, ServerMsg), String> {
+        let principal = am_net::identity::principal(&public_key);
+        if self.bans.bans.contains(&principal) {
+            return Err("you are banned from this server".into());
+        }
+        if self.players.len() >= usize::from(self.cfg.max_players) {
+            return Err("the server is full".into());
+        }
+        if self.players.values().any(|p| p.principal == principal) {
+            return Err("already connected".into());
+        }
+        if self
+            .players
+            .values()
+            .any(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            return Err("that name is in use".into());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let summary = PlayerSummary {
+            id,
+            name: name.clone(),
+        };
+        self.broadcast(&ServerMsg::PlayerJoined(summary), None);
+        let players = self
+            .players
+            .iter()
+            .map(|(id, p)| PlayerSummary {
+                id: *id,
+                name: p.name.clone(),
+            })
+            .collect();
+        self.players.insert(
+            id,
+            Player {
+                name: name.clone(),
+                principal: principal.clone(),
+                out,
+                state: None,
+                suspicious_moves: 0,
+            },
+        );
+        self.world_dirty = true;
+        self.shared.info.write().unwrap().players = self.players.len() as u16;
+        info!(id, %name, %principal, build = game_build.as_deref().map(|b| &b[..16.min(b.len())]).unwrap_or("none"), "player joined");
+        let welcome = ServerMsg::Welcome {
+            player_id: id,
+            info: self.shared.info.read().unwrap().clone(),
+            players,
+            resources: self
+                .order
+                .iter()
+                .map(|n| self.running[n].view.clone())
+                .collect(),
+        };
+        self.emit("playerJoining", Some(id), vec![], false);
+        Ok((id, welcome))
+    }
+
+    fn leave(&mut self, id: PlayerId, reason: &str) {
+        let Some(p) = self.players.remove(&id) else {
+            return;
+        };
+        self.world_dirty = true;
+        self.shared.info.write().unwrap().players = self.players.len() as u16;
+        info!(id, name = %p.name, reason, "player left");
+        self.broadcast(
+            &ServerMsg::PlayerLeft {
+                id,
+                reason: reason.into(),
+            },
+            None,
+        );
+        // The player is gone from the world, but handlers still get its id.
+        self.emit(
+            "playerDropped",
+            Some(id),
+            vec![Value::Str(reason.into())],
+            false,
+        );
+    }
+
+    fn kick(&mut self, id: PlayerId, reason: &str) -> bool {
+        match self.players.get(&id) {
+            Some(p) => {
+                let _ = p.out.try_send(Out::Close(reason.into()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn send(&mut self, id: PlayerId, msg: ServerMsg) {
+        let full = match self.players.get(&id) {
+            Some(p) => p.out.try_send(Out::Msg(msg)).is_err(),
+            None => false,
+        };
+        // A client that cannot keep up is dropped rather than buffered
+        // without bound.
+        if full {
+            warn!(id, "outbound queue full");
+            self.kick(id, "connection too slow");
+        }
+    }
+
+    fn broadcast(&mut self, msg: &ServerMsg, except: Option<PlayerId>) {
+        let ids: Vec<PlayerId> = self
+            .players
+            .keys()
+            .copied()
+            .filter(|i| Some(*i) != except)
+            .collect();
+        for id in ids {
+            self.send(id, msg.clone());
+        }
+    }
+
+    fn notify(&mut self, id: Option<PlayerId>, text: String) {
+        match id {
+            Some(id) => self.send(id, ServerMsg::Notify { text }),
+            None => info!("{text}"),
+        }
+    }
+
+    fn player_msg(&mut self, id: PlayerId, msg: ClientMsg) {
+        if !self.players.contains_key(&id) {
+            return;
+        }
+        match msg {
+            ClientMsg::Chat { text } => {
+                if am_protocol::valid_text(&text, limits::CHAT_MAX).is_err() {
+                    return;
+                }
+                let name = self.players[&id].name.clone();
+                info!(target: "chat", "{name}: {text}");
+                self.broadcast(
+                    &ServerMsg::Chat {
+                        from: Some(id),
+                        text: text.clone(),
+                    },
+                    None,
+                );
+                self.emit(
+                    "chatMessage",
+                    Some(id),
+                    vec![Value::Str(name), Value::Str(text)],
+                    false,
+                );
+            }
+            ClientMsg::Command { line } => {
+                if am_protocol::valid_text(&line, limits::COMMAND_MAX).is_ok() {
+                    self.command(Some(id), &line);
+                }
+            }
+            ClientMsg::Event { name, args } => {
+                let Ok(()) = am_protocol::valid_event_name(&name) else {
+                    return;
+                };
+                match decode_list(&args) {
+                    Ok(args) => self.emit(&name, Some(id), args, true),
+                    Err(e) => warn!(id, event = %name, "bad event arguments: {e}"),
+                }
+            }
+            ClientMsg::Ping { nonce } => self.send(id, ServerMsg::Pong { nonce }),
+            ClientMsg::Hello { .. } | ClientMsg::Auth { .. } | ClientMsg::Query => {}
+        }
+    }
+
+    /// Client-reported state is only stored after plausibility checks.
+    /// Without a game on the server it cannot be fully verified: an
+    /// impossible move is ignored and counted, not acted on.
+    fn player_state(&mut self, id: PlayerId, s: PlayerState) {
+        let Some(p) = self.players.get_mut(&id) else {
+            return;
+        };
+        if !s.plausible() {
+            p.suspicious_moves += 1;
+            return;
+        }
+        let now = Instant::now();
+        if let Some((prev, at)) = p.state {
+            if s.seq <= prev.seq && prev.seq.wrapping_sub(s.seq) < u32::MAX / 2 {
+                return;
+            }
+            if !s.reachable_from(&prev, now.duration_since(at).as_secs_f32()) {
+                p.suspicious_moves += 1;
+                if p.suspicious_moves.is_power_of_two() {
+                    warn!(
+                        id,
+                        count = p.suspicious_moves,
+                        "impossible movement reported"
+                    );
+                }
+                // Accepted as the new reference anyway, so a legitimate
+                // teleport (game script, respawn) does not freeze the player.
+            }
+        }
+        p.state = Some((s, now));
+        self.world_dirty = true;
+    }
+
+    fn step(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.players.len() < 2 {
+            return;
+        }
+        let mut grid = Grid::new(self.cfg.stream_radius.max(50.0) / 2.0);
+        for (id, p) in &self.players {
+            if let Some((s, _)) = p.state {
+                grid.insert(*id, s.pos);
+            }
+        }
+        let mut sends = Vec::new();
+        for (id, p) in &self.players {
+            let Some((me, _)) = p.state else { continue };
+            let near = grid.near(*id, me.pos, self.cfg.stream_radius, MAX_VISIBLE);
+            for chunk in near.chunks(STATES_PER_DATAGRAM) {
+                let players = chunk
+                    .iter()
+                    .filter_map(|o| self.players[o].state.map(|(s, _)| (*o, s)))
+                    .collect();
+                sends.push((
+                    *id,
+                    ServerDatagram::States {
+                        tick: self.tick,
+                        players,
+                    },
+                ));
+            }
+        }
+        for (id, d) in sends {
+            // Dropped if the queue is full: the next tick has newer data.
+            let _ = self.players[&id].out.try_send(Out::Datagram(d));
+        }
+    }
+
+    // ----- scripting -----
+
+    fn world(&mut self) -> Arc<World> {
+        if self.world_dirty {
+            self.world = Arc::new(World {
+                players: self
+                    .players
+                    .iter()
+                    .map(|(id, p)| PlayerView {
+                        id: *id,
+                        name: p.name.clone(),
+                        principal: p.principal.clone(),
+                        position: p.state.map(|(s, _)| s.pos),
+                    })
+                    .collect(),
+            });
+            self.world_dirty = false;
+        }
+        self.world.clone()
+    }
+
+    /// Delivers an event to every running resource. `from_net`: a client
+    /// sent it, so only resources that declared it with RegisterNetEvent
+    /// receive it.
+    fn emit(&mut self, name: &str, source: Option<PlayerId>, args: Vec<Value>, from_net: bool) {
+        let mut queue = VecDeque::from([(name.to_owned(), source, args, from_net)]);
+        let mut n = 0;
+        while let Some((name, source, args, from_net)) = queue.pop_front() {
+            n += 1;
+            if n > EVENT_CHAIN {
+                warn!(event = %name, "event chain too long; cut");
+                break;
+            }
+            let world = self.world();
+            let mut actions = Vec::new();
+            let mut accepted = false;
+            for r in &self.order {
+                let res = &self.running[r];
+                if from_net && !res.lua.accepts_net_event(&name) {
+                    continue;
+                }
+                accepted |= res.lua.has_handlers(&name);
+                res.lua.set_world(world.clone());
+                let (acts, errs) = res.lua.dispatch(&name, source, &args);
+                for e in errs {
+                    warn!(resource = %r, event = %name, "script error: {e}");
+                }
+                actions.extend(acts);
+            }
+            if from_net && !accepted {
+                tracing::debug!(event = %name, ?source, "client event nobody registered; dropped");
+            }
+            for local in self.apply(actions) {
+                queue.push_back(local);
+            }
+        }
+    }
+
+    /// Carries out what scripts asked for; returns local events to deliver.
+    fn apply(&mut self, actions: Vec<Action>) -> Vec<(String, Option<PlayerId>, Vec<Value>, bool)> {
+        let mut locals = Vec::new();
+        for a in actions {
+            match a {
+                Action::Log { resource, text } => info!(target: "script", "[{resource}] {text}"),
+                Action::Local { name, args } => locals.push((name, None, args, false)),
+                Action::Client { target, name, args } => {
+                    let msg = ServerMsg::Event {
+                        name,
+                        args: encode_list(&args),
+                    };
+                    match target {
+                        Target::All => self.broadcast(&msg, None),
+                        Target::Player(id) => self.send(id, msg),
+                    }
+                }
+                Action::Chat { target, text } => {
+                    let msg = ServerMsg::Chat { from: None, text };
+                    match target {
+                        Target::All => self.broadcast(&msg, None),
+                        Target::Player(id) => self.send(id, msg),
+                    }
+                }
+                Action::Drop { player, reason } => {
+                    self.kick(player, &reason);
+                }
+            }
+        }
+        locals
+    }
+
+    fn command(&mut self, source: Option<PlayerId>, line: &str) {
+        let (name, args) = split_command(line);
+        if name.is_empty() {
+            return;
+        }
+        let owner = self
+            .order
+            .iter()
+            .find(|r| {
+                self.running[*r]
+                    .lua
+                    .commands()
+                    .iter()
+                    .any(|c| c.name == name)
+            })
+            .cloned();
+        let Some(owner) = owner else {
+            self.notify(source, format!("unknown command: {name}"));
+            return;
+        };
+        let restricted = self.running[&owner]
+            .lua
+            .commands()
+            .iter()
+            .any(|c| c.name == name && c.restricted);
+        let principal = source
+            .and_then(|id| self.players.get(&id))
+            .map(|p| p.principal.clone());
+        if restricted
+            && !perms::allowed(
+                &self.cfg.permissions,
+                principal.as_deref(),
+                &format!("command.{name}"),
+            )
+        {
+            self.notify(source, format!("you may not use {name}"));
+            return;
+        }
+        let world = self.world();
+        let res = &self.running[&owner];
+        res.lua.set_world(world);
+        if let Some((actions, err)) = res.lua.run_command(&name, source, &args, line.trim()) {
+            if let Some(e) = err {
+                warn!(resource = %owner, command = %name, "script error: {e}");
+            }
+            for (n, s, a, f) in self.apply(actions) {
+                self.emit(&n, s, a, f);
+            }
+        }
+    }
+
+    // ----- resources -----
+
+    fn refresh(&mut self) {
+        let root = self.dir.join(&self.cfg.resources_dir);
+        let (found, errors) = am_resources::scan(&root);
+        for e in errors {
+            warn!("{e}");
+        }
+        info!(count = found.len(), dir = %root.display(), "resources found");
+        self.available = found;
+    }
+
+    fn start_resource(&mut self, name: &str) -> Result<(), String> {
+        let order = am_resources::start_order(&self.available, &[name.to_owned()])
+            .map_err(|e| e.to_string())?;
+        for n in order {
+            if !self.running.contains_key(&n) {
+                self.start_one(&n)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_one(&mut self, name: &str) -> Result<(), String> {
+        let res = self
+            .available
+            .get(name)
+            .ok_or_else(|| format!("no resource named {name}"))?
+            .clone();
+        let lua = LuaResource::new(name).map_err(|e| e.to_string())?;
+        lua.set_world(self.world());
+        let mut actions = Vec::new();
+        for script in res.server_scripts() {
+            match language_of(script) {
+                Some(Language::Lua) => {}
+                Some(other) => {
+                    return Err(format!("{script}: {other:?} scripts are not supported yet"));
+                }
+                None => return Err(format!("{script}: unknown language")),
+            }
+            let src = std::fs::read_to_string(res.dir.join(script))
+                .map_err(|e| format!("{script}: {e}"))?;
+            actions.extend(
+                lua.exec(script, &src)
+                    .map_err(|e| format!("{script}: {e}"))?,
+            );
+        }
+        let view = res.client_view().map_err(|e| e.to_string())?;
+        self.running.insert(
+            name.to_owned(),
+            Running {
+                lua,
+                view: view.clone(),
+            },
+        );
+        self.order.push(name.to_owned());
+        self.rebuild_files();
+        info!(resource = name, version = %res.manifest.version, "started");
+        self.broadcast(&ServerMsg::ResourceStarted(view), None);
+        for (n, s, a, f) in self.apply(actions) {
+            self.emit(&n, s, a, f);
+        }
+        self.emit(
+            "onResourceStart",
+            None,
+            vec![Value::Str(name.into())],
+            false,
+        );
+        Ok(())
+    }
+
+    /// Stops `name` and, first, everything running that depends on it.
+    /// Returns what was stopped, in stop order.
+    fn stop_resource(&mut self, name: &str) -> Vec<String> {
+        if !self.running.contains_key(name) {
+            return vec![];
+        }
+        let mut stopped = Vec::new();
+        let dependents: Vec<String> = self
+            .order
+            .iter()
+            .filter(|r| {
+                self.available
+                    .get(*r)
+                    .is_some_and(|res| res.manifest.dependencies.iter().any(|d| d == name))
+            })
+            .cloned()
+            .collect();
+        for d in dependents {
+            stopped.extend(self.stop_resource(&d));
+        }
+        self.stop_one(name);
+        stopped.push(name.to_owned());
+        stopped
+    }
+
+    fn stop_one(&mut self, name: &str) {
+        self.emit("onResourceStop", None, vec![Value::Str(name.into())], false);
+        self.running.remove(name);
+        self.order.retain(|n| n != name);
+        self.rebuild_files();
+        self.broadcast(&ServerMsg::ResourceStopped { name: name.into() }, None);
+        info!(resource = name, "stopped");
+    }
+
+    fn rebuild_files(&self) {
+        let mut files = std::collections::HashMap::new();
+        for name in &self.order {
+            let dir = &self.available[name].dir;
+            for f in &self.running[name].view.files {
+                files.insert(f.blake3, dir.join(&f.path));
+            }
+        }
+        *self.shared.files.write().unwrap() = files;
+    }
+
+    // ----- console -----
+
+    fn console(&mut self, line: &str) {
+        let (cmd, args) = split_command(line);
+        let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+        let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
+        match cmd.as_str() {
+            "" => {}
+            "help" => info!(
+                "commands: status, players, say <text>, kick <id> [reason], ban <id> [reason], unban <key:...>, \
+                 resources, start|stop|restart|ensure <resource>, refresh, perf, quit; anything else runs a resource command"
+            ),
+            "status" => {
+                let i = self.shared.info.read().unwrap().clone();
+                info!(
+                    "{} | {}/{} players | {} resources running | tick {}",
+                    i.name,
+                    i.players,
+                    i.max_players,
+                    self.order.len(),
+                    self.tick
+                );
+            }
+            "players" => {
+                for (id, p) in &self.players {
+                    let pos = p
+                        .state
+                        .map(|(s, _)| format!("{:.0} {:.0} {:.0}", s.pos[0], s.pos[1], s.pos[2]))
+                        .unwrap_or("-".into());
+                    info!(
+                        "{id:>4}  {:<24} {}  pos {pos}  flags {}",
+                        p.name, p.principal, p.suspicious_moves
+                    );
+                }
+            }
+            "say" => {
+                let text = rest(0);
+                if am_protocol::valid_text(&text, limits::CHAT_MAX).is_ok() {
+                    self.broadcast(&ServerMsg::Chat { from: None, text }, None);
+                }
+            }
+            "kick" | "ban" => {
+                let Ok(id) = arg(0).parse::<PlayerId>() else {
+                    info!("usage: {cmd} <player id> [reason]");
+                    return;
+                };
+                let reason = Some(rest(1))
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| format!("{cmd}ned by an admin"));
+                if cmd == "ban" {
+                    let Some(p) = self.players.get(&id) else {
+                        info!("no player {id}");
+                        return;
+                    };
+                    self.bans.bans.insert(p.principal.clone());
+                    self.save_bans();
+                }
+                if !self.kick(id, &reason) {
+                    info!("no player {id}");
+                }
+            }
+            "unban" => {
+                if self.bans.bans.remove(arg(0)) {
+                    self.save_bans();
+                    info!("unbanned {}", arg(0));
+                } else {
+                    info!("{} is not banned", arg(0));
+                }
+            }
+            "resources" => {
+                for (n, r) in &self.available {
+                    let state = if self.running.contains_key(n) {
+                        "started"
+                    } else {
+                        "stopped"
+                    };
+                    info!("{n:<24} {:<10} {state}", r.manifest.version);
+                }
+            }
+            "start" | "ensure" => match self.start_resource(arg(0)) {
+                Ok(()) => {}
+                Err(e) => warn!("{}: {e}", arg(0)),
+            },
+            "stop" => {
+                if self.stop_resource(arg(0)).is_empty() {
+                    info!("{} is not running", arg(0));
+                }
+            }
+            "restart" => {
+                let stopped = self.stop_resource(arg(0));
+                if stopped.is_empty() {
+                    info!("{} is not running", arg(0));
+                }
+                // Re-read the manifest and files from disk.
+                self.refresh();
+                for n in stopped.iter().rev() {
+                    if let Err(e) = self.start_resource(n) {
+                        warn!("{n}: {e}");
+                    }
+                }
+            }
+            "refresh" => self.refresh(),
+            "perf" => {
+                let s = &self.stats;
+                let secs = s.since.map_or(1.0, |t| t.elapsed().as_secs_f64()).max(1e-3);
+                let avg = if s.ticks > 0 {
+                    s.tick_total.as_secs_f64() * 1e3 / s.ticks as f64
+                } else {
+                    0.0
+                };
+                let lua_mb: usize = self.running.values().map(|r| r.lua.memory_used()).sum();
+                info!(
+                    "ticks {} | tick avg {avg:.3} ms, max {:.3} ms | inbound {:.1}/s | lua memory {:.1} MiB",
+                    s.ticks,
+                    s.tick_max.as_secs_f64() * 1e3,
+                    s.inbound as f64 / secs,
+                    lua_mb as f64 / (1 << 20) as f64
+                );
+                self.stats = Stats {
+                    since: Some(Instant::now()),
+                    ..Default::default()
+                };
+            }
+            "quit" | "exit" => self.quit = true,
+            _ => self.command(None, line),
+        }
+    }
+
+    fn save_bans(&self) {
+        if let Ok(text) = toml::to_string_pretty(&self.bans)
+            && let Err(e) =
+                am_shared::fsx::write_atomic(&self.dir.join("bans.toml"), text.as_bytes())
+        {
+            warn!("saving bans: {e}");
+        }
+    }
+}

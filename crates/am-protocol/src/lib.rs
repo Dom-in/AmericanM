@@ -46,6 +46,9 @@ pub type PlayerId = u32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
+    /// Server-browser query, allowed before `Hello`; answered with `Info`
+    /// and nothing else.
+    Query,
     Hello {
         protocol: u16,
         client_version: String,
@@ -109,6 +112,7 @@ pub struct PlayerSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ServerMsg {
+    Info(ServerInfo),
     Challenge {
         nonce: [u8; 32],
     },

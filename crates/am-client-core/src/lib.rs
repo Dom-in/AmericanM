@@ -1,0 +1,259 @@
+//! The client half of a session, independent of the game: the launcher's
+//! server browser, the in-game client and test bots all use it.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use am_net::identity::Identity;
+use am_net::{
+    Connected, Connection, Endpoint, Fingerprint, RecvStream, SendStream, read_frame, write_frame,
+};
+use am_protocol::{
+    ClientDatagram, ClientMsg, ClientResource, FileRequest, PROTOCOL_VERSION, PlayerId,
+    PlayerState, PlayerSummary, ServerDatagram, ServerInfo, ServerMsg,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Net(#[from] am_net::Error),
+    #[error(transparent)]
+    Protocol(#[from] am_protocol::Error),
+    #[error("the server refused: {0}")]
+    Rejected(String),
+    #[error("the server closed the connection")]
+    Closed,
+    #[error("unexpected reply from the server")]
+    Unexpected,
+    #[error("timed out")]
+    Timeout,
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{0} failed verification")]
+    BadFile(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn within<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, f)
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
+async fn expect(recv: &mut RecvStream) -> Result<ServerMsg> {
+    read_frame(recv).await?.ok_or(Error::Closed)
+}
+
+/// Asks a server for its public information without joining.
+pub async fn query(
+    addr: SocketAddr,
+    pinned: Option<Fingerprint>,
+) -> Result<(ServerInfo, Connected, Duration)> {
+    within(async {
+        let started = std::time::Instant::now();
+        let (_ep, conn, connected) = am_net::connect(addr, pinned).await?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| am_net::Error::Stream(e.to_string()))?;
+        write_frame(&mut send, &ClientMsg::Query).await?;
+        let reply = expect(&mut recv).await?;
+        let rtt = started.elapsed();
+        conn.close(0u32.into(), b"query");
+        match reply {
+            ServerMsg::Info(info) => Ok((info, connected, rtt)),
+            _ => Err(Error::Unexpected),
+        }
+    })
+    .await
+}
+
+pub struct JoinOptions {
+    pub addr: SocketAddr,
+    pub name: String,
+    pub password: Option<String>,
+    pub game_build: Option<String>,
+    pub pinned: Option<Fingerprint>,
+}
+
+pub struct Session {
+    // Kept so the socket lives as long as the session.
+    _endpoint: Endpoint,
+    pub conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+    pub connected: Connected,
+    pub player_id: PlayerId,
+    pub info: ServerInfo,
+    pub players: Vec<PlayerSummary>,
+    pub resources: Vec<ClientResource>,
+    seq: u32,
+}
+
+pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
+    within(async {
+        let (endpoint, conn, connected) = am_net::connect(opts.addr, opts.pinned).await?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| am_net::Error::Stream(e.to_string()))?;
+        write_frame(
+            &mut send,
+            &ClientMsg::Hello {
+                protocol: PROTOCOL_VERSION,
+                client_version: am_shared::VERSION.into(),
+                name: opts.name.clone(),
+                password: opts.password.clone(),
+                game_build: opts.game_build.clone(),
+                public_key: identity.public_key(),
+            },
+        )
+        .await?;
+        let nonce = match expect(&mut recv).await? {
+            ServerMsg::Challenge { nonce } => nonce,
+            ServerMsg::Rejected { reason } => return Err(Error::Rejected(reason)),
+            _ => return Err(Error::Unexpected),
+        };
+        write_frame(
+            &mut send,
+            &ClientMsg::Auth {
+                signature: identity.sign_challenge(&nonce),
+            },
+        )
+        .await?;
+        match expect(&mut recv).await? {
+            ServerMsg::Welcome {
+                player_id,
+                info,
+                players,
+                resources,
+            } => Ok(Session {
+                _endpoint: endpoint,
+                conn,
+                send,
+                recv,
+                connected,
+                player_id,
+                info,
+                players,
+                resources,
+                seq: 0,
+            }),
+            ServerMsg::Rejected { reason } => Err(Error::Rejected(reason)),
+            _ => Err(Error::Unexpected),
+        }
+    })
+    .await
+}
+
+impl Session {
+    pub async fn send(&mut self, msg: &ClientMsg) -> Result<()> {
+        Ok(write_frame(&mut self.send, msg).await?)
+    }
+
+    /// The next control message; `None` once the server ends the session.
+    pub async fn next(&mut self) -> Result<Option<ServerMsg>> {
+        Ok(read_frame(&mut self.recv).await?)
+    }
+
+    pub fn send_state(&mut self, pos: [f32; 3], vel: [f32; 3], heading: f32) {
+        self.seq = self.seq.wrapping_add(1);
+        am_net::send_datagram(
+            &self.conn,
+            &ClientDatagram::State(PlayerState {
+                seq: self.seq,
+                pos,
+                vel,
+                heading,
+            }),
+        );
+    }
+
+    pub async fn next_datagram(&self) -> Result<ServerDatagram> {
+        let d = self.conn.read_datagram().await.map_err(|_| Error::Closed)?;
+        Ok(am_protocol::decode(&d)?)
+    }
+
+    /// Every file of every resource, from `cache` (`<hex hash>`) or the
+    /// server. Returns how many were downloaded.
+    pub async fn sync_resources(&self, cache: &Path) -> Result<usize> {
+        let mut fetched = 0;
+        for r in &self.resources {
+            for f in &r.files {
+                if fetch_file(
+                    &self.conn,
+                    cache,
+                    &f.blake3,
+                    f.size,
+                    &format!("{}/{}", r.name, f.path),
+                )
+                .await?
+                {
+                    fetched += 1;
+                }
+            }
+        }
+        Ok(fetched)
+    }
+
+    pub fn close(&self, why: &str) {
+        self.conn.close(0u32.into(), why.as_bytes());
+    }
+}
+
+/// Where a file with this hash lives in the cache.
+pub fn cache_path(cache: &Path, hash: &[u8; 32]) -> PathBuf {
+    cache.join(hex::encode(hash))
+}
+
+/// `true` if downloaded, `false` if already cached. The cache is
+/// content-addressed, so a file is trusted only if it hashes to its name.
+pub async fn fetch_file(
+    conn: &Connection,
+    cache: &Path,
+    hash: &[u8; 32],
+    size: u64,
+    label: &str,
+) -> Result<bool> {
+    let path = cache_path(cache, hash);
+    if let Ok(bytes) = std::fs::read(&path)
+        && blake3::hash(&bytes).as_bytes() == hash
+    {
+        return Ok(false);
+    }
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| am_net::Error::Stream(e.to_string()))?;
+    write_frame(&mut send, &FileRequest { blake3: *hash }).await?;
+    let _ = send.finish();
+    let limit = usize::try_from(size).unwrap_or(usize::MAX).min(64 << 20);
+    let bytes = recv
+        .read_to_end(limit)
+        .await
+        .map_err(|e| am_net::Error::Stream(e.to_string()))?;
+    if blake3::hash(&bytes).as_bytes() != hash {
+        return Err(Error::BadFile(label.to_owned()));
+    }
+    am_shared::fsx::write_atomic(&path, &bytes).map_err(|e| Error::Io {
+        path: path.clone(),
+        source: std::io::Error::other(e),
+    })?;
+    Ok(true)
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("player_id", &self.player_id)
+            .field("server", &self.info.name)
+            .finish_non_exhaustive()
+    }
+}

@@ -1,11 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -19,6 +18,7 @@ am-protocol = { path = "crates/am-protocol" }
 am-net = { path = "crates/am-net" }
 am-resources = { path = "crates/am-resources" }
 am-script-lua = { path = "crates/am-script-lua" }
+am-client-core = { path = "crates/am-client-core" }
 
 anyhow = "1"
 thiserror = "2"
@@ -33,7 +33,7 @@ sha2 = "0.10"
 hex = "0.4"
 roxmltree = "0.21"
 postcard = { version = "1", features = ["use-std"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 rcgen = "0.14"

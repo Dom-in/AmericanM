@@ -1,0 +1,135 @@
+//! The AmericanM dedicated server.
+//!
+//! Threads: a small tokio runtime runs the QUIC endpoint and one task per
+//! connection (handshake, rate limits, file serving); one simulation
+//! thread owns all state (players, resources and their Lua states) and is
+//! the only place game logic runs. They talk through channels: [`Inbound`]
+//! into the simulation, [`Out`] to each connection.
+//!
+//! The server runs no game: it holds what clients report and what scripts
+//! decide, and relays it. See `docs/02-feasibility.md` for why, and what
+//! that means for server authority.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use am_protocol::{ClientMsg, PlayerId, PlayerState, ServerDatagram, ServerInfo, ServerMsg};
+
+pub mod config;
+pub mod grid;
+mod net;
+pub mod perms;
+mod sim;
+
+pub use config::ServerConfig;
+
+pub enum Inbound {
+    Join {
+        name: String,
+        public_key: [u8; 32],
+        game_build: Option<String>,
+        out: tokio::sync::mpsc::Sender<Out>,
+        reply: tokio::sync::oneshot::Sender<Result<(PlayerId, ServerMsg), String>>,
+    },
+    Msg {
+        player: PlayerId,
+        msg: ClientMsg,
+    },
+    State {
+        player: PlayerId,
+        state: PlayerState,
+    },
+    Left {
+        player: PlayerId,
+        reason: String,
+    },
+    Console(String),
+    Shutdown,
+}
+
+pub enum Out {
+    Msg(ServerMsg),
+    Datagram(ServerDatagram),
+    Close(String),
+}
+
+pub(crate) struct Shared {
+    pub info: RwLock<ServerInfo>,
+    /// Files clients may download, by BLAKE3.
+    pub files: RwLock<HashMap<[u8; 32], PathBuf>>,
+    pub password: Option<String>,
+}
+
+pub struct ServerHandle {
+    pub addr: SocketAddr,
+    pub fingerprint: am_net::Fingerprint,
+    pub inbound: std::sync::mpsc::Sender<Inbound>,
+    sim: Option<std::thread::JoinHandle<()>>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl ServerHandle {
+    /// Blocks until the simulation ends (console `quit` or [`Self::shutdown`]).
+    pub fn wait(mut self) {
+        if let Some(s) = self.sim.take() {
+            let _ = s.join();
+        }
+    }
+
+    pub fn shutdown(self) {
+        let _ = self.inbound.send(Inbound::Shutdown);
+        self.wait();
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Starts a server whose files (certificate, bans, resources) live in `dir`.
+pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
+    cfg.check()?;
+    let cert = am_net::ServerCert::load_or_create(dir)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("am-net")
+        .enable_all()
+        .build()?;
+    let endpoint = {
+        let _g = runtime.enter();
+        am_net::server_endpoint(cfg.bind, &cert)?
+    };
+    let addr = endpoint.local_addr()?;
+    let shared = Arc::new(Shared {
+        info: RwLock::new(ServerInfo {
+            name: cfg.name.clone(),
+            description: cfg.description.clone(),
+            max_players: cfg.max_players,
+            players: 0,
+            locked: cfg.password.is_some(),
+            server_version: am_shared::VERSION.into(),
+        }),
+        files: RwLock::new(HashMap::new()),
+        password: cfg.password.clone(),
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn(net::accept_loop(endpoint, shared.clone(), tx.clone()));
+    let sim = sim::Sim::new(cfg, dir.to_owned(), shared, rx)?;
+    let sim = std::thread::Builder::new()
+        .name("am-sim".into())
+        .spawn(move || sim.run())?;
+    tracing::info!(%addr, fingerprint = %hex::encode(cert.fingerprint), "server listening");
+    Ok(ServerHandle {
+        addr,
+        fingerprint: cert.fingerprint,
+        inbound: tx,
+        sim: Some(sim),
+        runtime: Some(runtime),
+    })
+}
