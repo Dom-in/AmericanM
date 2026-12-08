@@ -18,6 +18,7 @@ use std::sync::{Arc, RwLock};
 use am_protocol::{ClientMsg, PlayerId, PlayerState, ServerDatagram, ServerInfo, ServerMsg};
 
 pub mod config;
+pub mod entities;
 pub mod grid;
 mod net;
 pub mod perms;
@@ -40,6 +41,12 @@ pub enum Inbound {
     State {
         player: PlayerId,
         state: PlayerState,
+    },
+    /// The state of an entity the player says it owns.
+    EntityState {
+        player: PlayerId,
+        id: am_protocol::EntityId,
+        state: am_protocol::EntityState,
     },
     Left {
         player: PlayerId,

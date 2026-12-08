@@ -196,7 +196,9 @@ async fn players_events_commands_resources_and_state() {
         .await
         .unwrap()
         .unwrap();
-    let ServerDatagram::States { players, .. } = d;
+    let ServerDatagram::States { players, .. } = d else {
+        panic!("expected player states, got {d:?}")
+    };
     assert_eq!(players.len(), 1);
     assert_eq!(players[0].0, b.player_id);
     assert_eq!(players[0].1.pos, [50.0, 0.0, 10.0]);
@@ -364,4 +366,142 @@ async fn convars_state_bags_and_timers_reach_clients() {
         unreachable!()
     };
     assert_eq!(list, [("game_mode".to_string(), "deathmatch".to_string())]);
+}
+
+/// The OneSync-like flow: a script makes a vehicle, the nearest player is
+/// made its owner, its state reaches the other player, ownership moves when
+/// the owner leaves, and a routing bucket hides it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entities_owners_scope_and_buckets() {
+    use am_protocol::{EntityKind, EntityState};
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/cars/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/cars/s.lua",
+        r#"
+        RegisterCommand("car", function(src)
+            CAR = CreateVehicle("adder", 10.0, 0.0, 10.0, 90.0)
+            SendChatMessage(src, "car " .. CAR .. " " .. GetEntityType(CAR) .. " " .. string.format("%08x", GetEntityModel(CAR)))
+        end)
+        RegisterCommand("where", function(src)
+            local x, y, z = GetEntityCoords(CAR)
+            SendChatMessage(src, string.format("%.0f %.0f %.0f owner %s", x, y, z, tostring(NetworkGetEntityOwner(CAR))))
+        end)
+        RegisterCommand("hide", function(src)
+            SetPlayerRoutingBucket(src, 5)
+            SendChatMessage(src, "bucket " .. GetPlayerRoutingBucket(src))
+        end)
+        RegisterCommand("del", function(src)
+            SendChatMessage(src, "deleted " .. tostring(DeleteEntity(CAR)) .. " " .. #GetAllVehicles())
+        end)
+        "#,
+    );
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["cars".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let mut b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
+    // Alice next to where the car will be, Bob 100 m away.
+    for _ in 0..3 {
+        a.send_state([0.0, 0.0, 10.0], [0.0; 3], 0.0);
+        b.send_state([100.0, 0.0, 10.0], [0.0; 3], 0.0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let chat = |m: &ServerMsg| matches!(m, ServerMsg::Chat { .. });
+    let text = |m: ServerMsg| match m {
+        ServerMsg::Chat { text, .. } => text,
+        _ => unreachable!(),
+    };
+    a.send(&ClientMsg::Command { line: "car".into() })
+        .await
+        .unwrap();
+    let said = text(wait_for(&mut a, chat).await);
+    assert_eq!(
+        said,
+        format!("car 1 2 {:08x}", am_protocol::joaat("adder")),
+        "{said}"
+    );
+
+    // Both see it; Alice, the nearest, owns it.
+    let alice = a.player_id;
+    for s in [&mut a, &mut b] {
+        let ServerMsg::EntityCreated(info) =
+            wait_for(s, |m| matches!(m, ServerMsg::EntityCreated(_))).await
+        else {
+            unreachable!()
+        };
+        assert_eq!((info.id, info.kind), (1, EntityKind::Vehicle));
+        assert_eq!(info.state.pos, [10.0, 0.0, 10.0]);
+        assert_eq!(info.state.rot[2], 90.0);
+        assert_eq!(info.owner, Some(alice));
+    }
+
+    // Alice drives it; Bob gets its state, and Bob's own reports are ignored.
+    for seq in 1..=10 {
+        let s = EntityState {
+            seq,
+            pos: [10.0 + seq as f32, 0.0, 10.0],
+            ..Default::default()
+        };
+        a.state_sender().send_entity(1, s);
+        b.state_sender().send_entity(
+            1,
+            EntityState {
+                seq: 100 + seq,
+                pos: [999.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let seen = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(ServerDatagram::Entities { entities, .. }) = b.next_datagram().await
+                && let Some((_, s)) = entities.iter().find(|(id, _)| *id == 1)
+                && s.seq == 10
+            {
+                return s.pos;
+            }
+        }
+    })
+    .await
+    .expect("Bob never got the car's state");
+    assert_eq!(seen, [20.0, 0.0, 10.0]);
+    a.send(&ClientMsg::Command {
+        line: "where".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        text(wait_for(&mut a, chat).await),
+        format!("20 0 10 owner {}", a.player_id)
+    );
+
+    // Bob hides in another bucket: the car leaves his scope.
+    b.send(&ClientMsg::Command {
+        line: "hide".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(text(wait_for(&mut b, chat).await), "bucket 5");
+    wait_for(&mut b, |m| matches!(m, ServerMsg::EntityRemoved { id: 1 })).await;
+
+    // Deleted: it leaves Alice's scope too.
+    a.send(&ClientMsg::Command { line: "del".into() })
+        .await
+        .unwrap();
+    assert_eq!(text(wait_for(&mut a, chat).await), "deleted true 0");
+    wait_for(&mut a, |m| matches!(m, ServerMsg::EntityRemoved { id: 1 })).await;
 }

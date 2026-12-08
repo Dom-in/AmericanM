@@ -196,6 +196,12 @@ impl StateSender {
         );
     }
 
+    /// The state of an entity this client owns (`state.seq` increasing per
+    /// entity, kept by the caller).
+    pub fn send_entity(&self, id: am_protocol::EntityId, state: am_protocol::EntityState) {
+        am_net::send_datagram(&self.conn, &ClientDatagram::Entity(id, state));
+    }
+
     /// Whether the connection has ended.
     pub fn closed(&self) -> bool {
         self.conn.close_reason().is_some()

@@ -24,7 +24,7 @@ pub mod kvp;
 pub mod sched;
 pub mod store;
 
-use am_protocol::{PlayerId, Value, limits};
+use am_protocol::{EntityId, EntityKind, EntityState, PlayerId, Value, limits};
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table,
     VmState,
@@ -639,6 +639,197 @@ fn install_kvp(lua: &Lua, store: &Arc<Mutex<kvp::Kvp>>) -> mlua::Result<()> {
     )
     .set_name("=kvp")
     .exec()
+}
+
+/// The server's networked entities and routing buckets, as scripts reach
+/// them (the server's registry implements it).
+pub trait EntityHost: Send + Sync {
+    /// A new entity, owned by a player in range once one is; `None` when
+    /// the server is full.
+    fn create(&self, kind: EntityKind, model: u32, pos: [f32; 3], heading: f32)
+    -> Option<EntityId>;
+    fn delete(&self, id: EntityId) -> bool;
+    /// (kind, model, state, owner) of an entity.
+    fn get(&self, id: EntityId) -> Option<(EntityKind, u32, EntityState, Option<PlayerId>)>;
+    /// Every entity of a kind (all kinds: `None`).
+    fn all(&self, kind: Option<EntityKind>) -> Vec<EntityId>;
+    fn entity_bucket(&self, id: EntityId) -> Option<u32>;
+    fn set_entity_bucket(&self, id: EntityId, bucket: u32) -> bool;
+    fn player_bucket(&self, player: PlayerId) -> Option<u32>;
+    fn set_player_bucket(&self, player: PlayerId, bucket: u32) -> bool;
+}
+
+/// A model given by name (hashed) or by hash.
+fn model_of(v: mlua::Value) -> mlua::Result<u32> {
+    match v {
+        mlua::Value::String(s) => Ok(am_protocol::joaat(&s.to_str()?)),
+        mlua::Value::Integer(i) => Ok(i as u32),
+        mlua::Value::Number(n) if n.fract() == 0.0 => Ok(n as i64 as u32),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "bad model {} (a name or a hash)",
+            other.type_name()
+        ))),
+    }
+}
+
+fn entity_id(id: i64) -> Option<EntityId> {
+    EntityId::try_from(id).ok().filter(|i| *i != 0)
+}
+
+impl LuaResource {
+    /// The entity and routing bucket functions, backed by `host`:
+    /// `CreateVehicle`, `CreatePed`, `CreateObject`, `DeleteEntity`,
+    /// `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`,
+    /// `GetEntityModel`, `GetEntityType`, `NetworkGetEntityOwner`,
+    /// `GetAllVehicles`, `GetAllPeds`, `GetAllObjects`,
+    /// `Set/GetEntityRoutingBucket`, `Set/GetPlayerRoutingBucket`.
+    pub fn install_entities(&self, host: Arc<dyn EntityHost>) -> Result<()> {
+        let lua = &self.lua;
+        let g = lua.globals();
+        let full = || mlua::Error::RuntimeError("too many entities".into());
+        let h = host.clone();
+        g.set(
+            "CreateVehicle",
+            lua.create_function(
+                move |_, (model, x, y, z, heading): (mlua::Value, f32, f32, f32, Option<f32>)| {
+                    h.create(
+                        EntityKind::Vehicle,
+                        model_of(model)?,
+                        [x, y, z],
+                        heading.unwrap_or(0.0),
+                    )
+                    .ok_or_else(full)
+                },
+            )?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "CreatePed",
+            lua.create_function(
+                move |_,
+                      (_ty, model, x, y, z, heading): (
+                    mlua::Value,
+                    mlua::Value,
+                    f32,
+                    f32,
+                    f32,
+                    Option<f32>,
+                )| {
+                    h.create(
+                        EntityKind::Ped,
+                        model_of(model)?,
+                        [x, y, z],
+                        heading.unwrap_or(0.0),
+                    )
+                    .ok_or_else(full)
+                },
+            )?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "CreateObject",
+            lua.create_function(move |_, (model, x, y, z): (mlua::Value, f32, f32, f32)| {
+                h.create(EntityKind::Object, model_of(model)?, [x, y, z], 0.0)
+                    .ok_or_else(full)
+            })?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "DeleteEntity",
+            lua.create_function(move |_, id: i64| Ok(entity_id(id).is_some_and(|i| h.delete(i))))?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "DoesEntityExist",
+            lua.create_function(move |_, id: i64| {
+                Ok(entity_id(id).is_some_and(|i| h.get(i).is_some()))
+            })?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "GetEntityCoords",
+            lua.create_function(move |_, id: i64| {
+                Ok(match entity_id(id).and_then(|i| h.get(i)) {
+                    Some((_, _, s, _)) => (Some(s.pos[0]), Some(s.pos[1]), Some(s.pos[2])),
+                    None => (None, None, None),
+                })
+            })?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "GetEntityHeading",
+            lua.create_function(move |_, id: i64| {
+                Ok(entity_id(id)
+                    .and_then(|i| h.get(i))
+                    .map(|(_, _, s, _)| s.rot[2]))
+            })?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "GetEntityModel",
+            lua.create_function(move |_, id: i64| {
+                Ok(entity_id(id).and_then(|i| h.get(i)).map(|(_, m, _, _)| m))
+            })?,
+        )?;
+        // FiveM's numbering: 0 none, 1 ped, 2 vehicle, 3 object.
+        let h = host.clone();
+        g.set(
+            "GetEntityType",
+            lua.create_function(move |_, id: i64| {
+                Ok(match entity_id(id).and_then(|i| h.get(i)) {
+                    Some((EntityKind::Ped, ..)) => 1,
+                    Some((EntityKind::Vehicle, ..)) => 2,
+                    Some((EntityKind::Object, ..)) => 3,
+                    None => 0,
+                })
+            })?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "NetworkGetEntityOwner",
+            lua.create_function(move |_, id: i64| {
+                Ok(entity_id(id)
+                    .and_then(|i| h.get(i))
+                    .and_then(|(_, _, _, o)| o))
+            })?,
+        )?;
+        for (name, kind) in [
+            ("GetAllVehicles", EntityKind::Vehicle),
+            ("GetAllPeds", EntityKind::Ped),
+            ("GetAllObjects", EntityKind::Object),
+        ] {
+            let h = host.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| Ok(h.all(Some(kind))))?,
+            )?;
+        }
+        let h = host.clone();
+        g.set(
+            "GetEntityRoutingBucket",
+            lua.create_function(move |_, id: i64| {
+                Ok(entity_id(id).and_then(|i| h.entity_bucket(i)))
+            })?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "SetEntityRoutingBucket",
+            lua.create_function(move |_, (id, b): (i64, u32)| {
+                Ok(entity_id(id).is_some_and(|i| h.set_entity_bucket(i, b)))
+            })?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "GetPlayerRoutingBucket",
+            lua.create_function(move |_, p: PlayerId| Ok(h.player_bucket(p)))?,
+        )?;
+        let h = host;
+        g.set(
+            "SetPlayerRoutingBucket",
+            lua.create_function(move |_, (p, b): (PlayerId, u32)| Ok(h.set_player_bucket(p, b)))?,
+        )?;
+        Ok(())
+    }
 }
 
 fn target_of(t: i64) -> mlua::Result<Target> {
