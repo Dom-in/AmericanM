@@ -441,12 +441,13 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         let fx = read::<f32>(ped + 0x50).unwrap_or(0.0);
                         let fy = read::<f32>(ped + 0x54).unwrap_or(0.0);
                         s.notes.push(format!(
-                            "player {id} shown at ({:.1}, {:.1}, {:.1}) facing {:.2} (wanted {:.2})",
+                            "player {id} shown at ({:.1}, {:.1}, {:.1}) facing {:.2} (wanted {:.2}), walking at {:.1} m/s",
                             to[0],
                             to[1],
                             to[2],
                             (-fx).atan2(fy),
-                            t.heading
+                            t.heading,
+                            walk_speed(&t, age)
                         ));
                     }
                     // SAFETY: a character we made, on the main thread.
