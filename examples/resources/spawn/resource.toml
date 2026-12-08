@@ -1,0 +1,9 @@
+version = "1.0.0"
+description = "Puts each player at one of the server's spawn points when they join, and on request"
+author = "AmericanM"
+
+[client]
+scripts = ["client.lua"]
+
+[server]
+scripts = ["server.lua"]

@@ -517,3 +517,65 @@ async fn entities_owners_scope_and_buckets() {
     .await;
     wait_for(&mut a, |m| matches!(m, ServerMsg::EntityRemoved { id: 1 })).await;
 }
+
+/// The example `spawn` resource: points from the ConVar, round robin, on
+/// the client's request.
+#[tokio::test]
+async fn example_spawn_resource_sends_players_to_spawn_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/resources/spawn");
+    for f in ["resource.toml", "server.lua", "client.lua"] {
+        write(
+            dir.path(),
+            &format!("resources/spawn/{f}"),
+            &std::fs::read_to_string(example.join(f)).unwrap(),
+        );
+    }
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["spawn".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    cfg.convars.insert(
+        "spawn_points".into(),
+        "-1820.5,-2004.5,4.9; 100,200.25,30 ; bad".into(),
+    );
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let mut spawned_at = Vec::new();
+    for _ in 0..3 {
+        a.send(&ClientMsg::Event {
+            name: "spawn:request".into(),
+            args: encode_list(&[]),
+        })
+        .await
+        .unwrap();
+        let ServerMsg::Event { args, .. } = wait_for(
+            &mut a,
+            |m| matches!(m, ServerMsg::Event { name, .. } if name == "spawn:at"),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        let v = decode_list(&args).unwrap();
+        let num = |x: &Value| match x {
+            Value::Float(f) => *f,
+            Value::Int(i) => *i as f64,
+            other => panic!("not a number: {other:?}"),
+        };
+        spawned_at.push([num(&v[0]), num(&v[1]), num(&v[2])]);
+    }
+    assert_eq!(
+        spawned_at,
+        [
+            [-1820.5, -2004.5, 4.9],
+            [100.0, 200.25, 30.0],
+            [-1820.5, -2004.5, 4.9]
+        ]
+    );
+}

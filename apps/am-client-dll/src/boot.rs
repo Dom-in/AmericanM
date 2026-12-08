@@ -250,6 +250,19 @@ fn tick() {
                 }
             });
         }
+        if settled()
+            && let Some([x, y, z]) = take_teleport_request()
+        {
+            let image = IMAGE.load(Ordering::Acquire);
+            // SAFETY: this build's global and function, on the main thread.
+            unsafe {
+                let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
+                if ped != 0 {
+                    let pos = Pos([x, y, z, 0.0]);
+                    f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                }
+            }
+        }
         crate::remote::tick(settled(), |ped, [x, y, z]| {
             let pos = Pos([x, y, z, 0.0]);
             // SAFETY: a character the remote module made, on the main thread.
@@ -598,4 +611,19 @@ fn hold_spawn(image: usize, start: bool) {
             SPAWNS.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Where a script asked to move the local player (the latest ask wins);
+/// carried out on the main thread by [`tick`].
+static TELEPORT_REQUEST: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+
+/// Moves the local player to `pos` on the next frame.
+pub fn request_teleport(pos: [f32; 3]) {
+    if let Ok(mut r) = TELEPORT_REQUEST.lock() {
+        *r = Some(pos);
+    }
+}
+
+fn take_teleport_request() -> Option<[f32; 3]> {
+    TELEPORT_REQUEST.lock().ok()?.take()
 }

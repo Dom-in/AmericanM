@@ -86,6 +86,8 @@ pub enum Output {
         name: String,
         enabled: bool,
     },
+    /// `SetPlayerCoords`: move the local player there.
+    Teleport([f32; 3]),
 }
 
 struct Shared {
@@ -234,6 +236,17 @@ impl ClientScript {
                     return Err(mlua::Error::runtime("control name too long"));
                 }
                 s.push(Output::Control { name, enabled });
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetPlayerCoords",
+            lua.create_function(move |_, (x, y, z): (f32, f32, f32)| {
+                if !on_the_map([x, y, z]) {
+                    return Err(mlua::Error::runtime("coordinates off the map"));
+                }
+                s.push(Output::Teleport([x, y, z]));
                 Ok(())
             })?,
         )?;
@@ -496,6 +509,14 @@ pub fn to_json(v: &mlua::Value, depth: usize) -> mlua::Result<serde_json::Value>
     })
 }
 
+/// Finite and inside the game's world (with room to spare).
+fn on_the_map(p: [f32; 3]) -> bool {
+    p.iter().all(|v| v.is_finite())
+        && p[0].abs() < 20_000.0
+        && p[1].abs() < 20_000.0
+        && (-500.0..5_000.0).contains(&p[2])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +568,17 @@ mod tests {
         );
         assert_eq!(s.tick(t0 + Duration::from_millis(101), &driving()).len(), 1);
         assert_eq!(s.threads(), 1);
+    }
+
+    #[test]
+    fn set_player_coords_asks_for_a_teleport_on_the_map_only() {
+        let mut s = ClientScript::new("spawn").unwrap();
+        let out = s
+            .exec("a.lua", "SetPlayerCoords(-1820.5, -2004.5, 4.9)")
+            .unwrap();
+        assert_eq!(out, [Output::Teleport([-1820.5, -2004.5, 4.9])]);
+        assert!(s.exec("b.lua", "SetPlayerCoords(1e9, 0, 0)").is_err());
+        assert!(s.exec("c.lua", "SetPlayerCoords(0, 0, 0/0)").is_err());
     }
 
     #[test]

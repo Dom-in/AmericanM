@@ -1299,6 +1299,11 @@ impl Overlay {
                 input::resource_stopped(resource);
                 return;
             }
+            #[cfg(windows)]
+            Effect::Teleport(p) => {
+                boot::request_teleport(*p);
+                return;
+            }
             _ => {}
         }
         if self.off {
