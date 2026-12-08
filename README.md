@@ -1,0 +1,50 @@
+# AmericanM
+
+A multiplayer and modding platform for the Xbox Series build of the game,
+running on Windows through the **larp** translation layers: larp-amd for AMD
+cards, larp (larpcity) for NVIDIA cards. Written in Rust. GPL-3.0-or-later.
+
+AmericanM contains no game files, code or assets and never decrypts or downloads
+them. Sessions run the game as a **sandbox** (map and players); gameplay comes
+from server resources.
+
+## Status
+
+| Works and is tested | Next |
+|---|---|
+| Game detection and build identification · GPU probe and layer suggestion · AMD/NVIDIA install, update channels, rollback · launch plans with isolated sandbox saves · QUIC server and client with pinning and signed identity · Lua resources with sandbox · events, commands, permissions, bans · resource download · interest-managed state relay · in-game client DLL joins from inside a host process | First real launch on this PC (M0.5) · reading the local player (M1) · sandbox start without story (M2) · remote players (M3) |
+
+Details: [research](docs/01-research.md) · [feasibility](docs/02-feasibility.md) ·
+[architecture](docs/03-architecture.md) · [roadmap and risks](docs/04-roadmap-and-risks.md) ·
+[scripting API](docs/scripting-api.md)
+
+## Build and test
+
+```powershell
+cargo build --release
+cargo test --workspace                       # 54 tests
+cargo test -p am-updater -- --ignored        # also asks GitHub
+```
+
+Outputs in `target\release`: `americanm.exe` (launcher), `americanm-server.exe`,
+and `americanm_client.dll`. Under some cargo versions the DLL is in
+`target\release\build\am-client-dll\<hash>\out\`; copy it next to `americanm.exe`.
+
+## Use
+
+```powershell
+americanm detect                                  # game, GPU, suggested layer
+americanm config game-dir D:\Games\XboxGame
+americanm config layer auto                       # or amd / nvidia
+americanm layer status                            # installed, newest, validated, upstream heads
+americanm layer install --tag amd-4.6             # verified download; keeps the old version
+americanm config custom-larp D:\larp-amd-main\target\release\larp.exe   # or use your own build
+americanm config name YourName
+americanm launch --connect 127.0.0.1:30120 --dry-run   # what would run
+americanm launch --connect 127.0.0.1:30120             # start (sandbox data folder)
+
+americanm-server --dir .\myserver --init          # example server.toml and `hello` resource
+americanm-server --dir .\myserver                 # console: help, status, players, kick, ban, restart <res>, perf, quit
+americanm servers add 127.0.0.1:30120 ; americanm servers list
+americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello
+```
