@@ -478,6 +478,18 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
     });
 }
 
+/// The first stand-in player's id (counting down; no server gives these out).
+const TEST_ID: u32 = u32::MAX;
+
+fn test_walk() -> bool {
+    std::env::var_os("AMERICANM_TEST_PED").is_some_and(|v| v == "walk")
+}
+
+fn test_ped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AMERICANM_TEST_PED").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,16 +543,4 @@ mod tests {
         let t = at([100.0, 0.0, 0.0], [0.0; 3]);
         assert_eq!(follow([0.0; 3], &t, 0.0, 1.0 / 60.0), [100.0, 0.0, 0.0]);
     }
-}
-
-/// The first stand-in player's id (counting down; no server gives these out).
-const TEST_ID: u32 = u32::MAX;
-
-fn test_walk() -> bool {
-    std::env::var_os("AMERICANM_TEST_PED").is_some_and(|v| v == "walk")
-}
-
-fn test_ped() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AMERICANM_TEST_PED").is_some_and(|v| v == "1"))
 }
