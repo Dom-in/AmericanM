@@ -115,6 +115,9 @@ static GAME_SCRIPTS: AtomicBool = AtomicBool::new(false);
 static SCRIPTS_SEEN: AtomicBool = AtomicBool::new(false);
 /// We asked the loading screen to end.
 static LOAD_ENDED: AtomicBool = AtomicBool::new(false);
+/// The title's programs a sandbox runs (found by allowing and blocking them
+/// one by one): the root and the system programs it starts.
+const SANDBOX_SCRIPTS: &str = "5b5eeffe,2f44071a,889f3695,cbc14f15,9513bb24";
 /// Programs allowed even so (`AMERICANM_SCRIPT_ALLOW`: hex hashes, comma
 /// separated): for finding which of the title's programs a sandbox needs.
 static ALLOWED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -354,9 +357,12 @@ pub fn install(image: usize) -> Result<(), String> {
             }
         }
     }
+    // The sandbox's default: the root program and its system programs
+    // (they set up streaming, the camera and the player); the story
+    // (0xb5ddd565, it plays the prologue) and everything else stays off.
     let _ = ALLOWED.set(
         std::env::var("AMERICANM_SCRIPT_ALLOW")
-            .unwrap_or_default()
+            .unwrap_or_else(|_| SANDBOX_SCRIPTS.into())
             .split(',')
             .filter_map(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
             .collect(),
