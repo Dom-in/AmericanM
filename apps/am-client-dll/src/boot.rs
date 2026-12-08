@@ -41,6 +41,11 @@ const MINI_UPDATE_SITES: [usize; 5] = [
     0x021b_7606,
 ];
 const MINI_UPDATE: usize = 0x021b_7970;
+/// `call`s of the script thread creator `fn(program_hash: u32, params:
+/// *const u8) -> u32` (0: no thread). The two direct callers, both in the
+/// script manager.
+const CREATE_THREAD_SITES: [usize; 2] = [0x029d_ea27, 0x029d_f3c6];
+const CREATE_THREAD: usize = 0x03de_c030;
 /// Restarts a signal for a slot and notifies its listeners:
 /// `fn(signal: *mut u8, slot: u32)`. UI flow nodes call it on the
 /// [`UI_SIGNAL`] when they start; session state 3 waits for that.
@@ -52,15 +57,53 @@ const SIGNAL_COMPLETE: usize = 0x0586_2370;
 const UI_SIGNAL: usize = 0x078a_c9c8;
 /// The slot the UI signal is used with (u32).
 const UI_SIGNAL_SLOT: usize = 0x078a_cba0;
+/// `call` of the per-frame pad pairing in the user manager's update:
+/// `fn(manager: *mut u8)`, under the manager's lock. It pairs a pad with
+/// the first user that has none only when one of the pad's buttons is
+/// released. The boot screens ("press a button") normally do that; with
+/// them gone, sticks and the mouse never pair one and the title shows its
+/// "controller disconnected" notice.
+const PAIR_PADS_SITE: usize = 0x0053_9571;
+const PAIR_PADS: usize = 0x006a_eb00;
+/// Builds a pairing (72 bytes) from a device entry: `fn(out, entry) -> out`.
+const PAIRING_FROM_DEVICE: usize = 0x0221_1310;
+/// Whether a pairing names a device: `fn(pairing) -> bool`.
+const PAIRING_IS_SET: usize = 0x006a_ec10;
+/// Takes the device from the other users: `fn(manager, pairing)`.
+const PAIRING_CLAIM: usize = 0x0221_1520;
+/// Gives a user slot the device: `fn(slot, pairing)`.
+const PAIRING_GIVE: usize = 0x0221_15f0;
+/// User manager layout: first user slot, its device count, the device
+/// list (count, array of 72-byte entries).
+const USER_SLOT0: usize = 0x28;
+const USER_SLOT0_DEVICES: usize = 0x4c;
+const DEVICE_COUNT: usize = 0x564;
+const DEVICE_LIST: usize = 0x568;
 /// Session state (u32): 3 waits for the first loading screen, 0 is idle.
 pub const SESSION_STATE: usize = 0x098f_828c;
 /// Run state (u32): 2 is ready to start a game.
 pub const RUN_STATE: usize = 0x0712_75b8;
+/// Asks the title to end its loading screen: `fn()`. Normally only its
+/// story scripts (or a UI flow) do; a sandbox blocks those, so we do.
+const LOAD_REQUEST_END: usize = 0x01cd_70a0;
+/// The title's loading screen type (u32): 0 while none is shown.
+pub const LOAD_SCREEN_TYPE: usize = 0x0745_3ed0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static UI_SIGNALLED: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicUsize = AtomicUsize::new(0);
+/// Script programs the title asked to start, in order: (hash, allowed).
+static SCRIPTS: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+/// Whether the title's own scripts may run (`AMERICANM_GAME_SCRIPTS=1`).
+static GAME_SCRIPTS: AtomicBool = AtomicBool::new(false);
+/// The title has asked for its first script (its script system runs).
+static SCRIPTS_SEEN: AtomicBool = AtomicBool::new(false);
+/// We asked the loading screen to end.
+static LOAD_ENDED: AtomicBool = AtomicBool::new(false);
+/// Programs allowed even so (`AMERICANM_SCRIPT_ALLOW`: hex hashes, comma
+/// separated): for finding which of the title's programs a sandbox needs.
+static ALLOWED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
 pub fn supported(build: &str) -> bool {
     build.starts_with("b99f876b74d4a77f03af5f878223b27b")
@@ -109,6 +152,86 @@ fn tick() {
     if session == 0 && read_u32(RUN_STATE) == 2 {
         STARTED.store(true, Ordering::Relaxed);
     }
+    // With the story blocked nothing ends the loading screen: once the
+    // world runs and the script system has started, we do.
+    if STARTED.load(Ordering::Relaxed)
+        && !GAME_SCRIPTS.load(Ordering::Relaxed)
+        && SCRIPTS_SEEN.load(Ordering::Relaxed)
+        && !LOAD_ENDED.swap(true, Ordering::Relaxed)
+    {
+        // SAFETY: this build's function, no arguments, on the main thread.
+        unsafe { f::<extern "C" fn()>(LOAD_REQUEST_END)() };
+    }
+}
+
+/// The script thread creator, filtered: in a sandbox the title's own
+/// programs (story, missions, the phone, everything else) get no thread.
+extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
+    SCRIPTS_SEEN.store(true, Ordering::Relaxed);
+    let allowed =
+        GAME_SCRIPTS.load(Ordering::Relaxed) || ALLOWED.get().is_some_and(|a| a.contains(&hash));
+    if let Ok(mut s) = SCRIPTS.lock() {
+        s.push((hash, allowed));
+    }
+    if !allowed {
+        return 0;
+    }
+    // SAFETY: the original, with the caller's two arguments.
+    unsafe { f::<extern "C" fn(u32, usize) -> u32>(CREATE_THREAD)(hash, params) }
+}
+
+/// How many times a pad was paired by us.
+static PAIRED: AtomicUsize = AtomicUsize::new(0);
+
+/// The pairing pass, then: once the boot states are over, a first user
+/// with no pad gets the first one, the way the title's own pass gives it
+/// on a button release (the same calls, in the same order, under the same
+/// lock).
+extern "C" fn pair_pads(manager: usize) {
+    // SAFETY: the original, with the caller's argument.
+    unsafe { f::<extern "C" fn(usize)>(PAIR_PADS)(manager) };
+    if read_u32(SESSION_STATE) != 0 {
+        return;
+    }
+    // SAFETY: the user manager the title passed, read and changed with its
+    // own functions on its own thread, under its lock.
+    unsafe {
+        let devices = ((manager + USER_SLOT0_DEVICES) as *const u32).read();
+        let count = ((manager + DEVICE_COUNT) as *const u32).read();
+        if devices != 0 || count == 0 {
+            return;
+        }
+        let first = ((manager + DEVICE_LIST) as *const usize).read();
+        #[repr(C, align(16))]
+        struct Pairing([u8; 0x48]);
+        let mut p = Pairing([0; 0x48]);
+        let at = p.0.as_mut_ptr() as usize;
+        f::<extern "C" fn(usize, usize) -> usize>(PAIRING_FROM_DEVICE)(at, first);
+        if f::<extern "C" fn(usize) -> bool>(PAIRING_IS_SET)(at) {
+            f::<extern "C" fn(usize, usize)>(PAIRING_CLAIM)(manager, at);
+            f::<extern "C" fn(usize, usize)>(PAIRING_GIVE)(manager + USER_SLOT0, at);
+            PAIRED.fetch_add(1, Ordering::Relaxed);
+        }
+        // The pairing holds a reference to the device's reading.
+        let reading = ((at + 0x20) as *const usize).read();
+        if reading != 0 {
+            let release = ((reading as *const usize).read() + 0x10) as *const usize;
+            std::mem::transmute::<usize, extern "C" fn(usize)>(release.read())(reading);
+        }
+    }
+}
+
+/// Pads paired by us so far.
+pub fn pads_paired() -> usize {
+    PAIRED.load(Ordering::Relaxed)
+}
+
+/// Script start requests since the last call: (hash, allowed).
+pub fn take_script_requests() -> Vec<(u32, bool)> {
+    SCRIPTS
+        .lock()
+        .map(|mut s| std::mem::take(&mut *s))
+        .unwrap_or_default()
 }
 
 extern "C" fn session_update() -> u64 {
@@ -132,6 +255,11 @@ pub fn status() -> (bool, bool, usize) {
         STARTED.load(Ordering::Relaxed),
         TICKS.load(Ordering::Relaxed),
     )
+}
+
+/// The title's loading screen type now (0: none shown).
+pub fn load_screen() -> u32 {
+    read_u32(LOAD_SCREEN_TYPE)
 }
 
 /// (session state, run state) now.
@@ -170,6 +298,31 @@ pub fn install(image: usize) -> Result<(), String> {
             "mini update",
         )?;
     }
+    GAME_SCRIPTS.store(
+        std::env::var_os("AMERICANM_GAME_SCRIPTS").is_some_and(|v| v == "1"),
+        Ordering::Relaxed,
+    );
+    let _ = ALLOWED.set(
+        std::env::var("AMERICANM_SCRIPT_ALLOW")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+            .collect(),
+    );
+    for site in CREATE_THREAD_SITES {
+        redirect(
+            site,
+            CREATE_THREAD,
+            create_thread as *const () as usize,
+            "script thread",
+        )?;
+    }
+    redirect(
+        PAIR_PADS_SITE,
+        PAIR_PADS,
+        pair_pads as *const () as usize,
+        "pad pairing",
+    )?;
     Ok(())
 }
 
@@ -191,7 +344,9 @@ fn check_sites(image: usize) -> Result<(), String> {
     let size = u32::from_le_bytes(size) as usize;
     let sites = [FLOW_START_SITE, SESSION_UPDATE_SITE]
         .into_iter()
-        .chain(MINI_UPDATE_SITES);
+        .chain(MINI_UPDATE_SITES)
+        .chain(CREATE_THREAD_SITES)
+        .chain([PAIR_PADS_SITE]);
     for site in sites {
         let mut b = [0u8; 5];
         if site + 5 > size || !mem.read(image + site, &mut b) || b[0] != 0xe8 {
