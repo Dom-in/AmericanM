@@ -42,6 +42,33 @@ pub struct Call {
 }
 
 static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+/// Whether calls are recorded (`AMERICANM_NATIVE_LOG=1`).
+static RECORD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Experiments (`AMERICANM_NATIVE_FORCE=rva=value,...`): the first argument
+/// of the handler at each RVA is replaced before the call.
+static FORCE: std::sync::OnceLock<Vec<(usize, u64)>> = std::sync::OnceLock::new();
+/// Experiments (`AMERICANM_NATIVE_SKIP=rva,...`): handlers not called at all
+/// (their return value stays as the script left it).
+pub static SKIP: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// Parses `rva=value,...` (hex RVAs, decimal or 0x values).
+pub fn parse_force(text: &str) -> Vec<(usize, u64)> {
+    let num = |s: &str| {
+        let s = s.trim();
+        match s.strip_prefix("0x") {
+            Some(h) => u64::from_str_radix(h, 16).ok(),
+            None => s.parse().ok(),
+        }
+    };
+    text.split(',')
+        .filter_map(|p| {
+            let (r, v) = p.split_once('=')?;
+            let r = r.trim();
+            let rva = usize::from_str_radix(r.strip_prefix("0x").unwrap_or(r), 16).ok()?;
+            Some((rva, num(v)?))
+        })
+        .collect()
+}
 static RECORDED: AtomicUsize = AtomicUsize::new(0);
 
 /// The calls recorded since the last call.
@@ -71,7 +98,21 @@ pub fn hash_at(rva: usize) -> Option<u64> {
 }
 
 extern "C" fn on_native(ctx: usize, handler: usize) {
-    if RECORDED.fetch_add(1, Ordering::Relaxed) < KEEP {
+    if let Some(force) = FORCE.get() {
+        let rva = handler.wrapping_sub(IMAGE.load(Ordering::Acquire));
+        if let Some(&(_, v)) = force.iter().find(|(r, _)| *r == rva) {
+            // SAFETY: the context the interpreter built; a native with an
+            // argument has its first 8-byte slot at `argv`.
+            unsafe {
+                let argc = ((ctx + 0x10) as *const i32).read();
+                let argv = (ctx as *const usize).read();
+                if argc >= 1 && argv != 0 {
+                    (argv as *mut u64).write_unaligned(v);
+                }
+            }
+        }
+    }
+    if RECORD.load(Ordering::Relaxed) && RECORDED.fetch_add(1, Ordering::Relaxed) < KEEP {
         // SAFETY: the context the interpreter built for this call.
         let (argv, argc) = unsafe {
             (
@@ -92,13 +133,20 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
             });
         }
     }
+    if let Some(skip) = SKIP.get()
+        && skip.contains(&handler.wrapping_sub(IMAGE.load(Ordering::Acquire)))
+    {
+        return;
+    }
     // SAFETY: the call the interpreter was about to make.
     unsafe { std::mem::transmute::<usize, extern "C" fn(usize)>(handler)(ctx) };
 }
 
 /// Sends the interpreter's native calls through [`on_native`].
-pub fn install(image: usize) -> Result<(), String> {
+pub fn install(image: usize, record: bool, force: Vec<(usize, u64)>) -> Result<(), String> {
     IMAGE.store(image, Ordering::Release);
+    RECORD.store(record, Ordering::Relaxed);
+    let _ = FORCE.set(force);
     let site = image + SITE;
     // SAFETY: this build's code, read before it is changed.
     let found = unsafe { std::slice::from_raw_parts(site as *const u8, SITE_BYTES.len()) };
@@ -122,6 +170,14 @@ pub fn install(image: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_list_parses() {
+        assert_eq!(
+            parse_force("4a89720=1, 0x4a89780=0x2,bad,4a897e0=x"),
+            vec![(0x4a8_9720, 1), (0x4a8_9780, 2)]
+        );
+    }
 
     #[test]
     fn finds_the_hash_in_a_handler() {

@@ -427,15 +427,46 @@ pub fn run() {
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
                             });
-                        if std::env::var_os("AMERICANM_NATIVE_LOG").is_some_and(|v| v == "1") {
-                            match natives::install(base) {
+                        let record =
+                            std::env::var_os("AMERICANM_NATIVE_LOG").is_some_and(|v| v == "1");
+                        let force = std::env::var("AMERICANM_NATIVE_FORCE")
+                            .map(|s| natives::parse_force(&s))
+                            .unwrap_or_default();
+                        let skip: Vec<usize> = std::env::var("AMERICANM_NATIVE_SKIP")
+                            .map(|s| {
+                                s.split(',')
+                                    .filter_map(|r| {
+                                        let r = r.trim();
+                                        usize::from_str_radix(r.strip_prefix("0x").unwrap_or(r), 16)
+                                            .ok()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !skip.is_empty() {
+                            log.line(&format!(
+                                "native experiment: {} handlers skipped",
+                                skip.len()
+                            ));
+                            let _ = natives::SKIP.set(skip);
+                        }
+                        if record || !force.is_empty() || natives::SKIP.get().is_some() {
+                            let n = force.len();
+                            match natives::install(base, record, force) {
                                 Ok(()) => {
-                                    log.line("native calls logged to logs/natives.log");
-                                    let _ = std::thread::Builder::new()
-                                        .name("americanm-natives".into())
-                                        .spawn(native_log);
+                                    if n > 0 {
+                                        log.line(&format!(
+                                            "native experiment: {n} first arguments forced"
+                                        ));
+                                    }
+                                    if record {
+                                        log.line("native calls logged to logs/natives.log");
+                                        let _ = std::thread::Builder::new()
+                                            .name("americanm-natives".into())
+                                            .spawn(native_log);
+                                    }
                                 }
-                                Err(e) => log.line(&format!("native log off: {e}")),
+                                Err(e) => log.line(&format!("native hook off: {e}")),
                             }
                         }
                         if let Some(home) = std::env::var_os("AMERICANM_HOME") {
