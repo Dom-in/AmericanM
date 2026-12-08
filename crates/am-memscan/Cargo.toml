@@ -1,0 +1,21 @@
+[package]
+name = "am-memscan"
+description = "AmericanM: finding the game's player transform by scanning the running process (reverse-engineering aid)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+] }
+
+[lints]
+workspace = true

@@ -19,6 +19,7 @@ am-net = { path = "crates/am-net" }
 am-resources = { path = "crates/am-resources" }
 am-script-lua = { path = "crates/am-script-lua" }
 am-client-core = { path = "crates/am-client-core" }
+am-memscan = { path = "crates/am-memscan" }
 
 anyhow = "1"
 thiserror = "2"

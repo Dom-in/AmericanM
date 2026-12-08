@@ -51,6 +51,10 @@ enum Cmd {
         /// data folder of its own.
         #[arg(long, conflicts_with = "connect")]
         single_player: bool,
+        /// Reverse-engineering aid: find the player's transform in memory
+        /// (Ctrl+Shift+F1..F5 in game; see docs/m1-probe.md).
+        #[arg(long, conflicts_with = "single_player")]
+        probe: bool,
     },
     /// Server browser: favourites, recent servers, queries.
     Servers {
@@ -189,7 +193,8 @@ fn main() -> Result<()> {
             connect,
             dry_run,
             single_player,
-        } => launch(&mut ctx, connect, dry_run, single_player),
+            probe,
+        } => launch(&mut ctx, connect, dry_run, single_player, probe),
         Cmd::Servers { what } => servers(&mut ctx, what),
         Cmd::Connect { address } => connect(&mut ctx, &address),
     }
@@ -444,6 +449,7 @@ fn launch(
     connect: Option<String>,
     dry_run: bool,
     single_player: bool,
+    probe: bool,
 ) -> Result<()> {
     let game = ctx.game(None)?;
     let (_, rec) = gpu();
@@ -473,6 +479,9 @@ fn launch(
             ctx.paths.root.display().to_string(),
         ));
         session.push(("AMERICANM_GAME_BUILD".to_owned(), game.exe_blake3.clone()));
+        if probe {
+            session.push(("AMERICANM_PROBE".to_owned(), "1".to_owned()));
+        }
     }
     if let Some(addr) = &connect {
         let sa = resolve(addr)?;

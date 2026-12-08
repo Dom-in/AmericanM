@@ -36,6 +36,7 @@ version = "0.1.0"
 dependencies = [
  "am-client-core",
  "am-game",
+ "am-memscan",
  "am-net",
  "am-protocol",
  "am-server",
@@ -63,6 +64,13 @@ name = "am-gpu"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "windows",
+]
+
+[[package]]
+name = "am-memscan"
+version = "0.1.0"
+dependencies = [
  "windows",
 ]
 

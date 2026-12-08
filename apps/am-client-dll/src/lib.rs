@@ -19,6 +19,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod probe;
+
 /// larp's file name for its prepared copy of the title
 /// (`larp_loader::PreparedImage::file_name`).
 pub fn title_module_name(exe_blake3: &str) -> String {
@@ -84,6 +87,24 @@ pub fn run() {
         None => {
             log.line(&format!("{module} never appeared; stopping"));
             return;
+        }
+    }
+    #[cfg(windows)]
+    if std::env::var_os("AMERICANM_PROBE").is_some_and(|v| v == "1") {
+        match (
+            am_memscan::module_range(Some(&module)),
+            std::env::var_os("AMERICANM_HOME"),
+        ) {
+            (Some(image), Some(home)) => {
+                log.line(
+                    "probe mode on: Ctrl+Shift+F1..F5 in the game window (see logs/probe.log)",
+                );
+                let home = PathBuf::from(home);
+                let _ = std::thread::Builder::new()
+                    .name("americanm-probe".into())
+                    .spawn(move || probe::run(&home, image));
+            }
+            _ => log.line("probe mode asked for, but the title image or AMERICANM_HOME is missing"),
         }
     }
     let Some(server) = std::env::var("AMERICANM_SERVER").ok() else {

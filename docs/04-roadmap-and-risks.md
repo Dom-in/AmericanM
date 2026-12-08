@@ -6,7 +6,7 @@
 |---|---|---|---|
 | **M0** | Foundation | Detection, layers, updater, protocol, server, Lua, launcher CLI, client DLL; 54 tests | **Done** |
 | **M0.5** | First real launch | `americanm launch` starts the game through a managed larp-amd install and through the user's own build; `client.log` shows the title mapped; the shader cache is shared across updates | Next: a manual test on this PC |
-| **M1** | Read the local player | Per-build offset table (RVA + expected bytes) for the player transform; the client sends real position, heading and velocity; two PCs see each other's coordinates in the server's `players` | Reverse engineering |
+| **M1** | Read the local player | Per-build pointer chain to the player transform, found with the probe (`docs/m1-probe.md`); the client sends real position, heading and velocity; two PCs see each other's coordinates in the server's `players` | **Probe built and tested**; needs a play session |
 | **M2** | Sandbox start | Story and mission scripts blocked; an AmericanM bootstrap spawns the player at a server-chosen point with no single-player phone or HUD missions; saves already isolated | Reverse engineering |
 | **M3** | See other players | Remote players appear as peds, interpolated about 100 ms behind, with basic animation state | Reverse engineering |
 | **M4** | Client scripting | Lua in the client DLL with the same sandbox; native bridge for found functions; notifications and text; the first community-style resources (chat UI, spawn manager, phone as a resource) | |

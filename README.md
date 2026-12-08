@@ -22,7 +22,7 @@ Details: [research](docs/01-research.md) · [feasibility](docs/02-feasibility.md
 
 ```powershell
 cargo build --release
-cargo test --workspace                       # 54 tests
+cargo test --workspace                       # 58 tests
 cargo test -p am-updater -- --ignored        # also asks GitHub
 ```
 
