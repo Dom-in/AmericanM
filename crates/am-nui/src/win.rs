@@ -134,9 +134,15 @@ fn run(
     inbox: Inbox,
     ready: std::sync::mpsc::Sender<Result<Nui, String>>,
 ) {
+    // Raw input goes to one window per process and device type: the event
+    // loop registers its own window for the mouse and keyboard, which takes
+    // the game's raw mouse (its mouse camera) away. What was registered
+    // before is put back.
+    let raw_before = raw_input::registered();
     let mut event_loop = EventLoopBuilder::<Command>::with_user_event()
         .with_any_thread(true)
         .build();
+    raw_input::restore(&raw_before);
     let window = match WindowBuilder::new()
         .with_title("AmericanM UI")
         .with_decorations(false)
@@ -389,4 +395,66 @@ fn run(
             None => {}
         }
     });
+}
+
+/// The process's raw input registrations (see [`run`]).
+mod raw_input {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::{
+        GetRegisteredRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
+    };
+
+    const SIZE: u32 = size_of::<RAWINPUTDEVICE>() as u32;
+
+    /// What is registered now.
+    pub fn registered() -> Vec<RAWINPUTDEVICE> {
+        let mut n = 0u32;
+        // SAFETY: a size query (no buffer).
+        unsafe { GetRegisteredRawInputDevices(None, &mut n, SIZE) };
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut v = vec![RAWINPUTDEVICE::default(); n as usize];
+        // SAFETY: room for `n` entries.
+        let got = unsafe { GetRegisteredRawInputDevices(Some(v.as_mut_ptr()), &mut n, SIZE) };
+        if got == u32::MAX {
+            return Vec::new();
+        }
+        v.truncate(got as usize);
+        v
+    }
+
+    /// Puts `before` back: its entries as they were, and anything registered
+    /// since for another device type removed.
+    pub fn restore(before: &[RAWINPUTDEVICE]) {
+        let now = registered();
+        let mut put: Vec<RAWINPUTDEVICE> = before.to_vec();
+        for d in &now {
+            let known = before
+                .iter()
+                .any(|b| b.usUsagePage == d.usUsagePage && b.usUsage == d.usUsage);
+            if !known {
+                put.push(RAWINPUTDEVICE {
+                    usUsagePage: d.usUsagePage,
+                    usUsage: d.usUsage,
+                    dwFlags: RIDEV_REMOVE,
+                    hwndTarget: HWND::default(),
+                });
+            }
+        }
+        if !put.is_empty() {
+            // SAFETY: valid entries; a removal has no target window, as the
+            // call requires.
+            let _ = unsafe { RegisterRawInputDevices(&put, SIZE) };
+        }
+    }
+}
+
+/// The process's raw input registrations: (usage page, usage, target
+/// window), for checking that the game kept its mouse.
+pub fn raw_input_targets() -> Vec<(u16, u16, isize)> {
+    raw_input::registered()
+        .iter()
+        .map(|d| (d.usUsagePage, d.usUsage, d.hwndTarget.0 as isize))
+        .collect()
 }

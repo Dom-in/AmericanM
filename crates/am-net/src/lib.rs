@@ -22,6 +22,7 @@ use serde::Serialize;
 
 pub mod identity;
 pub mod known;
+pub mod lan;
 
 pub use quinn::{Connection, Endpoint, RecvStream, SendStream};
 

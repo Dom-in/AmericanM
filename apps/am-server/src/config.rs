@@ -29,6 +29,9 @@ pub struct ServerConfig {
     pub convars: BTreeMap<String, String>,
     /// ConVars clients' scripts can read too (like `setr`).
     pub replicated_convars: BTreeMap<String, String>,
+    /// Answer the menu's search for servers on the local network (UDP
+    /// port 30198).
+    pub lan: bool,
 }
 
 /// The clock and weather all players share at start.
@@ -108,6 +111,7 @@ impl Default for ServerConfig {
             permissions: Permissions::default(),
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
+            lan: true,
         }
     }
 }
@@ -167,6 +171,8 @@ resources_dir = "resources"
 ensure = ["hello"]
 tick_rate = 20
 stream_radius = 400.0
+# Show up in the menu's LAN list of players on the same network (UDP 30198).
+lan = true
 
 [world]
 date = "2019-07-21"

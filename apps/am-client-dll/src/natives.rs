@@ -39,6 +39,46 @@ pub struct Call {
     pub argc: i32,
     /// The first arguments (8-byte slots), as far as `argc` says.
     pub args: Vec<u64>,
+    /// For watched handlers: the first return slot after the call, and
+    /// 0x100 bytes behind each argument that points at readable memory.
+    pub ret: Option<u64>,
+    pub derefs: Vec<Deref>,
+}
+
+/// Handlers recorded on every call, with return values and what their
+/// pointer arguments point at (`AMERICANM_NATIVE_WATCH=rva,...`).
+pub static WATCH: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// Arguments, and 0x100 bytes behind each that points at readable memory.
+/// Bytes behind an argument: (argument index, bytes).
+type Deref = (usize, Vec<u8>);
+
+fn capture(ctx: usize) -> (i32, Vec<u64>, Vec<Deref>) {
+    use am_memscan::Memory;
+    // SAFETY: the context the interpreter built for this call.
+    let (argv, argc) = unsafe {
+        (
+            (ctx as *const usize).read(),
+            ((ctx + 0x10) as *const i32).read(),
+        )
+    };
+    let n = argc.clamp(0, 16) as usize;
+    let args: Vec<u64> = (0..n)
+        // SAFETY: `argc` slots of 8 bytes at `argv`.
+        .map(|i| unsafe { ((argv + i * 8) as *const u64).read_unaligned() })
+        .collect();
+    let derefs = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| (0x10000..0x7fff_ffff_0000).contains(*a))
+        .filter_map(|(i, a)| {
+            let mut b = vec![0u8; 0x100];
+            am_memscan::SelfProcess
+                .read(*a as usize, &mut b)
+                .then_some((i, b))
+        })
+        .collect();
+    (argc, args, derefs)
 }
 
 static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
@@ -245,34 +285,41 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
             }
         }
     }
-    if RECORD.load(Ordering::Relaxed) && RECORDED.fetch_add(1, Ordering::Relaxed) < KEEP {
-        // SAFETY: the context the interpreter built for this call.
-        let (argv, argc) = unsafe {
-            (
-                (ctx as *const usize).read(),
-                ((ctx + 0x10) as *const i32).read(),
-            )
-        };
-        let n = argc.clamp(0, 16) as usize;
-        let args = (0..n)
-            // SAFETY: `argc` slots of 8 bytes at `argv`.
-            .map(|i| unsafe { ((argv + i * 8) as *const u64).read_unaligned() })
-            .collect();
+    let rva = handler.wrapping_sub(IMAGE.load(Ordering::Acquire));
+    let watched = WATCH.get().is_some_and(|w| w.contains(&rva));
+    if watched || RECORD.load(Ordering::Relaxed) && RECORDED.fetch_add(1, Ordering::Relaxed) < KEEP
+    {
+        let (argc, args, derefs) = capture(ctx);
+        let derefs = if watched { derefs } else { Vec::new() };
         if let Ok(mut c) = CALLS.lock() {
             c.push(Call {
-                handler: handler.wrapping_sub(IMAGE.load(Ordering::Acquire)),
+                handler: rva,
                 argc,
                 args,
+                ret: None,
+                derefs,
             });
         }
     }
     if let Some(skip) = SKIP.get()
-        && skip.contains(&handler.wrapping_sub(IMAGE.load(Ordering::Acquire)))
+        && skip.contains(&rva)
     {
         return;
     }
     // SAFETY: the call the interpreter was about to make.
     unsafe { std::mem::transmute::<usize, extern "C" fn(usize)>(handler)(ctx) };
+    if watched {
+        // SAFETY: the return slot the interpreter gave this call.
+        let ret = unsafe {
+            let r = ((ctx + 8) as *const usize).read();
+            (r != 0).then(|| (r as *const u64).read_unaligned())
+        };
+        if let Ok(mut c) = CALLS.lock()
+            && let Some(last) = c.iter_mut().rev().find(|c| c.handler == rva)
+        {
+            last.ret = ret;
+        }
+    }
     if PENDING.load(Ordering::Acquire) {
         run_jobs();
     }

@@ -98,6 +98,8 @@ pub struct Front {
     history: Vec<Entry>,
     /// Latest answers, by address (`None`: did not answer).
     answers: Vec<(String, Option<Answer>)>,
+    /// Servers found on the local network at the last search.
+    lan: Vec<String>,
     pub screen: Screen,
     popup: Option<(String, String)>,
     requests: VecDeque<Request>,
@@ -113,6 +115,7 @@ impl Default for Front {
             favorites: Vec::new(),
             history: Vec::new(),
             answers: Vec::new(),
+            lan: Vec::new(),
             screen: Screen::Hidden,
             popup: None,
             requests: VecDeque::new(),
@@ -196,7 +199,19 @@ impl Front {
         }
     }
 
-    /// Every address the menu lists: favorites, history, then this PC's.
+    /// The servers a LAN search found (replacing the last search's);
+    /// whether that changed the list.
+    pub fn found_on_lan(&mut self, addrs: Vec<String>) -> bool {
+        if self.lan == addrs {
+            return false;
+        }
+        self.lan = addrs;
+        self.changed = true;
+        true
+    }
+
+    /// Every address the menu lists: favorites, history, this PC's, then
+    /// the ones found on the local network.
     pub fn addresses(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let all = self
@@ -204,6 +219,7 @@ impl Front {
             .iter()
             .chain(self.history.iter().map(|e| &e.addr))
             .chain(std::iter::once(&LOCAL.to_owned()))
+            .chain(self.lan.iter())
             .cloned()
             .collect::<Vec<_>>();
         for a in all {
@@ -352,11 +368,12 @@ impl Front {
                 let seen = self.history.iter().find(|e| e.addr == *addr);
                 let answer = self.answers.iter().find(|(a, _)| a == addr);
                 let mut row = format!(
-                    "{{\"addr\":{},\"favorite\":{},\"last\":{},\"local\":{}",
+                    "{{\"addr\":{},\"favorite\":{},\"last\":{},\"local\":{},\"lan\":{}",
                     json_str(addr),
                     favorite(addr),
                     seen.map_or(0, |e| e.last),
-                    addr == LOCAL
+                    addr == LOCAL,
+                    self.lan.contains(addr)
                 );
                 match answer {
                     Some((_, Some(a))) => row += &format!(
@@ -444,7 +461,6 @@ pub static SERVER_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Asks every listed server how it is, on a thread of its own; answers
 /// land in the menu as they come.
 pub fn refresh() {
-    let addrs = with(|f| f.addresses());
     let _ = std::thread::Builder::new()
         .name("americanm-query".into())
         .spawn(move || {
@@ -455,6 +471,18 @@ pub fn refresh() {
                 return;
             };
             rt.block_on(async {
+                // Servers on the local network first (half a second), so
+                // they are asked along with the rest.
+                let lan = am_net::lan::discover(
+                    &am_net::lan::default_targets(),
+                    std::time::Duration::from_millis(500),
+                )
+                .await;
+                let lan: Vec<String> = lan.iter().map(ToString::to_string).collect();
+                if with(|f| f.found_on_lan(lan.clone())) {
+                    note(format!("LAN search found: {}", lan.join(", ")));
+                }
+                let addrs = with(|f| f.addresses());
                 let mut tasks = Vec::new();
                 for addr in addrs {
                     tasks.push(tokio::spawn(async move {
@@ -539,6 +567,16 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
         note(format!("overlay did not start: {e}"));
         return;
     }
+    // The game's mouse camera needs raw mouse input on the game's window.
+    let raw: Vec<String> = am_nui::raw_input_targets()
+        .iter()
+        .map(|(page, usage, hwnd)| format!("{page:x}/{usage:x} -> {hwnd:#x}"))
+        .collect();
+    note(format!(
+        "raw input: {} (game window {:#x})",
+        raw.join(", "),
+        crate::game_window().unwrap_or(0)
+    ));
     let mut menu_open = false;
     let mut console_open = false;
     let mut console_page = false;
@@ -739,6 +777,28 @@ mod tests {
         assert_eq!(f.next_request(), None);
         // One letter is too short a name.
         assert_eq!(f.name_or("Player"), "Player");
+    }
+
+    #[test]
+    fn lan_servers_are_listed_once_and_marked() {
+        let mut f = Front {
+            changed: false,
+            ..Default::default()
+        };
+        f.found_on_lan(vec!["192.168.1.20:30199".into(), LOCAL.into()]);
+        assert!(f.changed);
+        assert_eq!(f.addresses(), [LOCAL, "192.168.1.20:30199"]);
+        let m = f.message("1");
+        assert!(
+            m.contains(
+                r#""addr":"192.168.1.20:30199","favorite":false,"last":0,"local":false,"lan":true"#
+            ),
+            "{m}"
+        );
+        // The same search again changes nothing.
+        f.changed = false;
+        f.found_on_lan(vec!["192.168.1.20:30199".into(), LOCAL.into()]);
+        assert!(!f.changed);
     }
 
     #[test]

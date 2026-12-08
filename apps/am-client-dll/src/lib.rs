@@ -214,8 +214,11 @@ fn hud_dump(home: PathBuf, base: usize) {
     let mem = am_memscan::SelfProcess;
     let mut names: HashMap<u32, String> = HashMap::new();
     let mut scanned = false;
+    let mut last: HashMap<u32, (u32, u8, u16)> = HashMap::new();
+    let t0 = Instant::now();
+    let mut changes = std::fs::File::create(home.join("logs").join("hud-changes.txt")).ok();
     for round in 0.. {
-        std::thread::sleep(Duration::from_secs(20));
+        std::thread::sleep(Duration::from_secs(2));
         let comps = game_state::hud_components(&mem, base);
         if comps.is_empty() {
             continue;
@@ -256,6 +259,24 @@ fn hud_dump(home: PathBuf, base: usize) {
                     }
                 }
                 at += n;
+            }
+        }
+        // What changed since the last look, timed.
+        if let Some(cf) = changes.as_mut() {
+            for c in &comps {
+                let now = (c.flags, c.state, c.word);
+                if last.insert(c.hash, now) != Some(now) {
+                    let _ = writeln!(
+                        cf,
+                        "{:.0}\t{:08x}\t{}\t{:#x}\t{}\t{}",
+                        t0.elapsed().as_secs_f32(),
+                        c.hash,
+                        names.get(&c.hash).map_or("?", String::as_str),
+                        c.flags,
+                        c.state,
+                        c.word
+                    );
+                }
             }
         }
         let Ok(mut f) = std::fs::File::create(home.join("logs").join("hud.txt")) else {
@@ -438,6 +459,15 @@ fn native_log() {
                 c.argc,
                 args.join(" ")
             );
+            if let Some(r) = c.ret {
+                let _ = writeln!(f, "\t-> {r:x}");
+            }
+            for (i, b) in &c.derefs {
+                for (row, chunk) in b.chunks(16).enumerate() {
+                    let hex: Vec<String> = chunk.iter().map(|x| format!("{x:02x}")).collect();
+                    let _ = writeln!(f, "\t*{i}+{:02x}: {}", row * 16, hex.join(" "));
+                }
+            }
         }
     }
 }
@@ -524,6 +554,22 @@ pub fn run() {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let watch: Vec<usize> = std::env::var("AMERICANM_NATIVE_WATCH")
+                            .map(|s| {
+                                s.split(',')
+                                    .filter_map(|r| {
+                                        let r = r.trim();
+                                        usize::from_str_radix(r.strip_prefix("0x").unwrap_or(r), 16)
+                                            .ok()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let watching = !watch.is_empty();
+                        if watching {
+                            log.line(&format!("native experiment: watching {watch:x?}"));
+                            let _ = natives::WATCH.set(watch);
+                        }
                         if !skip.is_empty() {
                             log.line(&format!(
                                 "native experiment: {} handlers skipped",
@@ -551,7 +597,7 @@ pub fn run() {
                                                 native_experiment(base, &build, &spec, &mut l)
                                             });
                                     }
-                                    if record {
+                                    if record || watching {
                                         log.line("native calls logged to logs/natives.log");
                                         let _ = std::thread::Builder::new()
                                             .name("americanm-natives".into())
