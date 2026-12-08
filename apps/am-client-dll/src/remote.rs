@@ -9,7 +9,11 @@
 //! character arrives over its network) fills a creation block with
 //! 0x9ac2e0(block, &model_index, &matrix), sets its kind fields and calls
 //! 0x3b6a750(block), which returns the character, then puts it in the
-//! world with 0x128ac60(character, 0, 0). The matrix is four rows
+//! world with 0x128ac60(character, 0, 0) and sets it up with
+//! 0x2a6520(character, &out, 2). The kind byte at +8 must be 0x22
+//! ("dressed"): then 0x3b6a750 gives the character the model's default
+//! look and requests its assets; with any other kind it has no look and
+//! is never drawn. The matrix is four rows
 //! of four floats: right, forward, up and the world position. A model
 //! index is the slot of the model's info in the model pool (base at
 //! 0x76d5c98, slot size at 0x76d5ca0, slot-in-use bits at 0x76d5cc0).
@@ -25,6 +29,10 @@ const PED_CREATE: usize = 0x03b6_a750;
 /// What the title's spawn calls next with (character, 0, 0): puts it in the
 /// world (until then it exists but is not drawn).
 const PED_ADD_TO_WORLD: usize = 0x0128_ac60;
+/// What the title's spawn calls after that with (character, &out, 2).
+const PED_SETUP: usize = 0x002a_6520;
+/// Creation kind: a character dressed in its model's default look.
+const KIND_DRESSED: u8 = 0x22;
 const MODEL_POOL: usize = 0x076d_5c98;
 const MODEL_SLOT_SIZE: usize = 0x076d_5ca0;
 const MODEL_SLOT_BITS: usize = 0x076d_5cc0;
@@ -44,6 +52,14 @@ struct State {
     wanted: HashMap<u32, Target>,
     /// Characters we made, per remote player.
     peds: HashMap<u32, usize>,
+    /// Where each character was last put (teleporting every frame keeps a
+    /// character from being drawn, so it moves only when its player did).
+    placed: HashMap<u32, [f32; 3]>,
+    /// Characters whose state is yet to be checked (whether they are drawn),
+    /// with their player and when they were made.
+    fresh: Vec<(u32, usize, std::time::Instant)>,
+    /// Characters made per remote player (one that isn't drawn is made again).
+    tries: HashMap<u32, u32>,
     /// The local player's model index, once found (`NO_MODEL`: not found).
     model: Option<u32>,
     notes: Vec<String>,
@@ -57,6 +73,9 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let s = g.get_or_insert_with(|| State {
         wanted: HashMap::new(),
         peds: HashMap::new(),
+        placed: HashMap::new(),
+        fresh: Vec::new(),
+        tries: HashMap::new(),
         model: None,
         notes: Vec::new(),
     });
@@ -159,9 +178,7 @@ unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
         init(at, &model, &m);
         (at as *mut u16).write(1);
         ((at + 4) as *mut u32).write(7);
-        ((at + 8) as *mut u16).write(6);
-        // As the title's script spawn sets it (0 leaves the character
-        // without a look).
+        ((at + 8) as *mut u8).write(KIND_DRESSED);
         ((at + 0x60) as *mut u8).write(1);
         ((at + 0x64) as *mut u8).write(1);
         ((at + 0x69) as *mut u8).write(1);
@@ -170,25 +187,36 @@ unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
         if ped != 0 {
             let add: extern "C" fn(usize, u32, u32) = std::mem::transmute(image + PED_ADD_TO_WORLD);
             add(ped, 0, 0);
+            #[repr(C, align(16))]
+            struct Out([u8; 16]);
+            let mut out = Out([0; 16]);
+            let setup: extern "C" fn(usize, *mut Out, u32) -> usize =
+                std::mem::transmute(image + PED_SETUP);
+            setup(ped, &mut out, 2);
         }
         ped
     }
 }
 
-/// On the game's main thread, every update once the world runs.
-pub fn tick(teleport: impl Fn(usize, [f32; 3])) {
+/// Characters made for one player before we give up on it being drawn.
+const MAX_TRIES: u32 = 3;
+
+/// On the game's main thread, every update once the world runs. `settled`:
+/// the world around the local player has streamed in (characters made
+/// before that aren't drawn), so new characters may be made.
+pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
     let image = IMAGE.load(Ordering::Acquire);
     if image == 0 {
         return;
     }
     with(|s| {
         // AMERICANM_TEST_PED=1: four stand-in remote players around the local
-        // one (1.5 m north, east, south, west), to see characters with one game.
+        // one (3 m north, east, south, west), to see characters with one game.
         if test_ped()
             && let Some(r) =
                 crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
         {
-            for (i, (dx, dy)) in [(0.0, 1.5), (1.5, 0.0), (0.0, -1.5), (-1.5, 0.0)]
+            for (i, (dx, dy)) in [(0.0, 3.0), (3.0, 0.0), (0.0, -3.0), (-3.0, 0.0)]
                 .into_iter()
                 .enumerate()
             {
@@ -210,7 +238,12 @@ pub fn tick(teleport: impl Fn(usize, [f32; 3])) {
             if local == 0 {
                 return;
             }
-            s.model = Some(model_of(image, local, &mut s.notes));
+            let found = model_of(image, local, &mut s.notes);
+            // AMERICANM_PED_MODEL=<hex>: the model for other players (testing).
+            let over = std::env::var("AMERICANM_PED_MODEL")
+                .ok()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            s.model = Some(over.unwrap_or(found));
         }
         let model = s.model.unwrap_or(NO_MODEL);
         if model == NO_MODEL {
@@ -219,7 +252,21 @@ pub fn tick(teleport: impl Fn(usize, [f32; 3])) {
         let wanted: Vec<(u32, Target)> = s.wanted.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, t) in wanted {
             match s.peds.get(&id) {
-                Some(&ped) => teleport(ped, t.pos),
+                // Stand-ins stay where they were made (AMERICANM_TEST_PED).
+                Some(_) if id > TEST_ID - 4 => {}
+                Some(&ped) => {
+                    let moved = s
+                        .placed
+                        .get(&id)
+                        .is_none_or(|p| (0..3).any(|i| (p[i] - t.pos[i]).abs() > 0.05));
+                    if moved {
+                        teleport(ped, t.pos);
+                        s.placed.insert(id, t.pos);
+                    }
+                }
+                // Not before the world around the player has streamed in,
+                // and not past the tries.
+                None if !settled || s.tries.get(&id).copied().unwrap_or(0) >= MAX_TRIES => {}
                 None => {
                     // SAFETY: main thread, world running (the caller's promise).
                     let ped = unsafe { create(image, model, &t) };
@@ -236,11 +283,39 @@ pub fn tick(teleport: impl Fn(usize, [f32; 3])) {
                     ));
                     if ped != 0 {
                         s.peds.insert(id, ped);
+                        s.placed.insert(id, t.pos);
+                        *s.tries.entry(id).or_insert(0) += 1;
+                        s.fresh.push((id, ped, std::time::Instant::now()));
                     } else {
                         // Don't retry every frame.
                         s.model = Some(NO_MODEL);
                     }
                 }
+            }
+        }
+        // 5 s after it was made, whether a character is drawn (drawn ones have
+        // +0x33 = 1, bit 0x20 at +0x34 and +0x94 = 0x20). One that isn't goes
+        // below the map and is made again, a few times at most.
+        let now = std::time::Instant::now();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut s.fresh)
+            .into_iter()
+            .partition(|(_, _, t)| now.duration_since(*t) > std::time::Duration::from_secs(5));
+        s.fresh = wait;
+        for (id, ped, _) in due {
+            let b = |o: usize| read::<u8>(ped + o).unwrap_or(0);
+            let drawn = b(0x34) & 0x20 != 0;
+            s.notes.push(format!(
+                "character {ped:#x} {}: +31 {:02x} +33 {:02x} +34 {:02x} +94 {:02x}",
+                if drawn { "drawn" } else { "not drawn" },
+                b(0x31),
+                b(0x33),
+                b(0x34),
+                b(0x94),
+            ));
+            if !drawn && s.peds.get(&id) == Some(&ped) {
+                teleport(ped, [0.0, 0.0, -500.0]);
+                s.peds.remove(&id);
+                s.placed.remove(&id);
             }
         }
         // Players who left: their character goes far below the map until
@@ -252,6 +327,8 @@ pub fn tick(teleport: impl Fn(usize, [f32; 3])) {
             .copied()
             .collect();
         for id in gone {
+            s.placed.remove(&id);
+            s.tries.remove(&id);
             if let Some(ped) = s.peds.remove(&id) {
                 teleport(ped, [0.0, 0.0, -500.0]);
                 s.notes.push(format!("player {id} left: character hidden"));

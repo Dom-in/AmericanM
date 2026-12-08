@@ -183,6 +183,8 @@ fn tick() {
         unsafe {
             let image = IMAGE.load(Ordering::Acquire);
             hold_spawn(image, true);
+            *LOAD_ENDED_AT.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now());
             let black: u32 = 0xff00_0000;
             f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(1000, &black, 2, 0);
             f::<extern "C" fn()>(LOAD_REQUEST_END)();
@@ -190,7 +192,7 @@ fn tick() {
     }
     if LOAD_ENDED.load(Ordering::Relaxed) {
         hold_spawn(IMAGE.load(Ordering::Acquire), false);
-        crate::remote::tick(|ped, [x, y, z]| {
+        crate::remote::tick(settled(), |ped, [x, y, z]| {
             let pos = Pos([x, y, z, 0.0]);
             // SAFETY: a character the remote module made, on the main thread.
             unsafe { f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos) };
@@ -274,8 +276,8 @@ pub fn pads_paired() -> usize {
     PAIRED.load(Ordering::Relaxed)
 }
 
-/// Reverse-engineering aid: the function at `AMERICANM_SPY` (an RVA whose
-/// first five bytes are position independent) has its latest caller kept.
+/// Reverse-engineering aid: the function at `AMERICANM_SPY` (an RVA, and how
+/// many of its first bytes are whole, position independent instructions) has its latest caller kept.
 static SPY: std::sync::OnceLock<&'static std::sync::atomic::AtomicUsize> =
     std::sync::OnceLock::new();
 
@@ -361,16 +363,20 @@ pub fn install(image: usize) -> Result<(), String> {
         std::env::var_os("AMERICANM_GAME_SCRIPTS").is_some_and(|v| v == "1"),
         Ordering::Relaxed,
     );
-    if let Some(rva) = std::env::var("AMERICANM_SPY")
-        .ok()
-        .and_then(|s| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-    {
+    // AMERICANM_SPY=<rva>[:<len>]: len (5..16, default 5) bytes of whole
+    // instructions at the entry.
+    if let Some((rva, len)) = std::env::var("AMERICANM_SPY").ok().and_then(|s| {
+        let (r, l) = s.split_once(':').unwrap_or((&s, "5"));
+        Some((
+            usize::from_str_radix(r.trim_start_matches("0x"), 16).ok()?,
+            l.parse::<usize>().ok()?.clamp(5, 16),
+        ))
+    }) {
         // SAFETY: an address of this image the developer chose; its bytes
         // are checked against themselves only, so the choice is theirs.
         unsafe {
-            let mut first = [0u8; 5];
-            std::ptr::copy_nonoverlapping((image + rva) as *const u8, first.as_mut_ptr(), 5);
-            if let Ok(s) = hook::spy_entry(image + rva, first) {
+            let first = std::slice::from_raw_parts((image + rva) as *const u8, len).to_vec();
+            if let Ok(s) = hook::spy_entry(image + rva, &first) {
                 let _ = SPY.set(s);
             }
         }
@@ -444,6 +450,19 @@ static SPAWNS: AtomicUsize = AtomicUsize::new(0);
 /// When the hold last put the player back, and how far away it was (m, f32 bits).
 static LAST_PUT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static LAST_OFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// When we ended the loading screen.
+static LOAD_ENDED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// The world has had time to stream in around the player and the spawn hold
+/// hasn't moved them lately: characters made before that aren't drawn.
+fn settled() -> bool {
+    let since = |m: &std::sync::Mutex<Option<std::time::Instant>>, s: u64| {
+        m.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(s))
+    };
+    LOAD_ENDED.load(Ordering::Relaxed) && since(&LOAD_ENDED_AT, 10) && since(&LAST_PUT, 3)
+}
 
 pub fn set_spawn_slot(slot: usize) {
     SPAWN_SLOT.store(slot, Ordering::Relaxed);
@@ -459,14 +478,14 @@ pub fn spawns() -> (usize, f32) {
 
 fn spawn_point() -> [f32; 3] {
     let [x, y, z] = SPAWN;
-    // The spawn is on a raised surface: players stand on a small ring
-    // around it, not in a line that runs off its edge.
-    let slot = SPAWN_SLOT.load(Ordering::Relaxed);
-    if slot == 0 {
-        return [x, y, z];
-    }
-    let a = (slot % 8) as f32 * std::f32::consts::FRAC_PI_4;
-    [x + 1.5 * a.cos(), y + 1.5 * a.sin(), z]
+    // Along the sidewalk (east-west), 2.5 m apart: 0, +1, -1, +2, -2 steps.
+    let slot = (SPAWN_SLOT.load(Ordering::Relaxed) % 8) as i32;
+    let step = if slot % 2 == 1 {
+        (slot + 1) / 2
+    } else {
+        -(slot / 2)
+    };
+    [x + 2.5 * step as f32, y, z]
 }
 
 /// Puts the local player at the spawn (`start`), then while the hold lasts

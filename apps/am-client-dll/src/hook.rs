@@ -145,8 +145,8 @@ pub unsafe fn redirect_call(site: usize, expected: usize, ours: usize) -> Result
     Ok(())
 }
 
-/// Records the return address of every call to `func`: its first five
-/// bytes, which must be `prologue` and must not depend on where they run
+/// Records the return address of every call to `func`: its first 5 to 16
+/// bytes (whole instructions), which must be `prologue` and must not depend on where they run
 /// (no rip-relative operands, no branches), move to a thunk that stores
 /// `[rsp]` and goes on into `func`. Returns where the latest return address
 /// is kept. A reverse-engineering aid: which code calls a function that
@@ -157,22 +157,27 @@ pub unsafe fn redirect_call(site: usize, expected: usize, ours: usize) -> Result
 /// rax is clobbered on entry (free in the x64 calling convention).
 pub unsafe fn spy_entry(
     func: usize,
-    prologue: [u8; 5],
+    prologue: &[u8],
 ) -> Result<&'static std::sync::atomic::AtomicUsize, Error> {
+    let n = prologue.len();
+    if !(5..=16).contains(&n) {
+        return Err(Error::NotACall);
+    }
     // SAFETY: the caller's promise covers reading the entry.
-    let found = unsafe { std::slice::from_raw_parts(func as *const u8, 5) };
+    let found = unsafe { std::slice::from_raw_parts(func as *const u8, n) };
     if found != prologue {
         return Err(Error::NotACall);
     }
-    let thunk = near_bytes(func, 48)?;
-    let slot = thunk + 32;
-    let mut code = [0u8; 21];
+    let thunk = near_bytes(func, 64)?;
+    let slot = thunk + 48;
+    let mut code = vec![0u8; 16 + n + 5];
     code[..4].copy_from_slice(&[0x48, 0x8b, 0x04, 0x24]); // mov rax, [rsp]
     code[4..7].copy_from_slice(&[0x48, 0x89, 0x05]); // mov [rip+d], rax
     code[7..11].copy_from_slice(&((slot as i64 - (thunk as i64 + 11)) as i32).to_le_bytes());
-    code[11..16].copy_from_slice(&prologue);
-    code[16] = 0xe9; // jmp func+5
-    code[17..21].copy_from_slice(&((func as i64 + 5 - (thunk as i64 + 21)) as i32).to_le_bytes());
+    code[11..11 + n].copy_from_slice(prologue);
+    code[11 + n] = 0xe9; // jmp func+n
+    let end = thunk as i64 + 16 + n as i64;
+    code[12 + n..16 + n].copy_from_slice(&((func as i64 + n as i64 - end) as i32).to_le_bytes());
     let mut entry = [0u8; 5];
     entry[0] = 0xe9;
     entry[1..].copy_from_slice(&((thunk as i64 - (func as i64 + 5)) as i32).to_le_bytes());
@@ -303,8 +308,8 @@ mod tests {
         // SAFETY: writing our own page, then calling the code in it.
         unsafe {
             std::ptr::copy_nonoverlapping(body.as_ptr(), p as *mut u8, body.len());
-            assert!(spy_entry(p, [0x48, 0, 0, 0, 0]).is_err());
-            let seen = spy_entry(p, [0x0f, 0x1f, 0x44, 0x00, 0x00]).unwrap();
+            assert!(spy_entry(p, &[0x48, 0, 0, 0, 0]).is_err());
+            let seen = spy_entry(p, &[0x0f, 0x1f, 0x44, 0x00, 0x00]).unwrap();
             let f: extern "C" fn() -> u32 = std::mem::transmute(p);
             assert_eq!(f(), 42);
             assert_ne!(seen.load(std::sync::atomic::Ordering::Relaxed), 0);
