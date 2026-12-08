@@ -204,6 +204,17 @@ fn tick() {
         if settled() {
             // SAFETY: this build, on the main thread.
             unsafe { crate::world::tick(IMAGE.load(Ordering::Acquire)) };
+            let image = IMAGE.load(Ordering::Acquire);
+            crate::debug::tick(image, spawn_point(), |[x, y, z]| {
+                // SAFETY: this build's global and function, on the main thread.
+                unsafe {
+                    let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
+                    if ped != 0 {
+                        let pos = Pos([x, y, z, 0.0]);
+                        f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                    }
+                }
+            });
         }
         crate::remote::tick(settled(), |ped, [x, y, z]| {
             let pos = Pos([x, y, z, 0.0]);

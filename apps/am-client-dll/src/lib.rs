@@ -29,6 +29,8 @@ use scripts::Effect;
 mod anim;
 #[cfg(windows)]
 pub mod boot;
+#[cfg(windows)]
+mod debug;
 pub mod game_state;
 #[cfg(windows)]
 pub mod hook;
@@ -273,6 +275,9 @@ pub fn run() {
                                     }
                                     for n in world::take_notes() {
                                         notes_log.line(&format!("world: {n}"));
+                                    }
+                                    for n in debug::take_notes() {
+                                        notes_log.line(&format!("debug menu: {n}"));
                                     }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }

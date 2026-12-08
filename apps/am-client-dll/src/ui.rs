@@ -40,6 +40,10 @@ pub fn start(data_dir: std::path::PathBuf) -> Result<(), String> {
             if res == BUILTIN {
                 return builtin(path);
             }
+            if res == crate::debug::RESOURCE {
+                return (path == crate::debug::PAGE)
+                    .then(|| include_bytes!("../ui/debug/index.html").to_vec());
+            }
             let f = RESOURCE_FILES.read().ok()?.clone()?;
             f(res, path)
         });

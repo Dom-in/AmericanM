@@ -75,7 +75,8 @@ fn gait(speed: f32) -> Gait {
 
 /// Makes the character with record `ped` play the game's own walk at
 /// `speed` (m/s), or stand when that's below [`MOVING`]. Returns false
-/// when the character has no object or graph (not set up yet).
+/// when the character has no object or graph (not set up yet) or its
+/// graph lacks one of the locomotion values.
 ///
 /// # Safety
 /// `ped` is a live character record we made, on the game's main thread
@@ -106,13 +107,15 @@ pub unsafe fn walk(ped: usize, speed: f32) -> bool {
         if anim == 0 {
             return false;
         }
+        let mut found = 0;
         for key in LOCOMOTION_KEYS {
             if let Some(slot) = param(anim + GRAPH, key) {
                 ((slot + 8) as *mut u32).write_volatile(g.state);
+                found += 1;
             }
         }
+        found == LOCOMOTION_KEYS.len()
     }
-    true
 }
 
 /// The slot of `key` in a graph's parameter table, if it has one.

@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use am_memscan::Memory;
 
+use crate::debug::StandIns;
+
 const PED_PARAMS_INIT: usize = 0x009a_c2e0;
 const PED_CREATE: usize = 0x03b6_a750;
 /// What the title's spawn calls next with (character, 0, 0): puts it in the
@@ -90,6 +92,20 @@ fn walk_speed(t: &Target, age: f32) -> f32 {
     t.vel[0].hypot(t.vel[1])
 }
 
+/// Per second, the share of the way a shown walk speed moves to the
+/// latest one: states come 20 times a second with noisy speeds (a 1.4 m/s
+/// walk read 1.9), so the gait follows their average, not each one.
+const SPEED_FOLLOW: f32 = 4.0;
+
+/// The walk speed to show this frame, from the one shown (none yet: NaN)
+/// and the latest.
+fn smooth_speed(shown: f32, latest: f32, dt: f32) -> f32 {
+    if !shown.is_finite() {
+        return latest;
+    }
+    shown + (latest - shown) * (dt * SPEED_FOLLOW).clamp(0.0, 1.0)
+}
+
 struct State {
     /// Latest state of every remote player the server listed last.
     wanted: HashMap<u32, Target>,
@@ -99,6 +115,8 @@ struct State {
     /// they are seen drawn (moving one every frame from the start keeps it
     /// from ever being drawn).
     placed: HashMap<u32, [f32; 3]>,
+    /// The walk speed each character was last shown at.
+    speeds: HashMap<u32, f32>,
     /// Characters whose state is yet to be checked (whether they are drawn),
     /// with their player and when they were made.
     fresh: Vec<(u32, usize, std::time::Instant)>,
@@ -111,6 +129,12 @@ struct State {
     last_status: Option<std::time::Instant>,
     /// The local player's model index, once found (`NO_MODEL`: not found).
     model: Option<u32>,
+    /// The debug menu's stand-in choice they were made for.
+    stand_in_key: Option<(StandIns, Option<usize>, u32)>,
+    /// The walking stand-in's circle: centre and start.
+    circle: Option<([f32; 3], std::time::Instant)>,
+    /// The leading stand-in's last sample of the player.
+    lead: Option<Sample>,
     notes: Vec<String>,
 }
 
@@ -123,12 +147,16 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         wanted: HashMap::new(),
         peds: HashMap::new(),
         placed: HashMap::new(),
+        speeds: HashMap::new(),
         fresh: Vec::new(),
         tries: HashMap::new(),
         received: std::time::Instant::now(),
         last_frame: None,
         last_status: None,
         model: None,
+        stand_in_key: None,
+        circle: None,
+        lead: None,
         notes: Vec::new(),
     });
     f(s)
@@ -304,87 +332,9 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         return;
     }
     with(|s| {
-        // AMERICANM_TEST_PED=1: four stand-in remote players around the local
-        // one (3 m north, east, south, west), to see characters with one game.
-        // AMERICANM_TEST_PED=walk: one stand-in walking a 4 m circle 7 m in
-        // front of where the local player first was, at 1.5 m/s.
-        // AMERICANM_TEST_PED=lead: one stand-in 3 m ahead of the local player,
-        // moving as it does (to see the walk from behind a walking player).
-        if let Some(mode) = test_moving()
-            && let Some(r) =
-                crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
-        {
-            let now = std::time::Instant::now();
-            let target = match mode {
-                TestMode::Walk => {
-                    static CENTRE: Mutex<Option<([f32; 3], std::time::Instant)>> = Mutex::new(None);
-                    let (c, t0) = *CENTRE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert_with(|| {
-                            // In front of the player (heading = atan2(-fwd.x, fwd.y)).
-                            let (sh, ch) = r.heading.sin_cos();
-                            ([r.pos[0] - sh * 7.0, r.pos[1] + ch * 7.0, r.pos[2]], now)
-                        });
-                    let (radius, speed) = (4.0f32, 1.5f32);
-                    let a = now.duration_since(t0).as_secs_f32() * speed / radius;
-                    let (sa, ca) = a.sin_cos();
-                    Target {
-                        pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
-                        vel: [-speed * sa, speed * ca, 0.0],
-                        heading: a,
-                    }
-                }
-                TestMode::Lead => {
-                    // The local player's velocity, from its positions 0.1 s+ apart.
-                    static LAST: Mutex<Option<Sample>> = Mutex::new(None);
-                    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-                    let vel = match *last {
-                        Some((p, t, v)) => {
-                            let dt = now.duration_since(t).as_secs_f32();
-                            if dt >= 0.1 {
-                                std::array::from_fn(|i| {
-                                    if i < 2 { (r.pos[i] - p[i]) / dt } else { 0.0 }
-                                })
-                            } else {
-                                v
-                            }
-                        }
-                        None => [0.0; 3],
-                    };
-                    if last.is_none_or(|(_, t, _)| now.duration_since(t).as_secs_f32() >= 0.1) {
-                        *last = Some((r.pos, now, vel));
-                    }
-                    let (sh, ch) = r.heading.sin_cos();
-                    Target {
-                        pos: [r.pos[0] - sh * 3.0, r.pos[1] + ch * 3.0, r.pos[2]],
-                        vel,
-                        heading: r.heading,
-                    }
-                }
-            };
-            s.wanted.insert(TEST_ID, target);
-            s.received = now;
-        }
-        if test_ped()
-            && let Some(r) =
-                crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
-        {
-            for (i, (dx, dy)) in [(0.0, 3.0), (3.0, 0.0), (0.0, -3.0), (-3.0, 0.0)]
-                .into_iter()
-                .enumerate()
-            {
-                let pos = [r.pos[0] + dx, r.pos[1] + dy, r.pos[2]];
-                s.wanted.insert(
-                    TEST_ID - i as u32,
-                    Target {
-                        pos,
-                        vel: [0.0; 3],
-                        heading: r.heading,
-                    },
-                );
-            }
-        }
+        // Stand-ins (the debug menu's, AMERICANM_TEST_PED at the start):
+        // characters shown as other players' would be, with one game.
+        stand_ins(s, image);
         if s.wanted.is_empty() && s.peds.is_empty() {
             return;
         }
@@ -422,11 +372,24 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         if due_status {
             s.last_status = Some(now);
         }
+        let settings = crate::debug::settings();
         let wanted: Vec<(u32, Target)> = s.wanted.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, t) in wanted {
             match s.peds.get(&id) {
-                // Stand-ins stay where they were made (AMERICANM_TEST_PED).
-                Some(_) if test_ped() && id > TEST_ID - 4 => {}
+                // Fixed stand-ins stay where they were made.
+                Some(&ped) if stand_in(id) && settings.stand_ins == StandIns::Around => {
+                    if !s.fresh.iter().any(|(_, p, _)| *p == ped) {
+                        // SAFETY: a character we made, on the main thread.
+                        let speed = gait(&settings, id, 0.0);
+                        let ok = unsafe { crate::anim::walk(ped, speed) };
+                        if due_status {
+                            s.notes.push(format!(
+                                "stand-in {id} in place, gait {speed:.1} m/s{}",
+                                if ok { "" } else { " (not applied)" }
+                            ));
+                        }
+                    }
+                }
                 // Not moved until seen drawn.
                 Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
                 Some(&ped) => {
@@ -455,7 +418,11 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     // The game's own walk at the player's speed (standing once
                     // its states stop coming).
                     // SAFETY: as above.
-                    unsafe { crate::anim::walk(ped, walk_speed(&t, age)) };
+                    let shown = s.speeds.get(&id).copied().unwrap_or(f32::NAN);
+                    let speed = smooth_speed(shown, walk_speed(&t, age), dt);
+                    s.speeds.insert(id, speed);
+                    // SAFETY: as above.
+                    unsafe { crate::anim::walk(ped, gait(&settings, id, speed)) };
                 }
                 // Not before the world around the player has streamed in,
                 // not out of it, and not past the tries.
@@ -464,6 +431,10 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     || s.tries.get(&id).copied().unwrap_or(0) >= MAX_TRIES => {}
                 None => {
                     // SAFETY: main thread, world running (the caller's promise).
+                    let model = match settings.model.and_then(|m| settings.models.get(m)) {
+                        Some(&m) if stand_in(id) => m,
+                        _ => model,
+                    };
                     let ped = unsafe { create(image, model, &t) };
                     s.notes.push(format!(
                         "player {id}: character {} at ({:.1}, {:.1}, {:.1})",
@@ -511,6 +482,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 teleport(ped, [0.0, 0.0, -500.0]);
                 s.peds.remove(&id);
                 s.placed.remove(&id);
+                s.speeds.remove(&id);
             }
         }
         // Players who left: their character goes far below the map until
@@ -523,6 +495,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             .collect();
         for id in gone {
             s.placed.remove(&id);
+            s.speeds.remove(&id);
             s.tries.remove(&id);
             if let Some(ped) = s.peds.remove(&id) {
                 teleport(ped, [0.0, 0.0, -500.0]);
@@ -538,24 +511,148 @@ const TEST_ID: u32 = u32::MAX;
 /// A position, when it was read, and the velocity worked out then.
 type Sample = ([f32; 3], std::time::Instant, [f32; 3]);
 
-#[derive(Clone, Copy)]
-enum TestMode {
-    Walk,
-    Lead,
+/// Stand-in ids: the four highest (no server gives these out).
+fn stand_in(id: u32) -> bool {
+    id > TEST_ID - 4
 }
 
-/// The moving stand-in asked for (AMERICANM_TEST_PED=walk or lead), if any.
-fn test_moving() -> Option<TestMode> {
-    match std::env::var("AMERICANM_TEST_PED").as_deref() {
-        Ok("walk") => Some(TestMode::Walk),
-        Ok("lead") => Some(TestMode::Lead),
-        _ => None,
+/// The speed a character's walk plays at: its own, or for a stand-in the
+/// one the debug menu fixed.
+fn gait(settings: &crate::debug::Settings, id: u32, own: f32) -> f32 {
+    match settings.gait {
+        crate::debug::Gait::Fixed(v) if stand_in(id) => v,
+        _ => own,
     }
 }
 
-fn test_ped() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AMERICANM_TEST_PED").is_some_and(|v| v == "1"))
+/// Puts the stand-ins the debug menu asks for in the wanted list. When
+/// that choice (kind, model, or a remake) changes, the old ones are taken
+/// out first, so they are hidden and made again.
+fn stand_ins(s: &mut State, image: usize) {
+    let settings = crate::debug::settings();
+    let key = (settings.stand_ins, settings.model, settings.remake);
+    if s.stand_in_key != Some(key) {
+        s.stand_in_key = Some(key);
+        s.circle = None;
+        s.wanted.retain(|id, _| !stand_in(*id));
+        s.tries.retain(|id, _| !stand_in(*id));
+        // Hidden below the map by `tick` as players who left.
+        return;
+    }
+    let Some(r) = crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+    else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    match settings.stand_ins {
+        StandIns::Off => {}
+        StandIns::Around => {
+            // 3 m north, east, south and west, where the player was when they
+            // were made (they stay there).
+            for (i, (dx, dy)) in [(0.0, 3.0), (3.0, 0.0), (0.0, -3.0), (-3.0, 0.0)]
+                .into_iter()
+                .enumerate()
+            {
+                s.wanted.entry(TEST_ID - i as u32).or_insert(Target {
+                    pos: [r.pos[0] + dx, r.pos[1] + dy, r.pos[2]],
+                    vel: [0.0; 3],
+                    heading: r.heading,
+                });
+            }
+            s.received = now;
+        }
+        StandIns::Circle => {
+            // A 4 m circle 7 m in front of where the player was, at 1.5 m/s.
+            let (c, t0) = *s.circle.get_or_insert_with(|| {
+                // In front of the player (heading = atan2(-fwd.x, fwd.y)).
+                let (sh, ch) = r.heading.sin_cos();
+                ([r.pos[0] - sh * 7.0, r.pos[1] + ch * 7.0, r.pos[2]], now)
+            });
+            let (radius, speed) = (4.0f32, 1.5f32);
+            let a = now.duration_since(t0).as_secs_f32() * speed / radius;
+            let (sa, ca) = a.sin_cos();
+            s.wanted.insert(
+                TEST_ID,
+                Target {
+                    pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
+                    vel: [-speed * sa, speed * ca, 0.0],
+                    heading: a,
+                },
+            );
+            s.received = now;
+        }
+        StandIns::Lead => {
+            // 3 m ahead of the player, at its velocity (from its positions
+            // 0.1 s or more apart).
+            let vel = match s.lead {
+                Some((p, t, v)) => {
+                    let dt = now.duration_since(t).as_secs_f32();
+                    if dt >= 0.1 {
+                        std::array::from_fn(|i| if i < 2 { (r.pos[i] - p[i]) / dt } else { 0.0 })
+                    } else {
+                        v
+                    }
+                }
+                None => [0.0; 3],
+            };
+            if s.lead
+                .is_none_or(|(_, t, _)| now.duration_since(t).as_secs_f32() >= 0.1)
+            {
+                s.lead = Some((r.pos, now, vel));
+            }
+            let (sh, ch) = r.heading.sin_cos();
+            s.wanted.insert(
+                TEST_ID,
+                Target {
+                    pos: [r.pos[0] - sh * 3.0, r.pos[1] + ch * 3.0, r.pos[2]],
+                    vel,
+                    heading: r.heading,
+                },
+            );
+            s.received = now;
+        }
+    }
+}
+
+/// Character models in memory that stand-ins can use: the pool's models
+/// of the same kind as other players' (same model class), by index.
+pub fn character_models() -> Vec<u32> {
+    let image = IMAGE.load(Ordering::Acquire);
+    if image == 0 {
+        return Vec::new();
+    }
+    with(|s| {
+        let base = match s.model {
+            Some(m) if m != NO_MODEL => m,
+            _ => {
+                let local = read::<usize>(image + crate::boot::LOCAL_PLAYER).unwrap_or(0);
+                if local == 0 {
+                    return Vec::new();
+                }
+                remote_model(image, local, &mut s.notes)
+            }
+        };
+        let all = models(image, &mut s.notes);
+        let Some(class) = all
+            .iter()
+            .find(|(i, _)| *i == base)
+            .and_then(|(_, info)| read::<usize>(*info))
+        else {
+            return Vec::new();
+        };
+        all.into_iter()
+            .filter(|(_, info)| read::<usize>(*info) == Some(class))
+            .map(|(i, _)| i)
+            .collect()
+    })
+}
+
+/// A line for the debug menu: characters shown, and how many are stand-ins.
+pub fn summary() -> String {
+    with(|s| {
+        let stand = s.peds.keys().filter(|id| stand_in(**id)).count();
+        format!("{} characters shown ({stand} stand-ins)", s.peds.len())
+    })
 }
 
 #[cfg(test)]
@@ -581,6 +678,22 @@ mod tests {
             vel,
             heading: 0.0,
         }
+    }
+
+    #[test]
+    fn walk_speed_follows_the_average() {
+        assert_eq!(smooth_speed(f32::NAN, 1.4, 0.016), 1.4);
+        // Speeds jumping between 1.0 and 1.9 show near their mean.
+        let mut v = 1.4;
+        for i in 0..200 {
+            v = smooth_speed(v, if i % 2 == 0 { 1.0 } else { 1.9 }, 1.0 / 60.0);
+            assert!((1.2..1.7).contains(&v), "{v}");
+        }
+        // A stop is reached within a second.
+        for _ in 0..60 {
+            v = smooth_speed(v, 0.0, 1.0 / 60.0);
+        }
+        assert!(v < crate::anim::MOVING, "{v}");
     }
 
     #[test]

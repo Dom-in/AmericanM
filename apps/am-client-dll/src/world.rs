@@ -88,6 +88,82 @@ pub fn set(world: WorldState) {
     }
 }
 
+/// The game clock's six fields now.
+///
+/// # Safety
+/// `image` is the mapped title of build b99f876b.
+unsafe fn read_clock(image: usize) -> [u32; 6] {
+    let clock = (image + CLOCK) as *const u32;
+    // SAFETY: the caller's promise; six u32 at CLOCK.
+    std::array::from_fn(|i| unsafe { clock.add(i).read_volatile() })
+}
+
+/// This game's hour and minute (the debug menu's).
+///
+/// # Safety
+/// As for [`read_clock`].
+pub unsafe fn local_hour(image: usize) -> Option<(u32, u32)> {
+    // SAFETY: the caller's promise.
+    let f = unsafe { read_clock(image) };
+    (f[3] < 24 && f[4] < 60).then_some((f[3], f[4]))
+}
+
+/// Moves this game's clock by `secs` (the debug menu's): the shared world
+/// if there is one (until the server's next state puts it right), else
+/// the game clock itself. Main thread.
+///
+/// # Safety
+/// As for [`read_clock`].
+pub unsafe fn shift_local(image: usize, secs: i64) {
+    if let Ok(mut g) = STATE.lock()
+        && let Some(s) = g.as_mut()
+    {
+        s.world.time = s.world.time_after(s.at.elapsed()) + secs;
+        s.at = Instant::now();
+        s.clock_set = false;
+        return;
+    }
+    // SAFETY: the caller's promise.
+    unsafe {
+        let Some(t) = clock_time(read_clock(image)) else {
+            return;
+        };
+        let clock = (image + CLOCK) as *mut u32;
+        for (i, v) in clock_fields(t + secs).into_iter().enumerate() {
+            clock.add(i).write_volatile(v);
+        }
+    }
+}
+
+/// Makes `name` this game's weather (the debug menu's), as
+/// [`shift_local`] does the clock. Main thread.
+///
+/// # Safety
+/// As for [`read_clock`].
+pub unsafe fn weather_local(image: usize, name: &str) {
+    if let Ok(mut g) = STATE.lock()
+        && let Some(s) = g.as_mut()
+    {
+        s.world.weather = name.into();
+        s.weather = None;
+        return;
+    }
+    // SAFETY: the caller's promise; as `apply` looks the type up.
+    unsafe {
+        let count = ((image + WEATHER_COUNT) as *const u32).read_volatile() as usize;
+        let table = ((image + WEATHER_TYPES) as *const usize).read_volatile();
+        if table == 0 || count > 4096 {
+            return;
+        }
+        let hash = joaat(name);
+        if let Some(i) = (0..count)
+            .find(|i| ((table + i * WEATHER_STRIDE) as *const u32).read_volatile() == hash)
+        {
+            crate::boot::call::<extern "C" fn(u32, u32)>(SET_WEATHER)(i as u32, 0);
+        }
+    }
+}
+
 /// The lower-case joaat hash the game names weather types with.
 pub fn joaat(name: &str) -> u32 {
     let mut h: u32 = 0;
