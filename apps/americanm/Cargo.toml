@@ -1,0 +1,28 @@
+[package]
+name = "americanm"
+description = "AmericanM launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "americanm"
+path = "src/main.rs"
+
+[dependencies]
+am-shared.workspace = true
+am-game.workspace = true
+am-gpu.workspace = true
+am-translation.workspace = true
+am-updater.workspace = true
+am-protocol.workspace = true
+am-net.workspace = true
+am-client-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

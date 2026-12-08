@@ -207,7 +207,7 @@ async fn players_events_commands_resources_and_state() {
     )
     .await;
     wait_for(&mut a, |m| matches!(m, ServerMsg::PlayerLeft { .. })).await;
-    a.close("done");
+    a.close("done").await;
     h.shutdown();
 }
 

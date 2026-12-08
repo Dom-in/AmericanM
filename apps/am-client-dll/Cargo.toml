@@ -1,0 +1,29 @@
+[package]
+name = "am-client-dll"
+description = "AmericanM in-game client, loaded into larp through its mods folder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "americanm_client"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+am-client-core.workspace = true
+am-game.workspace = true
+am-net.workspace = true
+am-protocol.workspace = true
+am-shared.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemServices"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+am-server = { path = "../am-server" }
+
+[lints]
+workspace = true

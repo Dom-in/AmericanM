@@ -7,9 +7,12 @@ use std::collections::HashMap;
 
 use am_protocol::PlayerId;
 
+/// Players in one cell, with their positions.
+type Cell = Vec<(PlayerId, [f32; 3])>;
+
 pub struct Grid {
     cell: f32,
-    cells: HashMap<(i32, i32), Vec<(PlayerId, [f32; 3])>>,
+    cells: HashMap<(i32, i32), Cell>,
 }
 
 impl Grid {

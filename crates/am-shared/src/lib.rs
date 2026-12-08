@@ -75,6 +75,12 @@ impl Paths {
     pub fn layer_data(&self, layer_id: &str) -> PathBuf {
         self.root.join("layer-data").join(layer_id).join("data")
     }
+    /// Multiplayer sessions' game data (`LARP_DATA_DIR`): starts empty and
+    /// is never the player's single-player data, so a session cannot load,
+    /// show or overwrite their saves.
+    pub fn sandbox_data(&self, layer_id: &str) -> PathBuf {
+        self.root.join("layer-data").join(layer_id).join("sandbox")
+    }
     pub fn layer_cache(&self, layer_id: &str) -> PathBuf {
         self.root.join("layer-data").join(layer_id).join("cache")
     }

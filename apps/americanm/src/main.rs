@@ -1,0 +1,702 @@
+//! The AmericanM launcher, command-line edition. Every launcher function
+//! lives here first; the graphical launcher (roadmap M3) calls the same
+//! code. `americanm --help` lists everything.
+
+use std::io::BufRead;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+
+use am_shared::{Config, ConsoleProfile, LayerChoice, Paths, UpdateChannel};
+use am_translation::{LaunchPlan, LayerId, Manager};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+const DEFAULT_PORT: u16 = 30120;
+const CLIENT_DLL: &str = "americanm_client.dll";
+
+#[derive(Parser)]
+#[command(version, about = "AmericanM launcher")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Find the game, the graphics card, and what to run on it.
+    Detect {
+        /// Game folder to inspect instead of the configured one.
+        game_dir: Option<PathBuf>,
+    },
+    /// Change settings.
+    Config {
+        #[command(subcommand)]
+        what: ConfigCmd,
+    },
+    /// Translation layers: versions, updates, install, rollback.
+    Layer {
+        #[command(subcommand)]
+        what: LayerCmd,
+    },
+    /// Start the game through the selected layer.
+    Launch {
+        /// Join this server once the game is up (host[:port]).
+        #[arg(long)]
+        connect: Option<String>,
+        /// Print what would run without starting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Plain single player with your own saves and no AmericanM client.
+        /// Without it, the game starts as a sandbox session with an empty
+        /// data folder of its own.
+        #[arg(long, conflicts_with = "connect")]
+        single_player: bool,
+    },
+    /// Server browser: favourites, recent servers, queries.
+    Servers {
+        #[command(subcommand)]
+        what: ServersCmd,
+    },
+    /// Join a server without the game (for testing servers and scripts):
+    /// chat with stdin lines, `/command` for commands.
+    Connect { address: String },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    Show,
+    GameDir {
+        dir: PathBuf,
+    },
+    /// auto (follow the GPU), amd or nvidia.
+    Layer {
+        choice: String,
+    },
+    /// validated (default) or latest.
+    Channel {
+        channel: String,
+    },
+    /// auto, series-x or series-s.
+    Console {
+        console: String,
+    },
+    Name {
+        name: String,
+    },
+    /// Use a larp.exe you built or unpacked yourself (`--clear` to stop).
+    CustomLarp {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LayerCmd {
+    /// Installed and available versions of both layers, and upstream heads.
+    Status {
+        #[arg(long)]
+        pre: bool,
+    },
+    /// Install a release (default: what the update channel offers).
+    Install {
+        #[arg(long)]
+        layer: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        pre: bool,
+    },
+    /// Go back to the previously used version.
+    Rollback {
+        #[arg(long)]
+        layer: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServersCmd {
+    /// Favourites and recent servers, queried now.
+    List,
+    Query {
+        address: String,
+    },
+    Add {
+        address: String,
+    },
+    Remove {
+        address: String,
+    },
+}
+
+struct Ctx {
+    paths: Paths,
+    cfg: Config,
+}
+
+impl Ctx {
+    fn load() -> Result<Self> {
+        let paths = Paths::discover()?;
+        let cfg = Config::load(&paths.config_file())?;
+        Ok(Self { paths, cfg })
+    }
+    fn save(&self) -> Result<()> {
+        Ok(self.cfg.save(&self.paths.config_file())?)
+    }
+    fn game(&self, dir: Option<&Path>) -> Result<am_game::GameInstall> {
+        let dir = match dir
+            .map(Path::to_owned)
+            .or_else(|| self.cfg.game_dir.clone())
+        {
+            Some(d) => d,
+            None => am_game::candidate_dirs()
+                .into_iter()
+                .next()
+                .context("no game folder configured: `americanm config game-dir <folder>`")?,
+        };
+        Ok(am_game::GameInstall::inspect(
+            &dir,
+            Some(&self.paths.root.join("exe-hash.toml")),
+        )?)
+    }
+    fn layer(
+        &self,
+        explicit: Option<&str>,
+        rec: Option<&am_gpu::Recommendation>,
+    ) -> Result<LayerId> {
+        if let Some(s) = explicit {
+            return LayerId::parse(s).with_context(|| format!("unknown layer {s}: amd or nvidia"));
+        }
+        am_translation::resolve(self.cfg.layer, rec)
+            .context("no layer selected and none recommended for this GPU: `americanm config layer amd|nvidia`")
+    }
+}
+
+fn gpu() -> (Vec<am_gpu::AdapterInfo>, Option<am_gpu::Recommendation>) {
+    let list = am_gpu::enumerate().unwrap_or_default();
+    let rec = am_gpu::recommend(&list);
+    (list, rec)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut ctx = Ctx::load()?;
+    match cli.cmd {
+        Cmd::Detect { game_dir } => detect(&ctx, game_dir.as_deref()),
+        Cmd::Config { what } => config(&mut ctx, what),
+        Cmd::Layer { what } => layer(&ctx, what),
+        Cmd::Launch {
+            connect,
+            dry_run,
+            single_player,
+        } => launch(&mut ctx, connect, dry_run, single_player),
+        Cmd::Servers { what } => servers(&mut ctx, what),
+        Cmd::Connect { address } => connect(&mut ctx, &address),
+    }
+}
+
+fn detect(ctx: &Ctx, dir: Option<&Path>) -> Result<()> {
+    match ctx.game(dir) {
+        Ok(g) => {
+            println!(
+                "Game       {} {} ({})",
+                g.config.display_name,
+                g.config.package_version,
+                g.dir.display()
+            );
+            match g.build {
+                Some(b) => println!("Build      {} (known)", b.label),
+                None => println!("Build      unknown {}", &g.exe_blake3[..16]),
+            }
+            for i in &g.issues {
+                println!("  ! {i}");
+            }
+        }
+        Err(e) => println!("Game       not found: {e}"),
+    }
+    let (list, rec) = gpu();
+    for (i, a) in list.iter().enumerate() {
+        let caps = a.caps.map_or("no D3D12 device".to_owned(), |c| {
+            format!(
+                "mesh tier {}, raytracing {}, SM {}.{}",
+                c.mesh_shader_tier,
+                c.raytracing_tier,
+                c.shader_model >> 4,
+                c.shader_model & 0xf
+            )
+        });
+        println!(
+            "GPU {i}      {} | {:.1} GB | driver {} | {caps}{}",
+            a.name,
+            a.vram_gib(),
+            a.driver_version.as_deref().unwrap_or("?"),
+            if a.software { " | software" } else { "" }
+        );
+    }
+    match &rec {
+        Some(r) => {
+            println!(
+                "Suggested  {} on GPU {} as {:?}{}",
+                r.layer.map_or("none".into(), |l| format!("{l:?} layer")),
+                r.adapter,
+                r.console,
+                if r.supported { "" } else { " (UNSUPPORTED)" }
+            );
+            for n in &r.notes {
+                println!("  ! {n}");
+            }
+        }
+        None => println!("Suggested  nothing: no hardware graphics adapter found"),
+    }
+    match am_translation::resolve(ctx.cfg.layer, rec.as_ref()) {
+        Some(l) => {
+            let how = if ctx.cfg.layer == LayerChoice::Auto {
+                "automatic"
+            } else {
+                "chosen by you"
+            };
+            println!("Selected   {} ({how})", l.spec().name);
+            if let Some(a) = rec.as_ref().and_then(|r| list.get(r.adapter)) {
+                for n in am_translation::compatibility_notes(l, a) {
+                    println!("  ! {n}");
+                }
+            }
+        }
+        None => println!("Selected   none"),
+    }
+    Ok(())
+}
+
+fn config(ctx: &mut Ctx, what: ConfigCmd) -> Result<()> {
+    match what {
+        ConfigCmd::Show => {
+            println!("{}", ctx.paths.config_file().display());
+            print!("{}", toml_show(&ctx.cfg));
+            return Ok(());
+        }
+        ConfigCmd::GameDir { dir } => {
+            let g =
+                am_game::GameInstall::inspect(&dir, Some(&ctx.paths.root.join("exe-hash.toml")))?;
+            println!("{} {}", g.config.display_name, g.config.package_version);
+            ctx.cfg.game_dir = Some(dir);
+        }
+        ConfigCmd::Layer { choice } => {
+            ctx.cfg.layer = match choice.to_ascii_lowercase().as_str() {
+                "auto" => LayerChoice::Auto,
+                s => match LayerId::parse(s) {
+                    Some(LayerId::Amd) => LayerChoice::Amd,
+                    Some(LayerId::Nvidia) => LayerChoice::Nvidia,
+                    None => bail!("auto, amd or nvidia"),
+                },
+            }
+        }
+        ConfigCmd::Channel { channel } => {
+            ctx.cfg.update_channel = match channel.as_str() {
+                "validated" => UpdateChannel::Validated,
+                "latest" => UpdateChannel::Latest,
+                _ => bail!("validated or latest"),
+            }
+        }
+        ConfigCmd::Console { console } => {
+            ctx.cfg.console = match console.as_str() {
+                "auto" => ConsoleProfile::Auto,
+                "series-x" => ConsoleProfile::SeriesX,
+                "series-s" => ConsoleProfile::SeriesS,
+                _ => bail!("auto, series-x or series-s"),
+            }
+        }
+        ConfigCmd::Name { name } => {
+            am_protocol::valid_name(&name)?;
+            ctx.cfg.player_name = Some(name);
+        }
+        ConfigCmd::CustomLarp { path, clear } => {
+            if clear {
+                ctx.cfg.custom_layer_exe = None;
+            } else {
+                let p = path.context("give the path to larp.exe, or --clear")?;
+                anyhow::ensure!(p.is_file(), "{} does not exist", p.display());
+                ctx.cfg.custom_layer_exe = Some(p);
+            }
+        }
+    }
+    ctx.save()?;
+    println!("saved");
+    Ok(())
+}
+
+fn toml_show(cfg: &Config) -> String {
+    format!(
+        "game_dir = {:?}\nlayer = {:?}\nupdate_channel = {:?}\nconsole = {:?}\nplayer_name = {:?}\ncustom_layer_exe = {:?}\nfavourites = {:?}\n",
+        cfg.game_dir,
+        cfg.layer,
+        cfg.update_channel,
+        cfg.console,
+        cfg.player_name,
+        cfg.custom_layer_exe,
+        cfg.favourites
+    )
+}
+
+fn layer(ctx: &Ctx, what: LayerCmd) -> Result<()> {
+    let m = Manager::new(ctx.paths.clone());
+    match what {
+        LayerCmd::Status { pre } => {
+            for id in LayerId::ALL {
+                let spec = id.spec();
+                println!("{} — {}", spec.name, spec.upstream_url());
+                let releases = am_updater::github::releases(spec.owner, spec.repo, 30)?;
+                let s = m.update_status(id, &releases, ctx.cfg.update_channel, pre)?;
+                println!(
+                    "  installed        {}",
+                    s.installed.as_deref().unwrap_or("-")
+                );
+                let show = |r: &Option<am_translation::ReleaseInfo>| {
+                    r.as_ref().map_or("-".to_owned(), |r| {
+                        format!(
+                            "{} ({}, {:.0} MB{}{})",
+                            r.tag,
+                            r.published_at.as_deref().unwrap_or("?"),
+                            r.size as f64 / 1e6,
+                            if r.prerelease { ", pre-release" } else { "" },
+                            if r.validated {
+                                ", validated"
+                            } else {
+                                ", untested by AmericanM"
+                            }
+                        )
+                    })
+                };
+                println!("  newest           {}", show(&s.newest));
+                println!("  newest validated {}", show(&s.newest_validated));
+                println!("  update offered   {}", show(&s.offer));
+                if let Ok(c) = am_updater::github::head_commit(spec.owner, spec.repo, spec.branch) {
+                    println!(
+                        "  upstream head    {} {} {}",
+                        &c.sha[..7],
+                        c.date,
+                        c.summary
+                    );
+                }
+            }
+            if let Some(p) = &ctx.cfg.custom_layer_exe {
+                println!("custom larp.exe in use: {}", p.display());
+            }
+        }
+        LayerCmd::Install { layer, tag, pre } => {
+            let (_, rec) = gpu();
+            let id = ctx.layer(layer.as_deref(), rec.as_ref())?;
+            let spec = id.spec();
+            let releases = am_updater::github::releases(spec.owner, spec.repo, 30)?;
+            let release = match &tag {
+                Some(t) => releases
+                    .iter()
+                    .find(|r| &r.tag_name == t)
+                    .with_context(|| format!("{t} not found upstream"))?,
+                None => {
+                    let s = m.update_status(id, &releases, ctx.cfg.update_channel, pre)?;
+                    let offer = s.offer.context(match ctx.cfg.update_channel {
+                        UpdateChannel::Validated => {
+                            "nothing to install on the validated channel (no newer validated release); \
+                             pick a release with --tag, or `americanm config channel latest`"
+                        }
+                        UpdateChannel::Latest => "already up to date",
+                    })?;
+                    releases.iter().find(|r| r.tag_name == offer.tag).unwrap()
+                }
+            };
+            let asset = spec
+                .pick_asset(release)
+                .context("release has no Windows package")?;
+            if !am_translation::is_validated(id, &release.tag_name, asset.sha256()) {
+                println!(
+                    "note: {} has not been validated by AmericanM; your previous version stays installed for `layer rollback`.",
+                    release.tag_name
+                );
+            }
+            println!(
+                "downloading {} ({:.0} MB)",
+                asset.name,
+                asset.size as f64 / 1e6
+            );
+            let total = asset.size.max(1);
+            let mut last = 0;
+            let inst = m.install(id, release, |done| {
+                let pct = done * 100 / total;
+                if pct >= last + 10 {
+                    last = pct;
+                    eprint!("{pct}% ");
+                }
+            })?;
+            eprintln!();
+            println!("installed {} at {}", release.tag_name, inst.root.display());
+        }
+        LayerCmd::Rollback { layer } => {
+            let (_, rec) = gpu();
+            let id = ctx.layer(layer.as_deref(), rec.as_ref())?;
+            println!("now using {}", m.rollback(id)?);
+        }
+    }
+    Ok(())
+}
+
+fn launch(
+    ctx: &mut Ctx,
+    connect: Option<String>,
+    dry_run: bool,
+    single_player: bool,
+) -> Result<()> {
+    let game = ctx.game(None)?;
+    let (_, rec) = gpu();
+    let id = ctx.layer(None, rec.as_ref())?;
+    let m = Manager::new(ctx.paths.clone());
+    let inst = match &ctx.cfg.custom_layer_exe {
+        Some(p) => Manager::custom(id, p)?,
+        None => m.installed(id)?.with_context(|| {
+            format!(
+                "{} is not installed: `americanm layer install`",
+                id.spec().name
+            )
+        })?,
+    };
+    let console = am_translation::console_for(ctx.cfg.console, rec.as_ref());
+
+    let mode = if single_player {
+        am_translation::Mode::SinglePlayer
+    } else {
+        am_translation::Mode::Multiplayer
+    };
+    let mut session = Vec::new();
+    if !single_player {
+        session.push(("AMERICANM_SESSION".to_owned(), "1".to_owned()));
+        session.push((
+            "AMERICANM_HOME".to_owned(),
+            ctx.paths.root.display().to_string(),
+        ));
+        session.push(("AMERICANM_GAME_BUILD".to_owned(), game.exe_blake3.clone()));
+    }
+    if let Some(addr) = &connect {
+        let sa = resolve(addr)?;
+        session.push(("AMERICANM_SERVER".into(), sa.to_string()));
+        if let Some(n) = &ctx.cfg.player_name {
+            session.push(("AMERICANM_NAME".into(), n.clone()));
+        }
+        ctx.cfg.note_recent(addr);
+        ctx.save()?;
+    }
+    let plan = LaunchPlan::new(&inst, &ctx.paths, &game.executable, console, mode, session);
+
+    // The in-game client ships beside this launcher.
+    let dll = std::env::current_exe()?.with_file_name(CLIENT_DLL);
+    let mods = inst.mods_dir();
+    println!(
+        "layer     {} {}",
+        id.spec().name,
+        inst.version
+            .as_ref()
+            .map_or("(custom build)", |v| v.tag.as_str())
+    );
+    println!("program   {}", plan.program.display());
+    println!("args      {}", plan.args.join(" "));
+    println!("mode      {mode:?}");
+    for (k, v) in &plan.env {
+        println!("env       {k}={v}");
+    }
+    for (k, v) in &plan.defaults {
+        println!("env       {k}={v} (unless already set)");
+    }
+    println!("client    {} -> {}", dll.display(), mods.display());
+    if dry_run {
+        return Ok(());
+    }
+    if single_player {
+        // The client in a shared mods folder stays inert without
+        // AMERICANM_SESSION, so nothing needs removing.
+    } else if dll.is_file() {
+        std::fs::create_dir_all(&mods)?;
+        std::fs::copy(&dll, mods.join(CLIENT_DLL))
+            .with_context(|| format!("copying the client into {}", mods.display()))?;
+    } else {
+        println!(
+            "warning: {CLIENT_DLL} not found beside the launcher; starting without the AmericanM client"
+        );
+    }
+    let mut child = plan.spawn()?;
+    println!("started (pid {}); waiting for the game to exit", child.id());
+    let status = child.wait()?;
+    println!("game exited: {status}");
+    Ok(())
+}
+
+fn resolve(addr: &str) -> Result<SocketAddr> {
+    let with_port = if addr
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+    {
+        addr.to_owned()
+    } else {
+        format!("{addr}:{DEFAULT_PORT}")
+    };
+    with_port
+        .to_socket_addrs()?
+        .next()
+        .with_context(|| format!("cannot resolve {addr}"))
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+fn servers(ctx: &mut Ctx, what: ServersCmd) -> Result<()> {
+    match what {
+        ServersCmd::Add { address } => {
+            resolve(&address)?;
+            if !ctx.cfg.favourites.contains(&address) {
+                ctx.cfg.favourites.push(address);
+            }
+            ctx.save()?;
+        }
+        ServersCmd::Remove { address } => {
+            ctx.cfg.favourites.retain(|a| a != &address);
+            ctx.save()?;
+        }
+        ServersCmd::Query { address } => list_servers(ctx, &[address])?,
+        ServersCmd::List => {
+            let mut all = ctx.cfg.favourites.clone();
+            all.extend(
+                ctx.cfg
+                    .recent
+                    .iter()
+                    .filter(|a| !ctx.cfg.favourites.contains(a))
+                    .cloned(),
+            );
+            if all.is_empty() {
+                println!("no favourite or recent servers: `americanm servers add <host[:port]>`");
+            }
+            list_servers(ctx, &all)?;
+        }
+    }
+    Ok(())
+}
+
+fn list_servers(ctx: &Ctx, addrs: &[String]) -> Result<()> {
+    let known = am_net::known::KnownServers::load(&ctx.paths.known_servers_file())?;
+    let rt = runtime()?;
+    rt.block_on(async {
+        let mut tasks = Vec::new();
+        for a in addrs {
+            let pin = known.get(a);
+            let a = a.clone();
+            tasks.push(tokio::spawn(async move {
+                let r = match resolve(&a) {
+                    Ok(sa) => am_client_core::query(sa, pin)
+                        .await
+                        .map_err(anyhow::Error::from),
+                    Err(e) => Err(e),
+                };
+                (a, r)
+            }));
+        }
+        for t in tasks {
+            let (a, r) = t.await?;
+            let fav = if ctx.cfg.favourites.contains(&a) {
+                "*"
+            } else {
+                " "
+            };
+            match r {
+                Ok((i, _, rtt)) => println!(
+                    "{fav} {a:<28} {:<32} {:>4}/{:<4} {:>4} ms{}",
+                    i.name,
+                    i.players,
+                    i.max_players,
+                    rtt.as_millis(),
+                    if i.locked { "  locked" } else { "" }
+                ),
+                Err(e) => println!("{fav} {a:<28} unreachable: {e}"),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
+    let name = ctx
+        .cfg
+        .player_name
+        .clone()
+        .context("set a name first: `americanm config name <name>`")?;
+    let sa = resolve(address)?;
+    let identity = am_net::identity::Identity::load_or_create(&ctx.paths.identity_file())?;
+    let mut known = am_net::known::KnownServers::load(&ctx.paths.known_servers_file())?;
+    let pinned = known.get(address);
+    let rt = runtime()?;
+    let password = std::env::var("AMERICANM_PASSWORD").ok();
+    rt.block_on(async {
+        let mut s = am_client_core::join(
+            &am_client_core::JoinOptions { addr: sa, name, password, game_build: None, pinned },
+            &identity,
+        )
+        .await?;
+        if s.connected.first_contact {
+            known.pin(address, &s.connected.fingerprint)?;
+            println!("first visit: pinned server certificate {}", hex::encode(&s.connected.fingerprint[..8]));
+        }
+        ctx.cfg.note_recent(address);
+        ctx.save()?;
+        println!("joined {} as player {} ({} others online)", s.info.name, s.player_id, s.players.len());
+        let n = s.sync_resources(&ctx.paths.resource_cache()).await?;
+        println!("{} resources, {n} files downloaded", s.resources.len());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut names: std::collections::HashMap<u32, String> = s.players.iter().map(|p| (p.id, p.name.clone())).collect();
+        loop {
+            tokio::select! {
+                line = rx.recv() => {
+                    let Some(line) = line else { break };
+                    let line = line.trim().to_owned();
+                    if line.is_empty() { continue }
+                    if line == "/quit" { break }
+                    let msg = match line.strip_prefix('/') {
+                        Some(cmd) => am_protocol::ClientMsg::Command { line: cmd.to_owned() },
+                        None => am_protocol::ClientMsg::Chat { text: line },
+                    };
+                    s.send(&msg).await?;
+                }
+                msg = s.next() => {
+                    use am_protocol::ServerMsg as M;
+                    match msg? {
+                        None => { println!("disconnected"); break }
+                        Some(M::Chat { from, text }) => {
+                            let who = from.map_or("server".to_owned(), |id| names.get(&id).cloned().unwrap_or(id.to_string()));
+                            println!("<{who}> {text}");
+                        }
+                        Some(M::PlayerJoined(p)) => { println!("* {} joined", p.name); names.insert(p.id, p.name); }
+                        Some(M::PlayerLeft { id, reason }) => println!("* {} left ({reason})", names.remove(&id).unwrap_or(id.to_string())),
+                        Some(M::Notify { text }) => println!("! {text}"),
+                        Some(M::Kicked { reason }) => { println!("kicked: {reason}"); break }
+                        Some(M::Event { name, args }) => println!("event {name} {:?}", am_protocol::value::decode_list(&args)),
+                        Some(M::ResourceStarted(r)) => {
+                            println!("resource {} started", r.name);
+                            for f in &r.files {
+                                am_client_core::fetch_file(&s.conn, &ctx.paths.resource_cache(), &f.blake3, f.size, &f.path).await?;
+                            }
+                        }
+                        Some(M::ResourceStopped { name }) => println!("resource {name} stopped"),
+                        Some(other) => println!("{other:?}"),
+                    }
+                }
+            }
+        }
+        s.close("bye").await;
+        Ok(())
+    })
+}

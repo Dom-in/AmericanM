@@ -203,8 +203,11 @@ impl Session {
         Ok(fetched)
     }
 
-    pub fn close(&self, why: &str) {
+    /// Ends the session and waits (briefly) until the server has been told,
+    /// so it sees the player leave now rather than at the idle timeout.
+    pub async fn close(self, why: &str) {
         self.conn.close(0u32.into(), why.as_bytes());
+        let _ = tokio::time::timeout(Duration::from_secs(1), self._endpoint.wait_idle()).await;
     }
 }
 

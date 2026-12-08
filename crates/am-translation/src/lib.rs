@@ -343,12 +343,24 @@ impl Manager {
     }
 }
 
+/// Single player with the user's own data, or an AmericanM session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    SinglePlayer,
+    /// Sandbox: the session's own empty data folder, whatever the layer or
+    /// the user's environment says, so no save is loaded or written over.
+    Multiplayer,
+}
+
 /// Everything needed to start the game through a layer.
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Always set.
     pub env: Vec<(String, String)>,
+    /// Set only where the user's environment has no value.
+    pub defaults: Vec<(String, String)>,
     pub cwd: PathBuf,
 }
 
@@ -372,6 +384,7 @@ impl LaunchPlan {
         paths: &Paths,
         game_exe: &Path,
         console: &str,
+        mode: Mode,
         session_env: Vec<(String, String)>,
     ) -> Self {
         let key = inst.layer.key();
@@ -386,14 +399,22 @@ impl LaunchPlan {
         // Managed installs keep saves and the shader cache outside the
         // versioned folder, so updates and rollbacks keep both. A custom
         // build keeps whatever the user's own environment says.
+        let mut defaults = Vec::new();
         if inst.version.is_some() {
-            env.push((
+            defaults.push((
                 "LARP_DATA_DIR".into(),
                 paths.layer_data(key).display().to_string(),
             ));
-            env.push((
+            defaults.push((
                 "LARP_CACHE_DIR".into(),
                 paths.layer_cache(key).display().to_string(),
+            ));
+        }
+        if mode == Mode::Multiplayer {
+            defaults.retain(|(k, _)| k != "LARP_DATA_DIR");
+            env.push((
+                "LARP_DATA_DIR".into(),
+                paths.sandbox_data(key).display().to_string(),
             ));
         }
         env.extend(session_env);
@@ -407,6 +428,7 @@ impl LaunchPlan {
                 game_exe.display().to_string(),
             ],
             env,
+            defaults,
             cwd: inst.root.clone(),
         }
     }
@@ -415,8 +437,10 @@ impl LaunchPlan {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args).current_dir(&self.cwd);
         for (k, v) in &self.env {
-            if std::env::var_os(k).is_none() || k.starts_with("AMERICANM_") || k == "LARP_GAME_DIR"
-            {
+            cmd.env(k, v);
+        }
+        for (k, v) in &self.defaults {
+            if std::env::var_os(k).is_none() {
                 cmd.env(k, v);
             }
         }
@@ -557,20 +581,43 @@ mod tests {
                 installed_unix: 0,
             }),
         };
-        let plan = LaunchPlan::new(
-            &inst,
-            &paths,
-            Path::new(r"D:\Games\XboxGame\game_scarlett_master.exe"),
-            "series-x",
-            vec![],
+        let exe = Path::new(r"D:\Games\XboxGame\game_scarlett_master.exe");
+        let get = |v: &[(String, String)], key: &str| {
+            v.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+
+        let sp = LaunchPlan::new(&inst, &paths, exe, "series-x", Mode::SinglePlayer, vec![]);
+        assert_eq!(sp.args[..4], ["run", "--execute", "--console", "series-x"]);
+        assert!(
+            Path::new(&get(&sp.defaults, "LARP_DATA_DIR").unwrap())
+                .ends_with("layer-data/amd/data")
         );
-        assert_eq!(
-            plan.args[..4],
-            ["run", "--execute", "--console", "series-x"]
-        );
-        let data = plan.env.iter().find(|(k, _)| k == "LARP_DATA_DIR").unwrap();
-        assert!(Path::new(&data.1).ends_with("layer-data/amd/data"));
+        assert!(get(&sp.env, "LARP_DATA_DIR").is_none());
         assert_eq!(inst.mods_dir(), inst.root.join("mods"));
+
+        // A session always gets the empty sandbox folder, as a forced value,
+        // so a LARP_DATA_DIR in the user's environment (their saves) loses.
+        let mp = LaunchPlan::new(&inst, &paths, exe, "series-x", Mode::Multiplayer, vec![]);
+        assert!(
+            Path::new(&get(&mp.env, "LARP_DATA_DIR").unwrap()).ends_with("layer-data/amd/sandbox")
+        );
+        assert!(get(&mp.defaults, "LARP_DATA_DIR").is_none());
+        assert!(
+            get(&mp.defaults, "LARP_CACHE_DIR").is_some(),
+            "the shader cache is still shared"
+        );
+
+        // Same for a custom build, which otherwise sets no data folder.
+        let custom = Installation {
+            version: None,
+            ..inst.clone()
+        };
+        let mp = LaunchPlan::new(&custom, &paths, exe, "series-x", Mode::Multiplayer, vec![]);
+        assert!(get(&mp.env, "LARP_DATA_DIR").is_some());
+        let sp = LaunchPlan::new(&custom, &paths, exe, "series-x", Mode::SinglePlayer, vec![]);
+        assert!(
+            get(&sp.env, "LARP_DATA_DIR").is_none() && get(&sp.defaults, "LARP_DATA_DIR").is_none()
+        );
     }
 
     #[test]
