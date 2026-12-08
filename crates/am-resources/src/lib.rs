@@ -1,0 +1,378 @@
+//! Resources: a folder with a `resource.toml` and its scripts and files,
+//! the unit servers start, stop and restart and clients download.
+//!
+//! ```toml
+//! version = "1.0.0"
+//! description = "Chat commands"
+//! api = 1
+//! dependencies = ["base"]
+//!
+//! [server]
+//! scripts = ["server.lua"]
+//! [client]
+//! scripts = ["client.lua"]
+//! files = ["ui/index.html"]
+//! [shared]
+//! scripts = ["shared.lua"]
+//! ```
+//!
+//! Unlike FiveM's `fxmanifest.lua`, the manifest is data, not code: a
+//! server reads it without running anything the resource's author wrote.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
+
+use am_protocol::{ClientResource, ResourceFile};
+use serde::Deserialize;
+
+/// The scripting API version this build provides.
+pub const API_VERSION: u32 = 1;
+pub const MANIFEST: &str = "resource.toml";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{resource}: {msg}")]
+    Invalid { resource: String, msg: String },
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("dependency cycle through {0}")]
+    Cycle(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Side {
+    #[serde(default)]
+    pub scripts: Vec<String>,
+    /// Non-script files (UI pages, data) shipped with the side.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default = "default_api")]
+    pub api: u32,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub server: Side,
+    #[serde(default)]
+    pub client: Side,
+    #[serde(default)]
+    pub shared: Side,
+}
+
+fn default_version() -> String {
+    "0.0.0".into()
+}
+fn default_api() -> u32 {
+    API_VERSION
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Lua,
+    JavaScript,
+    CSharp,
+}
+
+pub fn language_of(path: &str) -> Option<Language> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "lua" => Some(Language::Lua),
+        "js" | "mjs" => Some(Language::JavaScript),
+        "dll" | "cs" => Some(Language::CSharp),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub name: String,
+    pub dir: PathBuf,
+    pub manifest: Manifest,
+}
+
+pub fn valid_resource_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// A path inside the resource: relative, forward or back slashes, no `..`.
+fn safe_rel(p: &str) -> bool {
+    let path = Path::new(p);
+    !p.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+impl Resource {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let invalid = |msg: String| Error::Invalid {
+            resource: name.clone(),
+            msg,
+        };
+        if !valid_resource_name(&name) {
+            return Err(invalid("names are 1-64 of a-z, 0-9, _ and -".into()));
+        }
+        let mpath = dir.join(MANIFEST);
+        let text = std::fs::read_to_string(&mpath).map_err(|source| Error::Io {
+            path: mpath.clone(),
+            source,
+        })?;
+        let manifest: Manifest = toml::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        if manifest.api > API_VERSION {
+            return Err(invalid(format!(
+                "needs API {}, this server has {API_VERSION}",
+                manifest.api
+            )));
+        }
+        for side in [&manifest.server, &manifest.client, &manifest.shared] {
+            for f in side.scripts.iter().chain(&side.files) {
+                if !safe_rel(f) {
+                    return Err(invalid(format!("{f}: paths must stay inside the resource")));
+                }
+                if !dir.join(f).is_file() {
+                    return Err(invalid(format!("{f} does not exist")));
+                }
+            }
+            for s in &side.scripts {
+                if language_of(s).is_none() {
+                    return Err(invalid(format!("{s}: unknown script language")));
+                }
+            }
+        }
+        Ok(Self {
+            name,
+            dir: dir.to_owned(),
+            manifest,
+        })
+    }
+
+    /// Shared scripts first, then the side's own, as FiveM orders them.
+    pub fn server_scripts(&self) -> impl Iterator<Item = &String> {
+        self.manifest
+            .shared
+            .scripts
+            .iter()
+            .chain(&self.manifest.server.scripts)
+    }
+
+    /// What a client must download: shared and client scripts and client
+    /// files, each with its BLAKE3 hash.
+    pub fn client_view(&self) -> Result<ClientResource> {
+        let m = &self.manifest;
+        let mut files = Vec::new();
+        for f in m
+            .shared
+            .scripts
+            .iter()
+            .chain(&m.client.scripts)
+            .chain(&m.shared.files)
+            .chain(&m.client.files)
+        {
+            let p = self.dir.join(f);
+            let bytes = std::fs::read(&p).map_err(|source| Error::Io {
+                path: p.clone(),
+                source,
+            })?;
+            files.push(ResourceFile {
+                path: f.replace('\\', "/"),
+                blake3: *blake3::hash(&bytes).as_bytes(),
+                size: bytes.len() as u64,
+            });
+        }
+        Ok(ClientResource {
+            name: self.name.clone(),
+            version: m.version.clone(),
+            files,
+        })
+    }
+}
+
+/// Every resource under a folder. A folder whose name is in brackets
+/// (`[gamemodes]`) is a category and is searched too, as in FiveM.
+pub fn scan(root: &Path) -> (BTreeMap<String, Resource>, Vec<Error>) {
+    let mut found = BTreeMap::new();
+    let mut errors = Vec::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            errors.push(Error::Io {
+                path: dir.clone(),
+                source: std::io::Error::other("cannot read folder"),
+            });
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with('[') && n.ends_with(']') {
+                stack.push(p);
+            } else if p.join(MANIFEST).is_file() {
+                match Resource::load(&p) {
+                    Ok(r) => {
+                        if found.contains_key(&r.name) {
+                            errors.push(Error::Invalid {
+                                resource: r.name.clone(),
+                                msg: "defined twice".into(),
+                            });
+                        } else {
+                            found.insert(r.name.clone(), r);
+                        }
+                    }
+                    Err(err) => errors.push(err),
+                }
+            }
+        }
+    }
+    (found, errors)
+}
+
+/// `wanted` and everything they depend on, dependencies first.
+pub fn start_order(all: &BTreeMap<String, Resource>, wanted: &[String]) -> Result<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Visiting,
+        Done,
+    }
+    fn visit(
+        name: &str,
+        from: &str,
+        all: &BTreeMap<String, Resource>,
+        marks: &mut HashMap<String, Mark>,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        match marks.get(name) {
+            Some(Mark::Done) => return Ok(()),
+            Some(Mark::Visiting) => return Err(Error::Cycle(name.to_owned())),
+            None => {}
+        }
+        let r = all.get(name).ok_or_else(|| Error::Invalid {
+            resource: from.to_owned(),
+            msg: format!("depends on {name}, which does not exist"),
+        })?;
+        marks.insert(name.to_owned(), Mark::Visiting);
+        for d in &r.manifest.dependencies {
+            visit(d, name, all, marks, out)?;
+        }
+        marks.insert(name.to_owned(), Mark::Done);
+        out.push(name.to_owned());
+        Ok(())
+    }
+    let mut marks = HashMap::new();
+    let mut out = Vec::new();
+    for w in wanted {
+        visit(w, "server config", all, &mut marks, &mut out)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn res(root: &Path, name: &str, manifest: &str, files: &[&str]) {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(MANIFEST), manifest).unwrap();
+        for f in files {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("-- {f}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn scans_categories_orders_dependencies_and_hashes_client_files() {
+        let t = tempfile::tempdir().unwrap();
+        res(
+            t.path(),
+            "base",
+            "[server]\nscripts=[\"s.lua\"]\n",
+            &["s.lua"],
+        );
+        res(
+            &t.path().join("[gamemodes]"),
+            "race",
+            "version=\"1.2.0\"\ndependencies=[\"base\"]\n[shared]\nscripts=[\"sh.lua\"]\n[client]\nscripts=[\"c.lua\"]\nfiles=[\"ui/i.html\"]\n",
+            &["sh.lua", "c.lua", "ui/i.html"],
+        );
+        let (all, errs) = scan(t.path());
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(
+            start_order(&all, &["race".into()]).unwrap(),
+            ["base", "race"]
+        );
+        let cv = all["race"].client_view().unwrap();
+        assert_eq!(cv.version, "1.2.0");
+        let paths: Vec<_> = cv.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["sh.lua", "c.lua", "ui/i.html"]);
+        assert_eq!(cv.files[0].blake3, *blake3::hash(b"-- sh.lua").as_bytes());
+    }
+
+    #[test]
+    fn rejects_escaping_paths_missing_files_and_bad_names() {
+        let t = tempfile::tempdir().unwrap();
+        res(
+            t.path(),
+            "evil",
+            "[client]\nfiles=[\"../../secret.txt\"]\n",
+            &[],
+        );
+        res(
+            t.path(),
+            "missing",
+            "[server]\nscripts=[\"nope.lua\"]\n",
+            &[],
+        );
+        res(t.path(), "Bad Name", "", &[]);
+        res(
+            t.path(),
+            "weird",
+            "[server]\nscripts=[\"x.py\"]\n",
+            &["x.py"],
+        );
+        res(t.path(), "typo", "dependancies=[]\n", &[]);
+        let (all, errs) = scan(t.path());
+        assert!(all.is_empty());
+        assert_eq!(errs.len(), 5, "{errs:?}");
+    }
+
+    #[test]
+    fn cycles_and_missing_dependencies_are_errors() {
+        let t = tempfile::tempdir().unwrap();
+        res(t.path(), "a", "dependencies=[\"b\"]\n", &[]);
+        res(t.path(), "b", "dependencies=[\"a\"]\n", &[]);
+        res(t.path(), "c", "dependencies=[\"zzz\"]\n", &[]);
+        let (all, _) = scan(t.path());
+        assert!(matches!(
+            start_order(&all, &["a".into()]),
+            Err(Error::Cycle(_))
+        ));
+        assert!(matches!(
+            start_order(&all, &["c".into()]),
+            Err(Error::Invalid { .. })
+        ));
+    }
+}

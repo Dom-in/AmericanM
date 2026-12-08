@@ -1,0 +1,719 @@
+//! Lua resources.
+//!
+//! Each resource gets its own Lua state (isolation: one resource cannot
+//! read another's globals) holding only the safe parts of the standard
+//! library: no `io`, `os`, `package`/`require`, `debug`, `load`, `dofile`
+//! or `loadfile`, so a script cannot touch files, start programs, load
+//! native code or bytecode. Memory is capped per state and every call in
+//! has an instruction-count time budget.
+//!
+//! Scripts do not call into the server. API functions read a [`World`]
+//! snapshot and queue [`Action`]s; the host applies the actions after the
+//! call returns. A script therefore cannot re-enter the host or hold one of
+//! its locks.
+//!
+//! The API is the subset whose data AmericanM actually has today (players
+//! and what their clients report, events, commands, chat). Nothing here
+//! pretends to reach into the game.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use am_protocol::{PlayerId, Value, limits};
+use mlua::{
+    ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table,
+    VmState,
+};
+
+pub const MEMORY_LIMIT: usize = 64 << 20;
+pub const CALL_BUDGET: Duration = Duration::from_millis(250);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Lua(#[from] mlua::Error),
+    #[error("{0}")]
+    Value(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Who an event or chat line goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    All,
+    Player(PlayerId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Log {
+        resource: String,
+        text: String,
+    },
+    /// `TriggerEvent`: to every resource on this side, after this call.
+    Local {
+        name: String,
+        args: Vec<Value>,
+    },
+    Client {
+        target: Target,
+        name: String,
+        args: Vec<Value>,
+    },
+    Chat {
+        target: Target,
+        text: String,
+    },
+    Drop {
+        player: PlayerId,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlayerView {
+    pub id: PlayerId,
+    pub name: String,
+    pub principal: String,
+    /// The last position its client reported, if any.
+    pub position: Option<[f32; 3]>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct World {
+    pub players: Vec<PlayerView>,
+}
+
+struct Shared {
+    resource: String,
+    actions: Mutex<Vec<Action>>,
+    world: Mutex<Arc<World>>,
+    commands: Mutex<HashMap<String, (RegistryKey, bool)>>,
+    handlers: Mutex<HashMap<String, Vec<RegistryKey>>>,
+    net_events: Mutex<HashSet<String>>,
+    deadline: Mutex<Instant>,
+}
+
+pub struct LuaResource {
+    lua: Lua,
+    shared: Arc<Shared>,
+}
+
+/// A command a resource registered: name and whether it is restricted
+/// (needs `command.<name>` permission).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInfo {
+    pub name: String,
+    pub restricted: bool,
+}
+
+impl LuaResource {
+    pub fn new(resource: &str) -> Result<Self> {
+        let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
+        let lua = Lua::new_with(libs, LuaOptions::default())?;
+        lua.set_memory_limit(MEMORY_LIMIT)?;
+        let shared = Arc::new(Shared {
+            resource: resource.to_owned(),
+            actions: Mutex::new(Vec::new()),
+            world: Mutex::new(Arc::new(World::default())),
+            commands: Mutex::new(HashMap::new()),
+            handlers: Mutex::new(HashMap::new()),
+            net_events: Mutex::new(HashSet::new()),
+            deadline: Mutex::new(Instant::now() + CALL_BUDGET),
+        });
+        {
+            let s = shared.clone();
+            lua.set_hook(
+                HookTriggers::new().every_nth_instruction(10_000),
+                move |_, _| {
+                    if Instant::now() > *s.deadline.lock().unwrap() {
+                        Err(mlua::Error::RuntimeError(
+                            "script exceeded its time budget".into(),
+                        ))
+                    } else {
+                        Ok(VmState::Continue)
+                    }
+                },
+            )?;
+        }
+        let r = Self { lua, shared };
+        r.install_api()?;
+        Ok(r)
+    }
+
+    fn install_api(&self) -> Result<()> {
+        let lua = &self.lua;
+        let g = lua.globals();
+        for name in ["dofile", "loadfile", "load", "loadstring", "collectgarbage"] {
+            g.set(name, mlua::Value::Nil)?;
+        }
+        if let Ok(string) = g.get::<Table>("string") {
+            string.set("dump", mlua::Value::Nil)?;
+        }
+        let res_name = self.shared.resource.clone();
+        g.set(
+            "GetCurrentResourceName",
+            lua.create_function(move |_, ()| Ok(res_name.clone()))?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "print",
+            lua.create_function(move |_, args: MultiValue| {
+                let text: Vec<String> = args.iter().map(display).collect();
+                s.push(Action::Log {
+                    resource: s.resource.clone(),
+                    text: text.join("\t"),
+                });
+                Ok(())
+            })?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "RegisterCommand",
+            lua.create_function(
+                move |lua, (name, f, restricted): (String, Function, Option<bool>)| {
+                    if name.is_empty()
+                        || name.len() > 32
+                        || !name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "bad command name {name:?}"
+                        )));
+                    }
+                    let key = lua.create_registry_value(f)?;
+                    s.commands.lock().unwrap().insert(
+                        name.to_ascii_lowercase(),
+                        (key, restricted.unwrap_or(false)),
+                    );
+                    Ok(())
+                },
+            )?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "AddEventHandler",
+            lua.create_function(move |lua, (name, f): (String, Function)| {
+                am_protocol::valid_event_name(&name)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let key = lua.create_registry_value(f)?;
+                s.handlers
+                    .lock()
+                    .unwrap()
+                    .entry(name)
+                    .or_default()
+                    .push(key);
+                Ok(())
+            })?,
+        )?;
+
+        // Clients may only trigger events a resource declared with
+        // RegisterNetEvent; anything else they send is dropped.
+        let s = self.shared.clone();
+        g.set(
+            "RegisterNetEvent",
+            lua.create_function(move |lua, (name, f): (String, Option<Function>)| {
+                am_protocol::valid_event_name(&name)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                s.net_events.lock().unwrap().insert(name.clone());
+                if let Some(f) = f {
+                    let key = lua.create_registry_value(f)?;
+                    s.handlers
+                        .lock()
+                        .unwrap()
+                        .entry(name)
+                        .or_default()
+                        .push(key);
+                }
+                Ok(())
+            })?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "TriggerEvent",
+            lua.create_function(move |_, (name, args): (String, MultiValue)| {
+                am_protocol::valid_event_name(&name)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let args = to_values(&args)?;
+                s.push(Action::Local { name, args });
+                Ok(())
+            })?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "TriggerClientEvent",
+            lua.create_function(move |_, (name, target, args): (String, i64, MultiValue)| {
+                am_protocol::valid_event_name(&name)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let args = to_values(&args)?;
+                if am_protocol::value::encode_list(&args).len() > limits::EVENT_ARGS_MAX {
+                    return Err(mlua::Error::RuntimeError(
+                        "event arguments too large".into(),
+                    ));
+                }
+                s.push(Action::Client {
+                    target: target_of(target)?,
+                    name,
+                    args,
+                });
+                Ok(())
+            })?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "SendChatMessage",
+            lua.create_function(move |_, (target, text): (i64, String)| {
+                am_protocol::valid_text(&text, limits::CHAT_MAX)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                s.push(Action::Chat {
+                    target: target_of(target)?,
+                    text,
+                });
+                Ok(())
+            })?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "DropPlayer",
+            lua.create_function(move |_, (id, reason): (PlayerId, Option<String>)| {
+                s.push(Action::Drop {
+                    player: id,
+                    reason: reason.unwrap_or_else(|| "dropped".into()),
+                });
+                Ok(())
+            })?,
+        )?;
+
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayers",
+            lua.create_function(move |_, ()| {
+                Ok(s.world().players.iter().map(|p| p.id).collect::<Vec<_>>())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerName",
+            lua.create_function(move |_, id: PlayerId| Ok(s.player(id).map(|p| p.name)))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerIdentifier",
+            lua.create_function(move |_, id: PlayerId| Ok(s.player(id).map(|p| p.principal)))?,
+        )?;
+        // Experimental: the position the player's client last reported. The
+        // in-game client cannot read the game's position yet, so for real
+        // players this is nil until that exists.
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerPosition",
+            lua.create_function(move |_, id: PlayerId| {
+                Ok(match s.player(id).and_then(|p| p.position) {
+                    Some([x, y, z]) => (Some(x), Some(y), Some(z)),
+                    None => (None, None, None),
+                })
+            })?,
+        )?;
+        Ok(())
+    }
+
+    /// Runs a script file's text (`name` shows in error messages).
+    pub fn exec(&self, name: &str, source: &str) -> Result<Vec<Action>> {
+        self.arm();
+        let r = self
+            .lua
+            .load(source)
+            .set_name(format!("@{}/{name}", self.shared.resource))
+            .set_mode(ChunkMode::Text)
+            .exec();
+        let actions = self.take_actions();
+        r?;
+        Ok(actions)
+    }
+
+    pub fn set_world(&self, world: Arc<World>) {
+        *self.shared.world.lock().unwrap() = world;
+    }
+
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        let mut v: Vec<_> = self
+            .shared
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, (_, r))| CommandInfo {
+                name: n.clone(),
+                restricted: *r,
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    pub fn accepts_net_event(&self, name: &str) -> bool {
+        self.shared.net_events.lock().unwrap().contains(name)
+    }
+
+    pub fn has_handlers(&self, name: &str) -> bool {
+        self.shared.handlers.lock().unwrap().contains_key(name)
+    }
+
+    /// Calls every handler of `name`. `source`: the player who sent it
+    /// (the `source` global inside the handler), `None` for the server.
+    /// A failing handler does not stop the others; its error is returned
+    /// with the actions all of them queued.
+    pub fn dispatch(
+        &self,
+        name: &str,
+        source: Option<PlayerId>,
+        args: &[Value],
+    ) -> (Vec<Action>, Vec<Error>) {
+        let funcs: Vec<Function> = {
+            let h = self.shared.handlers.lock().unwrap();
+            h.get(name)
+                .map(|keys| {
+                    keys.iter()
+                        .filter_map(|k| self.lua.registry_value(k).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut errors = Vec::new();
+        for f in funcs {
+            if let Err(e) = self.call(&f, source, |lua| {
+                args.iter()
+                    .map(|v| from_value(lua, v))
+                    .collect::<mlua::Result<MultiValue>>()
+            }) {
+                errors.push(e);
+            }
+        }
+        (self.take_actions(), errors)
+    }
+
+    /// Runs a command: `(source, args, raw)` as in FiveM, source 0 for the
+    /// server console. `None` if this resource has no such command.
+    pub fn run_command(
+        &self,
+        name: &str,
+        source: Option<PlayerId>,
+        args: &[String],
+        raw: &str,
+    ) -> Option<(Vec<Action>, Option<Error>)> {
+        let f: Function = {
+            let c = self.shared.commands.lock().unwrap();
+            let (k, _) = c.get(&name.to_ascii_lowercase())?;
+            self.lua.registry_value(k).ok()?
+        };
+        let err = self
+            .call(&f, source, |lua| {
+                let t = lua.create_sequence_from(args.iter().cloned())?;
+                Ok(MultiValue::from_vec(vec![
+                    mlua::Value::Integer(source.map_or(0, i64::from)),
+                    mlua::Value::Table(t),
+                    mlua::Value::String(lua.create_string(raw)?),
+                ]))
+            })
+            .err();
+        Some((self.take_actions(), err))
+    }
+
+    fn call(
+        &self,
+        f: &Function,
+        source: Option<PlayerId>,
+        args: impl FnOnce(&Lua) -> mlua::Result<MultiValue>,
+    ) -> Result<()> {
+        self.arm();
+        let g = self.lua.globals();
+        g.set(
+            "source",
+            source.map_or(mlua::Value::Nil, |s| mlua::Value::Integer(s.into())),
+        )?;
+        let r = args(&self.lua).and_then(|a| f.call::<()>(a));
+        g.set("source", mlua::Value::Nil)?;
+        Ok(r?)
+    }
+
+    fn arm(&self) {
+        *self.shared.deadline.lock().unwrap() = Instant::now() + CALL_BUDGET;
+    }
+
+    fn take_actions(&self) -> Vec<Action> {
+        std::mem::take(&mut *self.shared.actions.lock().unwrap())
+    }
+
+    pub fn memory_used(&self) -> usize {
+        self.lua.used_memory()
+    }
+}
+
+impl Shared {
+    fn push(&self, a: Action) {
+        self.actions.lock().unwrap().push(a);
+    }
+    fn world(&self) -> Arc<World> {
+        self.world.lock().unwrap().clone()
+    }
+    fn player(&self, id: PlayerId) -> Option<PlayerView> {
+        self.world().players.iter().find(|p| p.id == id).cloned()
+    }
+}
+
+fn target_of(t: i64) -> mlua::Result<Target> {
+    match t {
+        -1 => Ok(Target::All),
+        id if id > 0 && id <= i64::from(u32::MAX) => Ok(Target::Player(id as PlayerId)),
+        _ => Err(mlua::Error::RuntimeError(format!(
+            "bad target {t} (a player id, or -1 for everyone)"
+        ))),
+    }
+}
+
+fn display(v: &mlua::Value) -> String {
+    match v {
+        mlua::Value::Nil => "nil".into(),
+        mlua::Value::Boolean(b) => b.to_string(),
+        mlua::Value::Integer(i) => i.to_string(),
+        // As Lua prints them: 1.0, not 1.
+        mlua::Value::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 => {
+            format!("{n:.1}")
+        }
+        mlua::Value::Number(n) => n.to_string(),
+        mlua::Value::String(s) => s.to_string_lossy(),
+        other => format!("<{}>", other.type_name()),
+    }
+}
+
+fn to_values(args: &MultiValue) -> mlua::Result<Vec<Value>> {
+    args.iter().map(|v| to_value(v, 0)).collect()
+}
+
+/// Lua to [`Value`]. A table whose keys are exactly 1..n is a list,
+/// anything else a map. Functions and userdata cannot cross.
+pub fn to_value(v: &mlua::Value, depth: usize) -> mlua::Result<Value> {
+    if depth >= limits::VALUE_DEPTH {
+        return Err(mlua::Error::RuntimeError("value nesting too deep".into()));
+    }
+    Ok(match v {
+        mlua::Value::Nil => Value::Nil,
+        mlua::Value::Boolean(b) => Value::Bool(*b),
+        mlua::Value::Integer(i) => Value::Int(*i),
+        mlua::Value::Number(n) => Value::Float(*n),
+        mlua::Value::String(s) => match s.to_str() {
+            Ok(t) => Value::Str(t.to_owned()),
+            Err(_) => Value::Bytes(s.as_bytes().to_vec()),
+        },
+        mlua::Value::Table(t) => {
+            let len = t.raw_len();
+            let mut count = 0usize;
+            let mut pairs = Vec::new();
+            for kv in t.pairs::<mlua::Value, mlua::Value>() {
+                let (k, val) = kv?;
+                count += 1;
+                pairs.push((k, val));
+            }
+            if count == len && len > 0 {
+                let mut list = Vec::with_capacity(len);
+                for i in 1..=len {
+                    list.push(to_value(&t.raw_get::<mlua::Value>(i)?, depth + 1)?);
+                }
+                Value::List(list)
+            } else {
+                let mut m = Vec::with_capacity(pairs.len());
+                for (k, val) in &pairs {
+                    m.push((to_value(k, depth + 1)?, to_value(val, depth + 1)?));
+                }
+                Value::Map(m)
+            }
+        }
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "a {} cannot be sent",
+                other.type_name()
+            )));
+        }
+    })
+}
+
+pub fn from_value(lua: &Lua, v: &Value) -> mlua::Result<mlua::Value> {
+    Ok(match v {
+        Value::Nil => mlua::Value::Nil,
+        Value::Bool(b) => mlua::Value::Boolean(*b),
+        Value::Int(i) => mlua::Value::Integer(*i),
+        Value::Float(f) => mlua::Value::Number(*f),
+        Value::Str(s) => mlua::Value::String(lua.create_string(s)?),
+        Value::Bytes(b) => mlua::Value::String(lua.create_string(b)?),
+        Value::List(l) => {
+            let t = lua.create_table_with_capacity(l.len(), 0)?;
+            for (i, x) in l.iter().enumerate() {
+                t.raw_set(i + 1, from_value(lua, x)?)?;
+            }
+            mlua::Value::Table(t)
+        }
+        Value::Map(m) => {
+            let t = lua.create_table_with_capacity(0, m.len())?;
+            for (k, x) in m {
+                let k = from_value(lua, k)?;
+                if !k.is_nil() {
+                    t.raw_set(k, from_value(lua, x)?)?;
+                }
+            }
+            mlua::Value::Table(t)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_command_from_the_brief() {
+        let r = LuaResource::new("hello").unwrap();
+        r.exec("server.lua", r#"RegisterCommand("hello", function(source, args) print("Hello from AmericanM!", source, #args) end)"#).unwrap();
+        assert_eq!(
+            r.commands(),
+            [CommandInfo {
+                name: "hello".into(),
+                restricted: false
+            }]
+        );
+        let (actions, err) = r
+            .run_command("hello", Some(3), &["a".into(), "b".into()], "hello a b")
+            .unwrap();
+        assert!(err.is_none());
+        assert_eq!(
+            actions,
+            [Action::Log {
+                resource: "hello".into(),
+                text: "Hello from AmericanM!\t3\t2".into()
+            }]
+        );
+        assert!(r.run_command("nope", None, &[], "nope").is_none());
+    }
+
+    #[test]
+    fn the_sandbox_has_no_way_out() {
+        let r = LuaResource::new("evil").unwrap();
+        for code in [
+            "io.open('x', 'w')",
+            "os.execute('calc')",
+            "require('socket')",
+            "load('return 1')()",
+            "dofile('C:/Windows/win.ini')",
+            "package.loadlib('x.dll', 'f')",
+            "debug.getregistry()",
+            "string.dump(print)",
+        ] {
+            assert!(r.exec("t.lua", code).is_err(), "{code} should fail");
+        }
+    }
+
+    #[test]
+    fn runaway_scripts_are_stopped() {
+        let r = LuaResource::new("loop").unwrap();
+        let t = Instant::now();
+        let e = r.exec("t.lua", "while true do end").unwrap_err();
+        assert!(e.to_string().contains("time budget"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        let e = r
+            .exec(
+                "t.lua",
+                "local t = {} for i = 1, 1e9 do t[i] = ('x'):rep(1024) .. i end",
+            )
+            .unwrap_err();
+        assert!(
+            e.to_string().to_lowercase().contains("memory")
+                || e.to_string().contains("time budget"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn events_values_and_net_event_registration() {
+        let r = LuaResource::new("chat").unwrap();
+        r.exec(
+            "s.lua",
+            r#"
+            RegisterNetEvent("chat:say", function(msg, meta)
+                TriggerClientEvent("chat:show", -1, source, msg, meta.color, {1, 2, 3})
+            end)
+            AddEventHandler("local:only", function() end)
+            "#,
+        )
+        .unwrap();
+        assert!(r.accepts_net_event("chat:say"));
+        assert!(!r.accepts_net_event("local:only"));
+        let meta = Value::Map(vec![(Value::Str("color".into()), Value::Str("red".into()))]);
+        let (actions, errs) = r.dispatch("chat:say", Some(7), &[Value::Str("hi".into()), meta]);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(
+            actions,
+            [Action::Client {
+                target: Target::All,
+                name: "chat:show".into(),
+                args: vec![
+                    Value::Int(7),
+                    Value::Str("hi".into()),
+                    Value::Str("red".into()),
+                    Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+                ]
+            }]
+        );
+    }
+
+    #[test]
+    fn resources_are_isolated_and_read_the_world() {
+        let a = LuaResource::new("a").unwrap();
+        let b = LuaResource::new("b").unwrap();
+        a.exec("a.lua", "secret = 42").unwrap();
+        let acts = b
+            .exec("b.lua", "print(secret, GetCurrentResourceName())")
+            .unwrap();
+        assert_eq!(
+            acts,
+            [Action::Log {
+                resource: "b".into(),
+                text: "nil\tb".into()
+            }]
+        );
+        b.set_world(Arc::new(World {
+            players: vec![PlayerView {
+                id: 1,
+                name: "Lucia".into(),
+                principal: "key:ab".into(),
+                position: Some([1.0, 2.0, 3.0]),
+            }],
+        }));
+        let acts = b.exec("b.lua", "local x, y, z = GetPlayerPosition(1) print(#GetPlayers(), GetPlayerName(1), x, GetPlayerPosition(9))").unwrap();
+        assert_eq!(
+            acts,
+            [Action::Log {
+                resource: "b".into(),
+                text: "1\tLucia\t1.0\tnil\tnil\tnil".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn functions_cannot_be_sent() {
+        let r = LuaResource::new("x").unwrap();
+        assert!(
+            r.exec("x.lua", "TriggerClientEvent('a', -1, print)")
+                .is_err()
+        );
+        assert!(r.exec("x.lua", "TriggerClientEvent('a', 0, 1)").is_err());
+    }
+}

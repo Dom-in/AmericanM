@@ -1,0 +1,7 @@
+/target
+*.pdb
+# Never commit game files, larp builds or local state.
+*.rpf
+*.xvd
+*.ttpf
+/local/

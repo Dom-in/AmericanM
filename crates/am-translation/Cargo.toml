@@ -1,0 +1,20 @@
+[package]
+name = "am-translation"
+description = "AmericanM: the shared interface to the AMD (larp-amd) and NVIDIA (larp) translation layers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+am-shared.workspace = true
+am-gpu.workspace = true
+am-updater.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
