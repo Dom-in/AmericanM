@@ -94,7 +94,7 @@ pub struct Session {
     pub info: ServerInfo,
     pub players: Vec<PlayerSummary>,
     pub resources: Vec<ClientResource>,
-    seq: u32,
+    seq: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
@@ -144,13 +144,44 @@ pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
                 info,
                 players,
                 resources,
-                seq: 0,
+                seq: Default::default(),
             }),
             ServerMsg::Rejected { reason } => Err(Error::Rejected(reason)),
             _ => Err(Error::Unexpected),
         }
     })
     .await
+}
+
+/// Sends this player's state as datagrams; cheap to clone, usable from any
+/// thread (sending never blocks).
+#[derive(Clone)]
+pub struct StateSender {
+    conn: Connection,
+    seq: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl StateSender {
+    pub fn send(&self, pos: [f32; 3], vel: [f32; 3], heading: f32) {
+        let seq = self
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        am_net::send_datagram(
+            &self.conn,
+            &ClientDatagram::State(PlayerState {
+                seq,
+                pos,
+                vel,
+                heading,
+            }),
+        );
+    }
+
+    /// Whether the connection has ended.
+    pub fn closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
 }
 
 impl Session {
@@ -164,16 +195,16 @@ impl Session {
     }
 
     pub fn send_state(&mut self, pos: [f32; 3], vel: [f32; 3], heading: f32) {
-        self.seq = self.seq.wrapping_add(1);
-        am_net::send_datagram(
-            &self.conn,
-            &ClientDatagram::State(PlayerState {
-                seq: self.seq,
-                pos,
-                vel,
-                heading,
-            }),
-        );
+        self.state_sender().send(pos, vel, heading);
+    }
+
+    /// A handle for sending state from another thread while this session
+    /// reads control messages; it shares the session's sequence numbers.
+    pub fn state_sender(&self) -> StateSender {
+        StateSender {
+            conn: self.conn.clone(),
+            seq: self.seq.clone(),
+        }
     }
 
     pub async fn next_datagram(&self) -> Result<ServerDatagram> {

@@ -48,7 +48,7 @@ See the legal risk in `04-roadmap-and-risks.md`.
 - **Launch contract.** `larp.exe run --execute --console series-x|series-s <exe>`, with
   `LARP_GAME_DIR`, `LARP_DATA_DIR` (saves, settings) and `LARP_CACHE_DIR` (shader
   and pipeline caches). Confirmed in `larp-core/src/config.rs` and in the user's
-  `D:\larp-run\play.ps1`.
+  run script (`play.ps1`).
 - **Git state.** Branch `master`, origin `Dom-in/larp-amd-dom` (a fork of
   `iceboerg00/larp-amd`). Compared with upstream `main` it is **48 commits behind
   and 3 commits ahead** (`94f163b`, `975b578`, `70fa73e`: AMD compiler fixes,
@@ -114,3 +114,25 @@ What FiveM does, and what carries over to AmericanM:
 | Server list | Master list with heartbeats, join codes | Direct query done; a master list is milestone M5 |
 | Tools | txAdmin, resmon, profiler | Server console `perf` done; more planned |
 | Licence and ownership | Custom licence (GitHub reports "Other"); Cfx.re has been part of Rockstar Games since 2023 | **No FiveM code is used**, only architectural ideas |
+
+## The game's own online code (checked 2026-12-08, build b99f876b)
+
+Question: does the exe carry multiplayer code AmericanM could reuse, the way
+FiveM reuses GTA V's network object sync and replaces only its transport
+and sessions?
+
+| Evidence | Finding |
+|---|---|
+| Readable type names (168 RTTI entries) | All from Microsoft's Xbox services library (`xbox::services`: `MultiplayerManager`, `MultiplayerService`, `MatchmakingService`, `MultiplayerActivityService`) and the C++ standard library. The game's own classes have none. These talk to Xbox Live session and matchmaking services, which are unreachable offline under larp and which AmericanM must not impersonate or bypass. |
+| Platform strings | `AllowMultiplayer`, `PlayMultiplayer`, etc. are Xbox privilege names. `NET_STATUS` is UI text, `NetworkDefStore` an animation asset store. |
+| Imports | `WS2_32.dll` (25, by ordinal: socket, bind, listen, accept, connect, send/recv, **sendto/recvfrom**, select, socket options, getaddrinfo), `WINHTTP.dll` (15), `libHttpClient.GDK.dll` (38). |
+| Call sites (`am-memscan` example `calls`) | One ~100 KB region, RVA `0x41d3000`–`0x41e8100`, makes most socket calls including UDP `sendto`/`recvfrom`: an engine-level transport. Smaller users: a second UDP user at `0x2158800`, a TCP listener at `0x28c6400` (likely a development service), a TCP client at `0x58aaf00`. |
+| Runtime | During boot and the story prologue the title opened no sockets at all (only AmericanM's own client socket was open). Packs on disk: `core_*`, `story000*`, `shared_minigame000`; no online content pack. The build calls itself `930.048.020-vb_sub_story`. |
+
+Assessment: an engine network transport is present but dormant, and
+whether the higher layers (network object manager, sync trees for peds
+and vehicles) are present is **unknown**: their names are obfuscated and
+RTTI is gone. Reusing them would be the FiveM route for M3 (other players
+as real, game-synced entities) but needs disassembly of the transport
+region upward to find its users. Until then, AmericanM keeps its own sync
+(working since M1) and M3 spawns remote players as plain local peds.
