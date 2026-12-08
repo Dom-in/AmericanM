@@ -47,6 +47,8 @@ mod interp;
 #[cfg(windows)]
 mod loading;
 #[cfg(windows)]
+mod map;
+#[cfg(windows)]
 mod natives;
 pub mod player;
 #[cfg(windows)]
@@ -588,6 +590,23 @@ pub fn run() {
                                         log.line(&format!(
                                             "native experiment: {n} first arguments forced"
                                         ));
+                                    }
+                                    // A sandbox shows the whole map, not the
+                                    // story's explored part
+                                    // (AMERICANM_MAP_AS_GAME=1 keeps the game's).
+                                    if std::env::var_os("AMERICANM_MAP_AS_GAME")
+                                        .is_none_or(|v| v != "1")
+                                    {
+                                        let mut l = log.try_clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("americanm-map".into())
+                                            .spawn(move || {
+                                                while !loading::is_ready() {
+                                                    std::thread::sleep(Duration::from_millis(500));
+                                                }
+                                                std::thread::sleep(Duration::from_secs(3));
+                                                l.line(&map::open_all(base));
+                                            });
                                     }
                                     if let Ok(spec) = std::env::var("AMERICANM_NATIVE_CALL") {
                                         let mut l = log.try_clone();

@@ -177,6 +177,39 @@ pub fn call(rva: usize, args: &[u64]) -> Option<[u64; 4]> {
     rx.recv_timeout(std::time::Duration::from_secs(2)).ok()
 }
 
+/// Calls the native at `rva` once per argument list, all on one script
+/// thread visit (in chunks, so no single native call is held up long).
+/// Returns how many calls ran.
+pub fn call_each(rva: usize, calls: &[Vec<u64>]) -> usize {
+    const CHUNK: usize = 512;
+    let mut ran = 0;
+    for chunk in calls.chunks(CHUNK) {
+        if IMAGE.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let mut waits = Vec::with_capacity(chunk.len());
+        if let Ok(mut jobs) = JOBS.lock() {
+            for args in chunk.iter().filter(|a| a.len() <= 32) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                jobs.push(Job {
+                    rva,
+                    args: args.clone(),
+                    done: tx,
+                });
+                waits.push(rx);
+            }
+        }
+        PENDING.store(true, Ordering::Release);
+        for rx in waits {
+            if rx.recv_timeout(std::time::Duration::from_secs(2)).is_err() {
+                return ran;
+            }
+            ran += 1;
+        }
+    }
+    ran
+}
+
 /// An argument of an experiment call (`AMERICANM_NATIVE_CALL`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Arg {
