@@ -42,6 +42,7 @@ mod remote;
 pub mod scripts;
 #[cfg(windows)]
 mod ui;
+mod world;
 
 /// larp's file name for its prepared copy of the title
 /// (`larp_loader::PreparedImage::file_name`).
@@ -268,6 +269,9 @@ pub fn run() {
                                     for n in remote::take_notes() {
                                         notes_log.line(&format!("remote: {n}"));
                                     }
+                                    for n in world::take_notes() {
+                                        notes_log.line(&format!("world: {n}"));
+                                    }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
                             });
@@ -456,6 +460,7 @@ fn session(
                 }
             }
         });
+        world::set(s.world.clone());
         let view = Arc::new(Mutex::new(GameView {
             server_id: s.player_id,
             ..Default::default()
@@ -539,6 +544,7 @@ fn session(
                     log.line(&format!("resource {name} stopped on the server"));
                     let _ = to_scripts.send(ToScripts::Stop(name));
                 }
+                ServerMsg::World(w) => world::set(w),
                 ServerMsg::Kicked { reason } => {
                     log.line(&format!("kicked: {reason}"));
                     break;

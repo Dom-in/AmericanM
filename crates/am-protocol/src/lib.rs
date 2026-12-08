@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -40,6 +40,8 @@ pub mod limits {
     /// Faster than any vehicle in the game; a jump past this between two
     /// updates is a teleport the server did not make.
     pub const MAX_SPEED: f32 = 200.0;
+    /// World time stays within this many years after 1970.
+    pub const WORLD_YEARS: i64 = 200;
 }
 
 pub type PlayerId = u32;
@@ -128,6 +130,7 @@ pub enum ServerMsg {
         info: ServerInfo,
         players: Vec<PlayerSummary>,
         resources: Vec<ClientResource>,
+        world: WorldState,
     },
     Rejected {
         reason: String,
@@ -158,6 +161,106 @@ pub enum ServerMsg {
     Pong {
         nonce: u64,
     },
+    /// The shared clock or weather changed (a command, a script).
+    World(WorldState),
+}
+
+/// The clock and weather every player shares. The server owns it; clients
+/// put it into the game and let the game's own clock run between updates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldState {
+    /// Game time in seconds since 1970-01-01 00:00 (game calendar).
+    pub time: i64,
+    /// Real milliseconds per game minute; 0 means the clock stands still.
+    pub minute_ms: u32,
+    /// Weather type name, such as `SUNNY` or `RAIN` (ASCII, upper case).
+    pub weather: String,
+}
+
+/// A calendar date and time of day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateTime {
+    pub year: i32,
+    /// 1-12.
+    pub month: u32,
+    /// 1-31.
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+}
+
+impl DateTime {
+    /// From seconds since 1970-01-01 (proleptic Gregorian calendar).
+    pub fn from_seconds(t: i64) -> Self {
+        let days = t.div_euclid(86_400);
+        let secs = t.rem_euclid(86_400) as u32;
+        // Days to civil date (H. Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let year = (yoe + era * 400 + i64::from(month <= 2)) as i32;
+        Self {
+            year,
+            month,
+            day,
+            hour: secs / 3600,
+            minute: secs / 60 % 60,
+            second: secs % 60,
+        }
+    }
+
+    /// Seconds since 1970-01-01; `None` for a date that does not exist.
+    pub fn to_seconds(&self) -> Option<i64> {
+        let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let y = i64::from(self.year);
+        let len = match self.month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap(y) => 29,
+            2 => 28,
+            _ => return None,
+        };
+        if !(1..=len).contains(&self.day) || self.hour > 23 || self.minute > 59 || self.second > 59
+        {
+            return None;
+        }
+        let (m, d) = (i64::from(self.month), i64::from(self.day));
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        Some(days * 86_400 + i64::from(self.hour * 3600 + self.minute * 60 + self.second))
+    }
+}
+
+impl WorldState {
+    /// The game time `elapsed` after this state was sent.
+    pub fn time_after(&self, elapsed: std::time::Duration) -> i64 {
+        if self.minute_ms == 0 {
+            return self.time;
+        }
+        let game_ms = elapsed.as_millis() * 60_000 / u128::from(self.minute_ms);
+        self.time + (game_ms / 1000) as i64
+    }
+
+    /// A weather name a client may use.
+    pub fn valid(&self) -> bool {
+        !self.weather.is_empty()
+            && self.weather.len() <= 32
+            && self
+                .weather
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && (0..=limits::WORLD_YEARS * 31_557_600).contains(&self.time)
+    }
 }
 
 /// One player's state as its own client reports it.
@@ -279,6 +382,67 @@ impl PlayerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_round_trip() {
+        let d = DateTime {
+            year: 2019,
+            month: 7,
+            day: 21,
+            hour: 14,
+            minute: 5,
+            second: 9,
+        };
+        let t = d.to_seconds().unwrap();
+        assert_eq!(t, 1_563_717_909);
+        assert_eq!(DateTime::from_seconds(t), d);
+        // Every day of a leap year and the next, at a few times of day.
+        for day in 0..731 {
+            for s in [0, 1, 43_200, 86_399] {
+                let t = 1_577_836_800 + day * 86_400 + s;
+                assert_eq!(DateTime::from_seconds(t).to_seconds(), Some(t));
+            }
+        }
+        let feb29 = DateTime {
+            month: 2,
+            day: 29,
+            ..d
+        };
+        assert_eq!(feb29.to_seconds(), None);
+        assert!(
+            DateTime {
+                year: 2020,
+                ..feb29
+            }
+            .to_seconds()
+            .is_some()
+        );
+        assert_eq!(DateTime { hour: 24, ..d }.to_seconds(), None);
+    }
+
+    #[test]
+    fn world_time_runs_at_its_rate() {
+        let w = WorldState {
+            time: 1000,
+            minute_ms: 2000,
+            weather: "SUNNY".into(),
+        };
+        assert!(w.valid());
+        assert_eq!(w.time_after(std::time::Duration::from_secs(4)), 1120);
+        let still = WorldState {
+            minute_ms: 0,
+            ..w.clone()
+        };
+        assert_eq!(still.time_after(std::time::Duration::from_secs(60)), 1000);
+        assert!(
+            !WorldState {
+                weather: "sunny".into(),
+                ..w.clone()
+            }
+            .valid()
+        );
+        assert!(!WorldState { time: -1, ..w }.valid());
+    }
 
     #[test]
     fn messages_round_trip_compactly() {

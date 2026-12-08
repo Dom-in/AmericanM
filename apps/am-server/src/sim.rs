@@ -27,6 +27,9 @@ const STATES_PER_DATAGRAM: usize = 32;
 const MAX_VISIBLE: usize = 128;
 /// Events one call may set off through TriggerEvent before the chain is cut.
 const EVENT_CHAIN: usize = 256;
+/// How often every player gets the shared clock again, so the game's own
+/// clock (a little faster or slower than the server's) stays close.
+const WORLD_RESEND: Duration = Duration::from_secs(30);
 
 struct Player {
     name: String,
@@ -71,6 +74,11 @@ pub struct Sim {
     world: Arc<World>,
     world_dirty: bool,
     tick: u32,
+    /// Shared game time at `clock.1`, its rate and the weather.
+    clock: (i64, Instant),
+    minute_ms: u32,
+    weather: String,
+    world_sent: Instant,
     stats: Stats,
     quit: bool,
 }
@@ -97,6 +105,11 @@ impl Sim {
             .map(|t| toml::from_str(&t))
             .transpose()?
             .unwrap_or_default();
+        let (start, minute_ms, weather) = (
+            cfg.world.start()?,
+            cfg.world.minute_ms,
+            cfg.world.weather.clone(),
+        );
         Ok(Self {
             cfg,
             dir,
@@ -111,6 +124,10 @@ impl Sim {
             world: Arc::new(World::default()),
             world_dirty: false,
             tick: 0,
+            clock: (start, Instant::now()),
+            minute_ms,
+            weather,
+            world_sent: Instant::now(),
             stats: Stats {
                 since: Some(Instant::now()),
                 ..Default::default()
@@ -276,6 +293,7 @@ impl Sim {
                 .iter()
                 .map(|n| self.running[n].view.clone())
                 .collect(),
+            world: self.world_state(),
         };
         self.emit("playerJoining", Some(id), vec![], false);
         Ok((id, welcome))
@@ -425,6 +443,9 @@ impl Sim {
 
     fn step(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if self.world_sent.elapsed() >= WORLD_RESEND {
+            self.send_world();
+        }
         if self.players.len() < 2 {
             return;
         }
@@ -456,6 +477,44 @@ impl Sim {
             // Dropped if the queue is full: the next tick has newer data.
             let _ = self.players[&id].out.try_send(Out::Datagram(d));
         }
+    }
+
+    // ----- world -----
+
+    fn world_state(&self) -> am_protocol::WorldState {
+        am_protocol::WorldState {
+            time: self.world_now(),
+            minute_ms: self.minute_ms,
+            weather: self.weather.clone(),
+        }
+    }
+
+    fn world_now(&self) -> i64 {
+        am_protocol::WorldState {
+            time: self.clock.0,
+            minute_ms: self.minute_ms,
+            weather: String::new(),
+        }
+        .time_after(self.clock.1.elapsed())
+    }
+
+    fn send_world(&mut self) {
+        self.world_sent = Instant::now();
+        let w = self.world_state();
+        self.broadcast(&ServerMsg::World(w), None);
+    }
+
+    /// Sets the clock (`time`), its rate or the weather, and tells everyone.
+    fn set_world(&mut self, time: Option<i64>, minute_ms: Option<u32>, weather: Option<String>) {
+        let now = time.unwrap_or_else(|| self.world_now());
+        self.clock = (now, Instant::now());
+        if let Some(m) = minute_ms {
+            self.minute_ms = m;
+        }
+        if let Some(w) = weather {
+            self.weather = w;
+        }
+        self.send_world();
     }
 
     // ----- scripting -----
@@ -724,7 +783,7 @@ impl Sim {
         match cmd.as_str() {
             "" => {}
             "help" => info!(
-                "commands: status, players, say <text>, kick <id> [reason], ban <id> [reason], unban <key:...>, \
+                "commands: status, players, time [HH[:MM]], timescale <ms>, weather <name>, say <text>, kick <id> [reason], ban <id> [reason], unban <key:...>, \
                  resources, start|stop|restart|ensure <resource>, refresh, perf, quit; anything else runs a resource command"
             ),
             "status" => {
@@ -748,6 +807,62 @@ impl Sim {
                         "{id:>4}  {:<24} {}  pos {pos}  flags {}",
                         p.name, p.principal, p.suspicious_moves
                     );
+                }
+            }
+            "time" => {
+                let now = am_protocol::DateTime::from_seconds(self.world_now());
+                if arg(0).is_empty() {
+                    info!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}, {} ms per game minute, {}",
+                        now.year,
+                        now.month,
+                        now.day,
+                        now.hour,
+                        now.minute,
+                        now.second,
+                        self.minute_ms,
+                        self.weather
+                    );
+                    return;
+                }
+                let mut hm = arg(0).split(':').map(|v| v.parse::<u32>().ok());
+                let at = match (hm.next().flatten(), hm.next().unwrap_or(Some(0))) {
+                    (Some(hour), Some(minute)) => am_protocol::DateTime {
+                        hour,
+                        minute,
+                        second: 0,
+                        ..now
+                    }
+                    .to_seconds(),
+                    _ => None,
+                };
+                match at {
+                    Some(t) => {
+                        self.set_world(Some(t), None, None);
+                        info!("time set to {}", arg(0));
+                    }
+                    None => info!("usage: time [HH[:MM]]"),
+                }
+            }
+            "timescale" => match arg(0).parse::<u32>() {
+                Ok(ms) if ms == 0 || (100..=600_000).contains(&ms) => {
+                    self.set_world(None, Some(ms), None);
+                    info!("{ms} ms per game minute");
+                }
+                _ => info!("usage: timescale <ms per game minute, 100-600000, or 0 to stop>"),
+            },
+            "weather" => {
+                let name = arg(0).to_ascii_uppercase();
+                let w = am_protocol::WorldState {
+                    time: 0,
+                    minute_ms: 0,
+                    weather: name.clone(),
+                };
+                if w.valid() {
+                    self.set_world(None, None, Some(name.clone()));
+                    info!("weather set to {name}");
+                } else {
+                    info!("usage: weather <SUNNY|CLEAR|CLOUDS|OVERCAST|DRIZZLE|RAIN|THUNDER|...>");
                 }
             }
             "say" => {

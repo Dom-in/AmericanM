@@ -136,6 +136,15 @@ unsafe fn f<T: Copy>(rva: usize) -> T {
     unsafe { std::mem::transmute_copy::<usize, T>(&at) }
 }
 
+/// [`f`] for other modules.
+///
+/// # Safety
+/// As for [`f`].
+pub(crate) unsafe fn call<T: Copy>(rva: usize) -> T {
+    // SAFETY: the caller's promise.
+    unsafe { f(rva) }
+}
+
 fn read_u32(rva: usize) -> u32 {
     // SAFETY: u32 globals of this build's data section.
     unsafe { ((IMAGE.load(Ordering::Acquire) + rva) as *const u32).read_volatile() }
@@ -192,6 +201,10 @@ fn tick() {
     }
     if LOAD_ENDED.load(Ordering::Relaxed) {
         hold_spawn(IMAGE.load(Ordering::Acquire), false);
+        if settled() {
+            // SAFETY: this build, on the main thread.
+            unsafe { crate::world::tick(IMAGE.load(Ordering::Acquire)) };
+        }
         crate::remote::tick(settled(), |ped, [x, y, z]| {
             let pos = Pos([x, y, z, 0.0]);
             // SAFETY: a character the remote module made, on the main thread.

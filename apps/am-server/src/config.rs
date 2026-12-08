@@ -23,7 +23,59 @@ pub struct ServerConfig {
     pub tick_rate: u32,
     /// Players receive the state of other players within this many metres.
     pub stream_radius: f32,
+    pub world: WorldConfig,
     pub permissions: Permissions,
+}
+
+/// The clock and weather all players share at start.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorldConfig {
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// `HH:MM`.
+    pub time: String,
+    /// Real milliseconds per game minute; 0 stops the clock. The game's
+    /// own clock runs at about 5500.
+    pub minute_ms: u32,
+    /// Weather type, such as SUNNY, CLOUDS, OVERCAST, RAIN, THUNDER.
+    pub weather: String,
+}
+
+impl Default for WorldConfig {
+    fn default() -> Self {
+        Self {
+            date: "2019-07-21".into(),
+            time: "12:00".into(),
+            minute_ms: 5500,
+            weather: "SUNNY".into(),
+        }
+    }
+}
+
+impl WorldConfig {
+    /// The configured start, in seconds since 1970 (game calendar).
+    pub fn start(&self) -> anyhow::Result<i64> {
+        let num = |s: &str| s.trim().parse::<u32>().ok();
+        let d: Vec<_> = self.date.split('-').map(num).collect();
+        let t: Vec<_> = self.time.split(':').map(num).collect();
+        let ([Some(year), Some(month), Some(day)], [Some(hour), Some(minute)]) =
+            (d.as_slice(), t.as_slice())
+        else {
+            anyhow::bail!("world.date must be YYYY-MM-DD and world.time HH:MM");
+        };
+        am_protocol::DateTime {
+            year: *year as i32,
+            month: *month,
+            day: *day,
+            hour: *hour,
+            minute: *minute,
+            second: 0,
+        }
+        .to_seconds()
+        .filter(|t| (0..am_protocol::limits::WORLD_YEARS * 31_557_600).contains(t))
+        .ok_or_else(|| anyhow::anyhow!("world.date or world.time is out of range"))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -48,6 +100,7 @@ impl Default for ServerConfig {
             ensure: Vec::new(),
             tick_rate: 20,
             stream_radius: 400.0,
+            world: WorldConfig::default(),
             permissions: Permissions::default(),
         }
     }
@@ -84,6 +137,16 @@ impl ServerConfig {
             self.stream_radius > 0.0 && self.stream_radius.is_finite(),
             "stream_radius must be positive"
         );
+        self.world.start()?;
+        anyhow::ensure!(
+            am_protocol::WorldState {
+                time: 0,
+                minute_ms: 0,
+                weather: self.world.weather.clone()
+            }
+            .valid(),
+            "world.weather must be an upper-case name such as SUNNY"
+        );
         Ok(())
     }
 }
@@ -98,6 +161,14 @@ resources_dir = "resources"
 ensure = ["hello"]
 tick_rate = 20
 stream_radius = 400.0
+
+[world]
+date = "2019-07-21"
+time = "12:00"
+# Real milliseconds per game minute (0 stops the clock).
+minute_ms = 5500
+# SUNNY, CLEAR, CLOUDS, OVERCAST, DRIZZLE, RAIN, THUNDER, ...
+weather = "SUNNY"
 
 [permissions.principals]
 # Players are identified by their key; `players` on the console shows it.
