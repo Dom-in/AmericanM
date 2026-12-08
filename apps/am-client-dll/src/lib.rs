@@ -8,17 +8,19 @@
 //! What it does today:
 //! 1. waits for larp to map the title (`larp-image-<hash>.dll`) and logs
 //!    where, refusing to go further on a build AmericanM does not know;
-//! 2. joins the server given by the launcher and downloads its resources.
+//! 2. joins the server given by the launcher and downloads its resources;
+//! 3. on a build with a known layout ([`player`]), reads the local player's
+//!    position 20 times a second and sends it as state datagrams.
 //!
-//! What it does not do yet, because it needs the game reverse-engineered
-//! first (docs/02-feasibility.md): read the player's position, start the
-//! sandbox instead of the story, spawn other players, run client scripts.
-//! Until then it sends no state at all rather than invented state.
+//! What it does not do yet, because it needs more of the game
+//! reverse-engineered (docs/02-feasibility.md): start the sandbox instead
+//! of the story, spawn other players, run client scripts.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub mod player;
 #[cfg(windows)]
 mod probe;
 
@@ -57,6 +59,9 @@ impl Log {
             std::fs::File::create(d.join("client.log")).ok()
         }))
     }
+    fn try_clone(&self) -> Self {
+        Self(self.0.as_ref().and_then(|f| f.try_clone().ok()))
+    }
     fn line(&mut self, text: &str) {
         if let Some(f) = &mut self.0 {
             let t = std::time::SystemTime::now()
@@ -82,13 +87,18 @@ pub fn run() {
     }
     let module = title_module_name(&build);
     #[cfg(windows)]
-    match wait_for_module(&module, Duration::from_secs(300)) {
-        Some(base) => log.line(&format!("title mapped: {module} at {base:#x}")),
+    let image = match wait_for_module(&module, Duration::from_secs(300)) {
+        Some(base) => {
+            log.line(&format!("title mapped: {module} at {base:#x}"));
+            Some(base)
+        }
         None => {
             log.line(&format!("{module} never appeared; stopping"));
             return;
         }
-    }
+    };
+    #[cfg(not(windows))]
+    let image: Option<usize> = None;
     #[cfg(windows)]
     if std::env::var_os("AMERICANM_PROBE").is_some_and(|v| v == "1") {
         match (
@@ -111,12 +121,17 @@ pub fn run() {
         log.line("no server given; sandbox without a connection");
         return;
     };
-    if let Err(e) = session(&server, &mut log) {
+    if let Err(e) = session(&server, &mut log, image, &build) {
         log.line(&format!("session ended: {e}"));
     }
 }
 
-fn session(server: &str, log: &mut Log) -> Result<(), Box<dyn std::error::Error>> {
+fn session(
+    server: &str,
+    log: &mut Log,
+    image: Option<usize>,
+    build: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("AMERICANM_HOME").ok_or("no AMERICANM_HOME")?);
     let paths = am_shared::Paths::at(home);
     let addr: std::net::SocketAddr = server.parse()?;
@@ -148,7 +163,46 @@ fn session(server: &str, log: &mut Log) -> Result<(), Box<dyn std::error::Error>
             "{} resources ready ({n} files downloaded)",
             s.resources.len()
         ));
-        log.line("position sync is off: reading the game's player state is not implemented yet");
+        // Other players' state, logged every 2 s until they can be shown in
+        // the game (needs ped spawning, M3).
+        let conn = s.conn.clone();
+        let me = s.player_id;
+        let mut others_log = log.try_clone();
+        tokio::spawn(async move {
+            let mut last_log = Instant::now() - Duration::from_secs(2);
+            while let Ok(d) = conn.read_datagram().await {
+                let Ok(am_protocol::ServerDatagram::States { players, .. }) =
+                    am_protocol::decode(&d)
+                else {
+                    continue;
+                };
+                if last_log.elapsed() >= Duration::from_secs(2) {
+                    last_log = Instant::now();
+                    let text: Vec<String> = players
+                        .iter()
+                        .filter(|(id, _)| *id != me)
+                        .map(|(id, st)| {
+                            format!("{id} at ({:.1}, {:.1}, {:.1})", st.pos[0], st.pos[1], st.pos[2])
+                        })
+                        .collect();
+                    if !text.is_empty() {
+                        others_log.line(&format!("others: {}", text.join(", ")));
+                    }
+                }
+            }
+        });
+        match (image, player::layout_for(build)) {
+            #[cfg(windows)]
+            (Some(image), Some(layout)) => {
+                let sender = s.state_sender();
+                let mut sync_log = log.try_clone();
+                log.line("position sync on (experimental, build b99f876b layout)");
+                let _ = std::thread::Builder::new()
+                    .name("americanm-sync".into())
+                    .spawn(move || sync(&sender, image, &layout, &mut sync_log));
+            }
+            _ => log.line("position sync is off: no player layout for this build"),
+        }
         while let Some(msg) = s.next().await? {
             log.line(&format!("{msg:?}"));
             if matches!(msg, am_protocol::ServerMsg::Kicked { .. }) {
@@ -157,6 +211,56 @@ fn session(server: &str, log: &mut Log) -> Result<(), Box<dyn std::error::Error>
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })
+}
+
+/// Reads the player 20 times a second and sends what it finds; sends
+/// nothing while there is no player (loading, menus).
+#[cfg(windows)]
+fn sync(
+    sender: &am_client_core::StateSender,
+    image: usize,
+    layout: &player::Layout,
+    log: &mut Log,
+) {
+    const PERIOD: Duration = Duration::from_millis(50);
+    let mut last: Option<(player::Reading, Instant)> = None;
+    let mut found = false;
+    let mut sent = 0u64;
+    while !sender.closed() {
+        let now = Instant::now();
+        let reading = player::read(&am_memscan::SelfProcess, image, layout);
+        if reading.is_some() != found {
+            found = reading.is_some();
+            log.line(match reading {
+                Some(r) => format!(
+                    "player found at ({:.1}, {:.1}, {:.1})",
+                    r.pos[0], r.pos[1], r.pos[2]
+                ),
+                None => "player not found (loading or menu); not sending".into(),
+            }.as_str());
+        }
+        if let Some(r) = reading {
+            let vel = match last {
+                Some((p, t)) => {
+                    let dt = now.duration_since(t).as_secs_f32().max(0.001);
+                    std::array::from_fn(|i| (r.pos[i] - p.pos[i]) / dt)
+                }
+                None => [0.0; 3],
+            };
+            sender.send(r.pos, vel, r.heading);
+            sent += 1;
+            if sent.is_multiple_of(1200) {
+                log.line(&format!(
+                    "sync: {sent} states sent; now ({:.1}, {:.1}, {:.1})",
+                    r.pos[0], r.pos[1], r.pos[2]
+                ));
+            }
+            last = Some((r, now));
+        } else {
+            last = None;
+        }
+        std::thread::sleep(PERIOD.saturating_sub(now.elapsed()));
+    }
 }
 
 #[cfg(windows)]

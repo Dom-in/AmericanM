@@ -19,10 +19,7 @@ fn built_dll() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let profile = exe
         .ancestors()
-        .find(|p| {
-            p.parent()
-                .is_some_and(|t| t.file_name().is_some_and(|n| n == "target"))
-        })
+        .find(|p| p.file_name().is_some_and(|n| n == "debug" || n == "release"))
         .unwrap()
         .to_owned();
     let mut found = vec![profile.join("americanm_client.dll")];
@@ -110,6 +107,10 @@ fn client_dll_joins_a_server_from_inside_a_host_process() {
         text.contains("1 resources ready (1 files downloaded)"),
         "{text}"
     );
-    assert!(text.contains("position sync is off"), "{text}");
+    // The stand-in title has no player record: reads fail safely and
+    // nothing is sent, but the process carries on.
+    assert!(text.contains("position sync on"), "{text}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!std::fs::read_to_string(&log).unwrap().contains("player found"));
     server.shutdown();
 }

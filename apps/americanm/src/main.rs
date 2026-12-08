@@ -2,6 +2,8 @@
 //! lives here first; the graphical launcher (roadmap M3) calls the same
 //! code. `americanm --help` lists everything.
 
+mod bot;
+
 use std::io::BufRead;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -64,6 +66,20 @@ enum Cmd {
     /// Join a server without the game (for testing servers and scripts):
     /// chat with stdin lines, `/command` for commands.
     Connect { address: String },
+    /// Emulated second player for testing sync on one PC: joins with a
+    /// throwaway key, walks a circle round `--around x,y,z`, then round the
+    /// first other player it receives (unless `--fixed`), printing them.
+    Bot {
+        address: String,
+        #[arg(long, default_value = "Bot")]
+        name: String,
+        #[arg(long, default_value_t = 6.0)]
+        radius: f32,
+        #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
+        around: [f32; 3],
+        #[arg(long)]
+        fixed: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -197,6 +213,11 @@ fn main() -> Result<()> {
         } => launch(&mut ctx, connect, dry_run, single_player, probe),
         Cmd::Servers { what } => servers(&mut ctx, what),
         Cmd::Connect { address } => connect(&mut ctx, &address),
+        Cmd::Bot { address, name, radius, around, fixed } => {
+            let sa = resolve(&address)?;
+            let pinned = am_net::known::KnownServers::load(&ctx.paths.known_servers_file())?.get(&address);
+            bot::run(&runtime()?, sa, pinned, bot::Options { name, radius, around, fixed })
+        }
     }
 }
 
@@ -708,4 +729,12 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
         s.close("bye").await;
         Ok(())
     })
+}
+
+fn parse_point(s: &str) -> std::result::Result<[f32; 3], String> {
+    let v: Vec<f32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f32>().map_err(|e| e.to_string()))
+        .collect::<std::result::Result<_, _>>()?;
+    <[f32; 3]>::try_from(v).map_err(|_| "expected x,y,z".into())
 }

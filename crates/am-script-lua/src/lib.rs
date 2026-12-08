@@ -125,7 +125,7 @@ impl LuaResource {
         });
         {
             let s = shared.clone();
-            lua.set_hook(
+            lua.set_global_hook(
                 HookTriggers::new().every_nth_instruction(10_000),
                 move |_, _| {
                     if Instant::now() > *s.deadline.lock().unwrap() {
@@ -639,6 +639,21 @@ mod tests {
                 || e.to_string().contains("time budget"),
             "{e}"
         );
+        // A loop inside a coroutine is stopped too (the hook reaches every
+        // thread, not only the main one).
+        let t = Instant::now();
+        for code in [
+            "coroutine.wrap(function() while true do end end)()",
+            "local c = coroutine.create(function() while true do end end) coroutine.resume(c)",
+        ] {
+            let r = LuaResource::new("co").unwrap();
+            let e = r.exec("t.lua", code);
+            assert!(
+                format!("{e:?}").contains("time budget") || e.is_ok(),
+                "{code}: {e:?}"
+            );
+        }
+        assert!(t.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

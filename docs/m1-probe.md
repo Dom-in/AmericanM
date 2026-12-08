@@ -15,7 +15,7 @@ $dll = Get-ChildItem target\release -Recurse -Filter americanm_client.dll | Sort
 Copy-Item $dll.FullName target\release\
 
 # Your existing shader cache, so nothing is compiled again:
-$env:LARP_CACHE_DIR = "D:\larp-run\cache"
+$env:LARP_CACHE_DIR = "<your existing larp cache folder>"
 .\target\release\americanm.exe config custom-larp D:\larp-amd-main\target\release\larp.exe
 .\target\release\americanm.exe launch --probe
 ```
@@ -43,3 +43,28 @@ walk, and press **F5** now and then. Chains that keep showing your position
 after a restart are the answer. Send `probe.log` and `probe-report.txt`; the
 winning chain becomes this build's entry in the client's offset table, and
 position sync is switched on.
+
+## Result for build b99f876b (2026-12-08)
+
+Found in a real session without the hotkeys. larp's own `LOCAL_PLAYER`
+global (title + `0xab56e38`, from `larp-hle/src/mousehook.rs`) holds a
+pointer to the local player's entity record, so no pointer-chain search
+was needed. `cargo run --release -p am-memscan --example peek -- <pid>
+<image base> ab56e38` lists the transforms inside that record.
+
+| What | Where | How it was checked |
+|---|---|---|
+| Player record | `*(title + 0xab56e38)`; 0 before a player exists | entity type byte `+0x30` = 3 (ped), as larp reads it |
+| World matrix | record `+0x40`: four rows of (x, y, z, w): right, forward, up, position | orthonormal rotation; follows the character in cutscenes and play |
+| Position | row 4 x, y, z: **local to a 32 m cell** | |
+| Cell | row 4 w lane as two i16: x (low half), y (high half) | 12 of 13 boundary crossings of NPC records in the same array (stride 0x100) give a continuous world position only for `world = cell * 32 + local`, e.g. x: cell -39 → -38, local -0.02 → -31.98 (both -1248.0) |
+
+The w lanes hold other packed data, so a NaN there is normal; the
+detector in `am-memscan` used to refuse such matrices and now checks only
+the rotation and the position. Heading is taken from the forward row
+(`atan2(-fx, fy)`, radians from +y).
+
+This is in `apps/am-client-dll/src/player.rs` (`B99F876B`); the client
+reads it 20 times a second in-process and sends it as state. Unverified so
+far: whether z has its own cell (all samples were between -4 and 21 m),
+and the heading convention against the game's own.

@@ -94,3 +94,81 @@ pub fn module_range(name: Option<&str>) -> Option<Region> {
         size: u32::from_le_bytes(size) as usize,
     })
 }
+
+/// Another process, opened for reading only (`PROCESS_VM_READ` and
+/// `PROCESS_QUERY_INFORMATION`): a development aid for watching the game
+/// from outside. Nothing is ever written.
+pub struct Process {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl Process {
+    pub fn open(pid: u32) -> Option<Self> {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+        };
+        // SAFETY: plain open; the handle is closed on drop.
+        let handle =
+            unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid) }.ok()?;
+        Some(Self { handle })
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: our handle, closed once.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.handle) };
+    }
+}
+
+impl Memory for Process {
+    fn regions(&self) -> Vec<Region> {
+        use windows::Win32::System::Memory::VirtualQueryEx;
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        loop {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries only; `mbi` is ours.
+            let n = unsafe {
+                VirtualQueryEx(
+                    self.handle,
+                    Some(at as *const _),
+                    &mut mbi,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            let p = mbi.Protect;
+            let rw = p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE;
+            let odd = (p.0 & (PAGE_GUARD.0 | PAGE_NOCACHE.0 | PAGE_WRITECOMBINE.0)) != 0;
+            if mbi.State == MEM_COMMIT && rw && !odd {
+                out.push(Region {
+                    base: mbi.BaseAddress as usize,
+                    size: mbi.RegionSize,
+                });
+            }
+            match (mbi.BaseAddress as usize).checked_add(mbi.RegionSize) {
+                Some(n) if n > at => at = n,
+                _ => break,
+            }
+        }
+        out
+    }
+
+    fn read(&self, addr: usize, buf: &mut [u8]) -> bool {
+        let mut got = 0usize;
+        // SAFETY: the OS checks the source range; `buf` is ours.
+        let ok = unsafe {
+            ReadProcessMemory(
+                self.handle,
+                addr as *const _,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                Some(&mut got),
+            )
+        };
+        ok.is_ok() && got == buf.len()
+    }
+}

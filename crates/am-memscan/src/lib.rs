@@ -19,7 +19,7 @@
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{SelfProcess, module_range};
+pub use win::{Process, SelfProcess, module_range};
 
 /// A readable, writable span of the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +69,11 @@ fn in_world(p: [f32; 3]) -> bool {
 
 /// The position of a transform stored at `m` in either layout.
 pub fn transform_position(m: &[f32; 16]) -> Option<([f32; 3], Layout)> {
-    if !m.iter().all(|v| v.is_finite()) {
+    // Only the rotation must be finite: the game keeps other data in the
+    // w lanes (build b99f876b packs the player's i16 cell pair into the
+    // position row's w, which reads as NaN). `in_world` checks positions.
+    let rot = [0, 1, 2, 4, 5, 6, 8, 9, 10];
+    if !rot.iter().all(|&i| m[i].is_finite()) {
         return None;
     }
     let rows = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
@@ -391,6 +395,26 @@ mod tests {
             transform_position(&m),
             Some(([500.0, 600.0, 10.0], Layout::Rows3x4))
         );
+    }
+
+    #[test]
+    fn accepts_packed_w_lanes_as_the_game_stores_them() {
+        // The local player's matrix as read from build b99f876b: w lanes
+        // hold other data, the position row's w an i16 pair (a NaN).
+        let words: [u32; 16] = [
+            0x3f7683e1, 0x3e8a1386, 0x1f312bf1, 0x00000000, //
+            0xbe8a1386, 0x3f7683e1, 0x206ab663, 0xbd6d9170, //
+            0x1ea529e3, 0xa06df616, 0x3f7fffff, 0xbd6d9170, //
+            0xc1d42856, 0xbff88d28, 0x4144b24c, 0xffa5ffaa,
+        ];
+        let m = words.map(f32::from_bits);
+        let (p, layout) = transform_position(&m).expect("recognised");
+        assert_eq!(layout, Layout::RowsPosLast);
+        assert!((p[0] + 26.52).abs() < 0.01 && (p[1] + 1.942).abs() < 0.01);
+        // A NaN in the rotation is still refused.
+        let mut bad = m;
+        bad[5] = f32::NAN;
+        assert!(transform_position(&bad).is_none());
     }
 
     #[test]

@@ -22,7 +22,7 @@ Details: [research](docs/01-research.md) · [feasibility](docs/02-feasibility.md
 
 ```powershell
 cargo build --release
-cargo test --workspace                       # 58 tests
+cargo test --workspace                       # 63 tests
 cargo test -p am-updater -- --ignored        # also asks GitHub
 ```
 
@@ -47,4 +47,5 @@ americanm-server --dir .\myserver --init          # example server.toml and `hel
 americanm-server --dir .\myserver                 # console: help, status, players, kick, ban, restart <res>, perf, quit
 americanm servers add 127.0.0.1:30120 ; americanm servers list
 americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello
+americanm bot 127.0.0.1:30120 --around -2755,-2916,12   # emulated 2nd player: walks round you, prints your position
 ```
