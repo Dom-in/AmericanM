@@ -1,6 +1,8 @@
 //! The client half of a session, independent of the game: the launcher's
 //! server browser, the in-game client and test bots all use it.
 
+pub mod entities;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

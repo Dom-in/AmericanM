@@ -657,6 +657,11 @@ pub trait EntityHost: Send + Sync {
     fn set_entity_bucket(&self, id: EntityId, bucket: u32) -> bool;
     fn player_bucket(&self, player: PlayerId) -> Option<u32>;
     fn set_player_bucket(&self, player: PlayerId, bucket: u32) -> bool;
+    /// Whether scripts may create, delete and move entities here (the
+    /// server); a client only reads its copy.
+    fn writable(&self) -> bool {
+        true
+    }
 }
 
 /// A model given by name (hashed) or by hash.
@@ -677,14 +682,23 @@ fn entity_id(id: i64) -> Option<EntityId> {
 }
 
 impl LuaResource {
-    /// The entity and routing bucket functions, backed by `host`:
-    /// `CreateVehicle`, `CreatePed`, `CreateObject`, `DeleteEntity`,
-    /// `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`,
-    /// `GetEntityModel`, `GetEntityType`, `NetworkGetEntityOwner`,
-    /// `GetAllVehicles`, `GetAllPeds`, `GetAllObjects`,
-    /// `Set/GetEntityRoutingBucket`, `Set/GetPlayerRoutingBucket`.
+    /// The entity and routing bucket functions, backed by `host` (see
+    /// [`install_entity_api`]).
     pub fn install_entities(&self, host: Arc<dyn EntityHost>) -> Result<()> {
-        let lua = &self.lua;
+        Ok(install_entity_api(&self.lua, host)?)
+    }
+}
+
+/// The entity and routing bucket functions, backed by `host`:
+/// `CreateVehicle`, `CreatePed`, `CreateObject`, `DeleteEntity`,
+/// `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`,
+/// `GetEntityModel`, `GetEntityType`, `NetworkGetEntityOwner`,
+/// `GetAllVehicles`, `GetAllPeds`, `GetAllObjects`,
+/// `Set/GetEntityRoutingBucket`, `Set/GetPlayerRoutingBucket`.
+/// A read-only host (a client's copy) gets no create, delete or bucket
+/// setters.
+pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<()> {
+    {
         let g = lua.globals();
         let full = || mlua::Error::RuntimeError("too many entities".into());
         let h = host.clone();
@@ -823,11 +837,24 @@ impl LuaResource {
             "GetPlayerRoutingBucket",
             lua.create_function(move |_, p: PlayerId| Ok(h.player_bucket(p)))?,
         )?;
+        let writable = host.writable();
         let h = host;
         g.set(
             "SetPlayerRoutingBucket",
             lua.create_function(move |_, (p, b): (PlayerId, u32)| Ok(h.set_player_bucket(p, b)))?,
         )?;
+        if !writable {
+            for name in [
+                "CreateVehicle",
+                "CreatePed",
+                "CreateObject",
+                "DeleteEntity",
+                "SetEntityRoutingBucket",
+                "SetPlayerRoutingBucket",
+            ] {
+                g.set(name, mlua::Value::Nil)?;
+            }
+        }
         Ok(())
     }
 }
@@ -963,6 +990,66 @@ mod tests {
             }]
         );
         assert!(r.run_command("nope", None, &[], "nope").is_none());
+    }
+
+    /// One vehicle, read only (a client's copy).
+    struct OneCar;
+    impl EntityHost for OneCar {
+        fn create(&self, _: EntityKind, _: u32, _: [f32; 3], _: f32) -> Option<EntityId> {
+            None
+        }
+        fn delete(&self, _: EntityId) -> bool {
+            false
+        }
+        fn get(&self, id: EntityId) -> Option<(EntityKind, u32, EntityState, Option<PlayerId>)> {
+            (id == 4).then(|| {
+                let state = EntityState {
+                    pos: [1.0, 2.0, 3.0],
+                    ..Default::default()
+                };
+                (EntityKind::Vehicle, 99, state, Some(2))
+            })
+        }
+        fn all(&self, _: Option<EntityKind>) -> Vec<EntityId> {
+            vec![4]
+        }
+        fn entity_bucket(&self, _: EntityId) -> Option<u32> {
+            Some(0)
+        }
+        fn set_entity_bucket(&self, _: EntityId, _: u32) -> bool {
+            false
+        }
+        fn player_bucket(&self, _: PlayerId) -> Option<u32> {
+            Some(0)
+        }
+        fn set_player_bucket(&self, _: PlayerId, _: u32) -> bool {
+            false
+        }
+        fn writable(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn read_only_hosts_have_no_create_or_delete() {
+        let r = LuaResource::new("look").unwrap();
+        r.install_entities(Arc::new(OneCar)).unwrap();
+        let actions = r
+            .exec(
+                "client.lua",
+                r#"local x, y, z = GetEntityCoords(GetAllVehicles()[1])
+                print(x, z, GetEntityModel(4), NetworkGetEntityOwner(4), GetEntityType(4))
+                print(CreateVehicle == nil, DeleteEntity == nil, SetPlayerRoutingBucket == nil)"#,
+            )
+            .unwrap();
+        let lines: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Log { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, ["1.0\t3.0\t99\t2\t2", "true\ttrue\ttrue"]);
     }
 
     #[test]

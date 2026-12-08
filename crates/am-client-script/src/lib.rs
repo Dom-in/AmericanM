@@ -414,6 +414,15 @@ impl ClientScript {
         self.take()
     }
 
+    /// The entity functions (`GetAllVehicles`, `GetEntityCoords`, ...) over
+    /// this client's copy of the server's entities.
+    pub fn install_entities(
+        &self,
+        host: std::sync::Arc<dyn am_script_lua::EntityHost>,
+    ) -> Result<()> {
+        Ok(am_script_lua::install_entity_api(&self.lua, host)?)
+    }
+
     pub fn threads(&self) -> usize {
         self.threads.count()
     }

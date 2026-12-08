@@ -921,18 +921,29 @@ fn session(
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
+        // The server's entities in this player's scope (OneSync-like), for
+        // client scripts now and the game once entities can be spawned.
+        let mirror: scripts::SharedMirror = Arc::new(Mutex::new(
+            am_client_core::entities::EntityMirror::new(s.player_id),
+        ));
         // Other players' state, logged every 2 s until they can be shown in
         // the game (needs ped spawning, M3).
         let conn = s.conn.clone();
         let me = s.player_id;
+        let datagram_mirror = mirror.clone();
         let mut others_log = log.try_clone();
         tokio::spawn(async move {
             let mut last_log = Instant::now() - Duration::from_secs(2);
             while let Ok(d) = conn.read_datagram().await {
-                let Ok(am_protocol::ServerDatagram::States { players, .. }) =
-                    am_protocol::decode(&d)
-                else {
-                    continue;
+                let players = match am_protocol::decode(&d) {
+                    Ok(am_protocol::ServerDatagram::States { players, .. }) => players,
+                    Ok(am_protocol::ServerDatagram::Entities { entities, .. }) => {
+                        if let Ok(mut m) = datagram_mirror.lock() {
+                            m.states(&entities);
+                        }
+                        continue;
+                    }
+                    _ => continue,
                 };
                 #[cfg(windows)]
                 {
@@ -1000,22 +1011,15 @@ fn session(
             }
         });
         {
-            let cache = paths.resource_cache();
+            let mut host = scripts::Host::with_files(paths.resource_cache(), files);
+            host.set_entities(Arc::new(scripts::MirrorHost(mirror.clone())));
             let ui_dir = paths.root.join("nui");
             let view = view.clone();
             let mut script_log = log.try_clone();
             let _ = std::thread::Builder::new()
                 .name("americanm-scripts".into())
                 .spawn(move || {
-                    script_loop(
-                        cache,
-                        ui_dir,
-                        files,
-                        &inbox,
-                        &outbox,
-                        &view,
-                        &mut script_log,
-                    )
+                    script_loop(host, ui_dir, &inbox, &outbox, &view, &mut script_log)
                 });
         }
 
@@ -1117,6 +1121,33 @@ fn session(
                     log.line(&format!("player {id} left: {reason}"));
                     let _ = to_scripts.send(ToScripts::PlayerLeft(id));
                 }
+                ServerMsg::EntityCreated(info) => {
+                    log.line(&format!(
+                        "entity {} in scope: {:?} {:08x} at ({:.1}, {:.1}, {:.1}), owner {:?}",
+                        info.id,
+                        info.kind,
+                        info.model,
+                        info.state.pos[0],
+                        info.state.pos[1],
+                        info.state.pos[2],
+                        info.owner
+                    ));
+                    if let Ok(mut m) = mirror.lock() {
+                        m.created(info);
+                    }
+                }
+                ServerMsg::EntityRemoved { id } => {
+                    log.line(&format!("entity {id} out of scope"));
+                    if let Ok(mut m) = mirror.lock() {
+                        m.removed(id);
+                    }
+                }
+                ServerMsg::EntityOwner { id, owner } => {
+                    log.line(&format!("entity {id} owner now {owner:?}"));
+                    if let Ok(mut m) = mirror.lock() {
+                        m.owner(id, owner);
+                    }
+                }
                 ServerMsg::Kicked { reason } => {
                     log.line(&format!("kicked: {reason}"));
                     break SessionEnd::Kicked(reason);
@@ -1177,9 +1208,8 @@ enum ToScripts {
 /// Ticks every resource's scripts about 100 times a second and carries out
 /// what they ask for; ends when the session does.
 fn script_loop(
-    cache: PathBuf,
+    mut host: scripts::Host,
     ui_dir: PathBuf,
-    files: scripts::FileIndex,
     inbox: &std::sync::mpsc::Receiver<ToScripts>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     view: &Mutex<GameView>,
@@ -1187,7 +1217,6 @@ fn script_loop(
 ) {
     use std::sync::mpsc::TryRecvError;
     const PERIOD: Duration = Duration::from_millis(10);
-    let mut host = scripts::Host::with_files(cache, files);
     let mut ui = Overlay::new(ui_dir);
     loop {
         let now = Instant::now();

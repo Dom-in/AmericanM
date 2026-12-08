@@ -1,40 +1,3 @@
-| `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
-
-### Entities and routing buckets
-
-The server keeps a registry of networked entities, in the style of
-OneSync. Each entity has an owner: the client that simulates it and sends
-its state. The server takes state only from the owner and passes it to
-the players that can see it.
-
-- **Ownership.** A new entity has no owner until a player is within 424 m
-  in its routing bucket; then the nearest one owns it. When the owner
-  leaves, goes out of range or changes bucket, the nearest fitting player
-  takes over. Script-made entities nobody can own are kept where they
-  are, without an owner.
-- **Scope.** A player sees the entities within 424 m in its own routing
-  bucket. Entering and leaving that range creates and removes them on
-  that client.
-- **Routing buckets.** Players and entities only see others in the same
-  bucket (0 by default).
-
-| Function | Notes |
-|---|---|
-| `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
-| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored |
-| `CreateObject(model, x, y, z)` | |
-| `DeleteEntity(id)` | true if it existed |
-| `DoesEntityExist(id)` | |
-| `GetEntityCoords(id)` | x, y, z, or nils |
-| `GetEntityHeading(id)`, `GetEntityModel(id)` | |
-| `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
-| `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
-| `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
-| `SetEntityRoutingBucket(id, bucket)`, `GetEntityRoutingBucket(id)` | |
-| `SetPlayerRoutingBucket(id, bucket)`, `GetPlayerRoutingBucket(id)` | |
-
-The registry and its network messages work; the game client does not yet
-make these entities in the game (vehicles are being worked on).
 # Scripting API (Lua, API version 1)
 
 AmericanM is a sandbox: the game gives the map and the players, and
@@ -200,6 +163,43 @@ rounds in a row.
 | `GetPlayerIdentifier(id)` | `key:<16 hex>`, the same for a player across sessions |
 | `GetPlayerPosition(id)` | x, y, z the player's game last reported, or nils |
 
+### Entities and routing buckets
+
+The server keeps a registry of networked entities, in the style of
+OneSync. Each entity has an owner: the client that simulates it and sends
+its state. The server takes state only from the owner and passes it to
+the players that can see it.
+
+- **Ownership.** A new entity has no owner until a player is within 424 m
+  in its routing bucket; then the nearest one owns it. When the owner
+  leaves, goes out of range or changes bucket, the nearest fitting player
+  takes over. Script-made entities nobody can own are kept where they
+  are, without an owner.
+- **Scope.** A player sees the entities within 424 m in its own routing
+  bucket. Entering and leaving that range creates and removes them on
+  that client.
+- **Routing buckets.** Players and entities only see others in the same
+  bucket (0 by default).
+
+| Function | Notes |
+|---|---|
+| `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
+| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored |
+| `CreateObject(model, x, y, z)` | |
+| `DeleteEntity(id)` | true if it existed |
+| `DoesEntityExist(id)` | |
+| `GetEntityCoords(id)` | x, y, z, or nils |
+| `GetEntityHeading(id)`, `GetEntityModel(id)` | |
+| `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
+| `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
+| `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
+| `SetEntityRoutingBucket(id, bucket)`, `GetEntityRoutingBucket(id)` | |
+| `SetPlayerRoutingBucket(id, bucket)`, `GetPlayerRoutingBucket(id)` | |
+
+The registry and its network messages work, and client scripts can read
+the entities in their scope. The game client does not yet make these
+entities in the game (vehicles are being worked on).
+
 ## Client functions
 
 Client scripts never call into the game directly. They read what
@@ -222,6 +222,8 @@ after the call.
 | `AddEventHandler(name, fn(...))` | |
 | `SetControlEnabled(name, enabled)` | Turns a control (see [Controls](#controls)) off or back on. Off, its keys do nothing and its pad button is held back too; it comes back on when the resource stops |
 | `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
+| `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
+| `DoesEntityExist(id)`, `GetEntityCoords(id)`, `GetEntityHeading(id)`, `GetEntityModel(id)`, `GetEntityType(id)`, `NetworkGetEntityOwner(id)` | As on the server, from this client's copy: positions are what the owner last sent. Clients cannot create, delete or move entities, or change buckets |
 
 ```lua
 -- client.lua: a speedometer
@@ -268,6 +270,7 @@ Built-in server events:
 | `playerDropped(reason)` | `source` is the player who left |
 | `chatMessage(name, text)` | |
 | `onResourceStart(name)`, `onResourceStop(name)` | |
+| `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
 
 ## Values
 
