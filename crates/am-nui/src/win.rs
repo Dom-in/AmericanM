@@ -22,7 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::http::{Response, StatusCode, header::CONTENT_TYPE};
+use wry::http::{
+    Response, StatusCode,
+    header::{CACHE_CONTROL, CONTENT_TYPE},
+};
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::{Command, Files, Inbox, Target, message_script, mime, split_request};
@@ -214,6 +217,9 @@ fn run(
                         match found {
                             Some((bytes, ty)) => Response::builder()
                                 .header(CONTENT_TYPE, ty)
+                                // Pages change with every build and a resource's
+                                // files with every start: never from the cache.
+                                .header(CACHE_CONTROL, "no-store")
                                 .body(Cow::Owned(bytes)),
                             None => Response::builder()
                                 .status(StatusCode::NOT_FOUND)

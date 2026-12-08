@@ -202,6 +202,25 @@ fn models(image: usize, notes: &mut Vec<String>) -> Vec<(u32, usize)> {
     out
 }
 
+/// Model type in a model info's byte at +0x99 (low 3 bits): 5 is a vehicle.
+const MODEL_TYPE_AT: usize = 0x99;
+pub const MODEL_TYPE_VEHICLE: u8 = 5;
+
+/// Every model in the pool as (name hash, type, index).
+pub fn model_census(image: usize) -> Vec<(u32, u8, u32)> {
+    let mut notes = Vec::new();
+    models(image, &mut notes)
+        .into_iter()
+        .filter_map(|(i, info)| {
+            Some((
+                read::<u32>(info + MODEL_NAME)?,
+                read::<u8>(info + MODEL_TYPE_AT)? & 7,
+                i,
+            ))
+        })
+        .collect()
+}
+
 /// The model for other players' characters: the one named
 /// `REMOTE_MODEL_NAME`, else the local player's own (the pool slot holding
 /// one of the pointers at the start of the character at `ped`).

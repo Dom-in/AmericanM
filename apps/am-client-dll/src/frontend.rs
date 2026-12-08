@@ -632,9 +632,83 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
     }
 }
 
+/// Where the menu's background pictures are: `<home>/backgrounds`, filled
+/// by the player (nothing ships there). The page picks one at random.
+const BACKGROUNDS: &str = "backgrounds";
+/// Under our pages' folders (the menu, the built-in loading screen):
+/// `bg/list.json` and `bg/<file>`.
+const BG_PREFIXES: [&str; 2] = ["menu/bg/", "loading/bg/"];
+
+fn is_picture(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".webp"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+        && !name.contains(['/', '\\', ':'])
+        && !name.starts_with('.')
+}
+
+/// The pictures in `dir`, sorted.
+fn pictures(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_picture(n))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A file of the menu's own besides the page: the background list or one
+/// background picture, from `home`.
+fn background_file(home: &std::path::Path, path: &str) -> Option<Vec<u8>> {
+    let rest = BG_PREFIXES.iter().find_map(|p| path.strip_prefix(p))?;
+    let dir = home.join(BACKGROUNDS);
+    if rest == "list.json" {
+        let names: Vec<String> = pictures(&dir).iter().map(|n| json_str(n)).collect();
+        return Some(format!("[{}]", names.join(",")).into_bytes());
+    }
+    is_picture(rest).then(|| std::fs::read(dir.join(rest)).ok())?
+}
+
+/// What our pages' resources serve besides the pages (see
+/// [`background_file`]).
+pub fn menu_file(path: &str) -> Option<Vec<u8>> {
+    let home = PathBuf::from(std::env::var_os("AMERICANM_HOME")?);
+    background_file(&home, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backgrounds_are_listed_and_served_only_from_their_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(BACKGROUNDS);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("b.JPG"), b"jpg").unwrap();
+        std::fs::write(dir.join("a.png"), b"png").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"no").unwrap();
+        std::fs::write(home.path().join("secret.png"), b"no").unwrap();
+        let get = |p: &str| background_file(home.path(), p);
+        assert_eq!(get("menu/bg/list.json").unwrap(), br#"["a.png","b.JPG"]"#);
+        assert_eq!(get("menu/bg/a.png").unwrap(), b"png");
+        assert_eq!(get("loading/bg/a.png").unwrap(), b"png");
+        assert_eq!(get("menu/bg/notes.txt"), None);
+        assert_eq!(get("menu/bg/../secret.png"), None);
+        assert_eq!(get("menu/bg/..\\secret.png"), None);
+        assert_eq!(get("menu/bg/missing.png"), None);
+        assert_eq!(get("menu/index.html"), None);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            background_file(empty.path(), "menu/bg/list.json").unwrap(),
+            b"[]"
+        );
+    }
 
     #[test]
     fn history_favorites_and_name_are_saved() {

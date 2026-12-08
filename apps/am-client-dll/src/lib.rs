@@ -281,6 +281,80 @@ fn hud_dump(home: PathBuf, base: usize) {
     }
 }
 
+/// Reverse-engineering aid (`AMERICANM_NATIVE_CALL`, see
+/// [`natives::parse_calls`]): our own native calls, made on a script thread
+/// 20 s after the world is ready, each result logged.
+#[cfg(windows)]
+fn native_experiment(base: usize, build: &str, spec: &str, log: &mut Log) {
+    let calls = natives::parse_calls(spec);
+    if calls.is_empty() {
+        log.line("native call experiment: nothing to call (bad AMERICANM_NATIVE_CALL)");
+        return;
+    }
+    while !loading::is_ready() {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_secs(20));
+    let pos = player::layout_for(build)
+        .and_then(|l| player::read(&am_memscan::SelfProcess, base, &l))
+        .map_or([0.0; 3], |r| r.pos);
+    log.line(&format!(
+        "native call experiment at ({:.1}, {:.1}, {:.1})",
+        pos[0], pos[1], pos[2]
+    ));
+    // Which models are what: the first argument of a create is often one.
+    let census = remote::model_census(base);
+    let mut by_type = [0usize; 8];
+    for (_, t, _) in &census {
+        by_type[usize::from(*t)] += 1;
+    }
+    let vehicles: Vec<String> = census
+        .iter()
+        .filter(|(_, t, _)| *t == remote::MODEL_TYPE_VEHICLE)
+        .map(|(h, _, _)| format!("{h:08x}"))
+        .collect();
+    log.line(&format!(
+        "models: {} by type {by_type:?}; vehicles: {}",
+        census.len(),
+        vehicles.join(" ")
+    ));
+    for (_, args) in &calls {
+        if let Some(natives::Arg::Raw(h)) = args.first()
+            && let Some((_, t, i)) = census.iter().find(|(n, _, _)| u64::from(*n) == *h)
+        {
+            log.line(&format!("model {h:#x}: type {t}, index {i}"));
+        }
+    }
+    for (rva, args) in calls {
+        // RVA 0: a pause (milliseconds), e.g. while a model loads.
+        if rva == 0 {
+            let ms = match args.first() {
+                Some(natives::Arg::Raw(v)) => *v,
+                _ => 1000,
+            };
+            std::thread::sleep(Duration::from_millis(ms));
+            continue;
+        }
+        let slots = natives::slots(&args, pos);
+        match natives::call(rva, &slots) {
+            Some(r) => log.line(&format!(
+                "native {rva:#x}({}) -> {:#x} {:#x}; buf0 {:x?}; buf1 {:x?}",
+                slots
+                    .iter()
+                    .map(|s| format!("{s:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                r[0],
+                r[1],
+                natives::buf_words(0, 6),
+                natives::buf_words(1, 6)
+            )),
+            None => log.line(&format!("native {rva:#x}: no script ran it within 2 s")),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 /// Our keyboard controls: bindings from `keybinds.txt` (written with every
 /// action commented out when missing), the pad hook, and the horn finder
 /// when asked for.
@@ -402,6 +476,13 @@ pub fn run() {
             if boot::supported(&build)
                 && std::env::var_os("AMERICANM_BOOT_SCREENS").is_none_or(|v| v != "1")
             {
+                // With a menu the world waits for a connect (AMERICANM_HOME:
+                // the menu's files; without it nothing would release it).
+                if std::env::var_os("AMERICANM_HOME").is_some()
+                    && std::env::var_os("AMERICANM_WORLD_AT_START").is_none_or(|v| v != "1")
+                {
+                    boot::hold();
+                }
                 match boot::install(base) {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
@@ -450,7 +531,9 @@ pub fn run() {
                             ));
                             let _ = natives::SKIP.set(skip);
                         }
-                        if record || !force.is_empty() || natives::SKIP.get().is_some() {
+                        // Always in: it is also how our own native calls run on a
+                        // script thread.
+                        {
                             let n = force.len();
                             match natives::install(base, record, force) {
                                 Ok(()) => {
@@ -458,6 +541,15 @@ pub fn run() {
                                         log.line(&format!(
                                             "native experiment: {n} first arguments forced"
                                         ));
+                                    }
+                                    if let Ok(spec) = std::env::var("AMERICANM_NATIVE_CALL") {
+                                        let mut l = log.try_clone();
+                                        let build = build.clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("americanm-native-call".into())
+                                            .spawn(move || {
+                                                native_experiment(base, &build, &spec, &mut l)
+                                            });
                                     }
                                     if record {
                                         log.line("native calls logged to logs/natives.log");
@@ -476,7 +568,11 @@ pub fn run() {
                                 .name("americanm-loading".into())
                                 .spawn(move || {
                                     loading::run(&mut l, dir, || {
-                                        boot::states().0 != 0 && game_window().is_some()
+                                        // After a connect lets the world load:
+                                        // the menu comes first.
+                                        boot::released()
+                                            && boot::states().0 != 0
+                                            && game_window().is_some()
                                     })
                                 });
                         }
@@ -539,15 +635,21 @@ fn front(log: &mut Log, image: Option<usize>, build: &str) {
     }
     let Some(home) = std::env::var_os("AMERICANM_HOME").map(PathBuf::from) else {
         log.line("no AMERICANM_HOME: no menu");
+        boot::release();
         return;
     };
-    // The menu comes once the boot is over (the loading screen has gone).
-    log.line("main menu: waiting for the world");
-    while !loading::is_ready() {
+    // The menu comes once the title's window is up and its boot waits for
+    // us (or, with the world let start, once the loading screen is gone).
+    log.line("main menu: waiting for the title");
+    while !(boot::released() && loading::is_ready()
+        || !boot::released() && boot::waiting() && game_window().is_some())
+    {
         std::thread::sleep(Duration::from_millis(200));
     }
-    log.line("main menu: world ready");
-    std::thread::sleep(Duration::from_millis(1600));
+    log.line("main menu: shown");
+    if boot::released() {
+        std::thread::sleep(Duration::from_millis(1600));
+    }
     {
         let dir = home.join("nui");
         let _ = std::thread::Builder::new()
@@ -737,6 +839,20 @@ fn session(
             {
                 log.line(&format!("loading screen from resource {}", r.name));
                 loading::use_page(&r.name, page);
+            }
+            // The first connect starts the world, under the server's loading
+            // screen; the session goes on once it is ready.
+            if !boot::released() {
+                log.line("starting the world");
+                loading::step("game", "Loading the world");
+                frontend::with(|f| f.show(frontend::Screen::Hidden));
+                boot::release();
+            }
+            while boot::installed() && !loading::is_ready() {
+                if left_by_request() {
+                    return Ok((SessionEnd::Left, None));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         // Other players' state, logged every 2 s until they can be shown in

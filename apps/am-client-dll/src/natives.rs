@@ -97,6 +97,139 @@ pub fn hash_at(rva: usize) -> Option<u64> {
         .then(|| hash_of(&code))?
 }
 
+/// A native call of ours, made on a script thread (see [`call`]).
+struct Job {
+    rva: usize,
+    args: Vec<u64>,
+    done: std::sync::mpsc::Sender<[u64; 4]>,
+}
+
+static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Calls the native whose handler is at `rva` with `args` (8-byte slots),
+/// on the next script thread that calls any native (natives expect to run
+/// there). Returns the first 32 bytes of the result, or `None` if no
+/// script ran within two seconds or the hook is not in.
+pub fn call(rva: usize, args: &[u64]) -> Option<[u64; 4]> {
+    if IMAGE.load(Ordering::Acquire) == 0 || args.len() > 32 {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    JOBS.lock().ok()?.push(Job {
+        rva,
+        args: args.to_vec(),
+        done: tx,
+    });
+    PENDING.store(true, Ordering::Release);
+    rx.recv_timeout(std::time::Duration::from_secs(2)).ok()
+}
+
+/// An argument of an experiment call (`AMERICANM_NATIVE_CALL`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Arg {
+    Raw(u64),
+    /// The player's position on an axis (0 x, 1 y, 2 z) plus an offset, as
+    /// the bits of an f32.
+    Pos(usize, f32),
+    /// A float, as its bits.
+    Float(f32),
+    /// A pointer to one of our zeroed 4 KiB buffers (`buf0`..`buf3`), for
+    /// arguments that are addresses of the caller's structs.
+    Buf(usize),
+}
+
+static BUFS: Mutex<[[u64; 512]; 4]> = Mutex::new([[0; 512]; 4]);
+
+/// The first words of buffer `i` (after a call wrote to it).
+pub fn buf_words(i: usize, n: usize) -> Vec<u64> {
+    BUFS.lock()
+        .map(|b| b[i.min(3)][..n.min(512)].to_vec())
+        .unwrap_or_default()
+}
+
+/// Parses `rva:arg,arg;rva:...`: hex RVA; arguments are hex (`0x..`),
+/// decimal integers, floats (`1.5f`), or `x`, `y`, `z` with an optional
+/// `+n`/`-n` (the player's position).
+pub fn parse_calls(spec: &str) -> Vec<(usize, Vec<Arg>)> {
+    spec.split(';')
+        .filter_map(|c| {
+            let (rva, args) = c.split_once(':').unwrap_or((c, ""));
+            let rva = rva.trim();
+            let rva = usize::from_str_radix(rva.strip_prefix("0x").unwrap_or(rva), 16).ok()?;
+            let args = args
+                .split(',')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(|a| {
+                    let axis = match a.as_bytes()[0] {
+                        b'x' => Some(0),
+                        b'y' => Some(1),
+                        b'z' => Some(2),
+                        _ => None,
+                    };
+                    if let Some(axis) = axis {
+                        let off = a[1..].trim_start_matches('+').parse::<f32>().unwrap_or(0.0);
+                        return Some(Arg::Pos(axis, off));
+                    }
+                    if let Some(i) = a.strip_prefix("buf").and_then(|d| d.parse::<usize>().ok()) {
+                        return (i < 4).then_some(Arg::Buf(i));
+                    }
+                    if let Some(f) = a.strip_suffix('f') {
+                        return f.parse().ok().map(Arg::Float);
+                    }
+                    match a.strip_prefix("0x") {
+                        Some(h) => u64::from_str_radix(h, 16).ok().map(Arg::Raw),
+                        None => a.parse::<i64>().ok().map(|v| Arg::Raw(v as u64)),
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((rva, args))
+        })
+        .collect()
+}
+
+/// The 8-byte slots for `args` with the player at `pos`.
+pub fn slots(args: &[Arg], pos: [f32; 3]) -> Vec<u64> {
+    args.iter()
+        .map(|a| match *a {
+            Arg::Raw(v) => v,
+            Arg::Pos(i, off) => u64::from((pos[i] + off).to_bits()),
+            Arg::Float(f) => u64::from(f.to_bits()),
+            Arg::Buf(i) => BUFS.lock().map_or(0, |mut b| b[i].as_mut_ptr() as u64),
+        })
+        .collect()
+}
+
+/// Runs the queued calls (on the script thread that just made a call).
+fn run_jobs() {
+    let jobs = JOBS
+        .lock()
+        .map(|mut j| std::mem::take(&mut *j))
+        .unwrap_or_default();
+    PENDING.store(false, Ordering::Release);
+    let image = IMAGE.load(Ordering::Acquire);
+    for job in jobs {
+        let mut argv = [0u64; 32];
+        argv[..job.args.len()].copy_from_slice(&job.args);
+        let mut ret = [0u64; 4];
+        // The context the interpreter builds: arguments at +0, the result
+        // at +8, the count at +0x10; the rest zero.
+        let mut ctx = [0u64; 32];
+        ctx[0] = argv.as_mut_ptr() as u64;
+        ctx[1] = ret.as_mut_ptr() as u64;
+        ctx[2] = job.args.len() as u64;
+        // SAFETY: a handler of this build called as the interpreter calls
+        // it, from a script thread; the caller of [`call`] chose it.
+        unsafe {
+            std::mem::transmute::<usize, extern "C" fn(usize)>(image + job.rva)(
+                ctx.as_mut_ptr() as usize
+            )
+        };
+        let _ = job.done.send(ret);
+    }
+}
+
 extern "C" fn on_native(ctx: usize, handler: usize) {
     if let Some(force) = FORCE.get() {
         let rva = handler.wrapping_sub(IMAGE.load(Ordering::Acquire));
@@ -120,7 +253,7 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
                 ((ctx + 0x10) as *const i32).read(),
             )
         };
-        let n = argc.clamp(0, 8) as usize;
+        let n = argc.clamp(0, 16) as usize;
         let args = (0..n)
             // SAFETY: `argc` slots of 8 bytes at `argv`.
             .map(|i| unsafe { ((argv + i * 8) as *const u64).read_unaligned() })
@@ -140,6 +273,9 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
     }
     // SAFETY: the call the interpreter was about to make.
     unsafe { std::mem::transmute::<usize, extern "C" fn(usize)>(handler)(ctx) };
+    if PENDING.load(Ordering::Acquire) {
+        run_jobs();
+    }
 }
 
 /// Sends the interpreter's native calls through [`on_native`].
@@ -170,6 +306,19 @@ pub fn install(image: usize, record: bool, force: Vec<(usize, u64)>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experiment_calls_parse_and_fill_the_position() {
+        let c = parse_calls("4504730:0x0a1b6cbe; 4bc8f60:0xa1b6cbe,x+3,y,z-1,1.5f,0,1");
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0], (0x450_4730, vec![Arg::Raw(0x0a1b_6cbe)]));
+        let s = slots(&c[1].1, [10.0, 20.0, 5.0]);
+        assert_eq!(s[1], u64::from(13.0f32.to_bits()));
+        assert_eq!(s[3], u64::from(4.0f32.to_bits()));
+        assert_eq!(s[4], u64::from(1.5f32.to_bits()));
+        assert_eq!(&s[5..], &[0, 1]);
+        assert!(parse_calls("zz:1").is_empty());
+    }
 
     #[test]
     fn force_list_parses() {

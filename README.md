@@ -49,3 +49,10 @@ americanm servers add 127.0.0.1:30120 ; americanm servers list
 americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12   # emulated 2nd player: walks round you, prints your position
 ```
+
+`americanm launch` without `--connect` opens the main menu first; the world
+only starts loading once you connect, under the server's loading screen
+(`AMERICANM_WORLD_AT_START=1` loads it behind the menu as before). The menu
+and the built-in loading screen show a random picture from the `backgrounds`
+folder in the AmericanM data folder (`.jpg`, `.png`, `.webp`; your own
+screenshots — nothing ships there).

@@ -23,8 +23,12 @@
     font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     overflow: hidden; user-select: none; cursor: default;
   }
-  /* The live world shows through, darkened toward the left where the list is. */
-  body { background: linear-gradient(90deg, rgba(8, 9, 11, .92) 0%, rgba(8, 9, 11, .72) 55%, rgba(8, 9, 11, .45) 100%); }
+  /* Opaque: a random picture from the player's backgrounds folder (or a
+     plain gradient), darkened toward the left where the list is. */
+  body { background: radial-gradient(120% 90% at 80% 20%, #1c2330 0%, #0b0d11 60%, #050608 100%); }
+  #bg { position: fixed; inset: 0; z-index: -1; background-size: cover; background-position: center; opacity: 0; transition: opacity .8s ease; }
+  #bg.on { opacity: 1; }
+  #bg::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgba(8, 9, 11, .9) 0%, rgba(8, 9, 11, .62) 55%, rgba(8, 9, 11, .3) 100%); }
   body.hidden { display: none; }
   button, input { font: inherit; color: inherit; }
   button { cursor: pointer; border: 0; background: none; }
@@ -115,6 +119,7 @@
 </style>
 </head>
 <body class="hidden">
+<div id="bg"></div>
 <div class="shell">
   <header>
     <div class="brand">American<span>M</span></div>
@@ -185,6 +190,14 @@
 </div>
 
 <script>
+  // A random background from <home>/backgrounds (served as bg/<file>).
+  fetch("bg/list.json").then((r) => r.ok ? r.json() : []).then((list) => {
+    if (!list.length) return;
+    const url = "bg/" + encodeURIComponent(list[Math.floor(Math.random() * list.length)]);
+    const img = new Image();
+    img.onload = () => { const bg = document.getElementById("bg"); bg.style.backgroundImage = `url("${url}")`; bg.classList.add("on"); };
+    img.src = url;
+  }).catch(() => {});
   const $ = (id) => document.getElementById(id);
   const post = (m) => window.ipc && window.ipc.postMessage(JSON.stringify(m));
   window.addEventListener("error", (e) => post({ op: "error", text: String(e.message) + " @" + e.lineno }));

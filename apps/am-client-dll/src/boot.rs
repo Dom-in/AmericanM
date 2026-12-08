@@ -111,6 +111,32 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 pub fn installed() -> bool {
     IMAGE.load(Ordering::Acquire) != 0
 }
+/// The world waits at the title's boot (session state 3) until [`release`]:
+/// the menu comes first, and a connect starts the world.
+static HELD: AtomicBool = AtomicBool::new(false);
+/// The boot reached the point where [`hold`] stops it.
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the world from starting until [`release`]. Call before [`install`].
+pub fn hold() {
+    HELD.store(true, Ordering::Relaxed);
+}
+
+/// Lets the world start (a connect, or no menu to wait in).
+pub fn release() {
+    HELD.store(false, Ordering::Relaxed);
+}
+
+/// Whether the world may start (nothing holds it).
+pub fn released() -> bool {
+    !HELD.load(Ordering::Relaxed)
+}
+
+/// Whether the boot got to the point where [`hold`] stops it.
+pub fn waiting() -> bool {
+    WAITING.load(Ordering::Relaxed)
+}
+
 static UI_SIGNALLED: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicUsize = AtomicUsize::new(0);
@@ -164,7 +190,10 @@ extern "C" fn no_flow() -> u64 {
 fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
     let session = read_u32(SESSION_STATE);
-    if session == 3 && !UI_SIGNALLED.swap(true, Ordering::Relaxed) {
+    if session == 3 {
+        WAITING.store(true, Ordering::Relaxed);
+    }
+    if session == 3 && released() && !UI_SIGNALLED.swap(true, Ordering::Relaxed) {
         // SAFETY: this build's function and data, on the main thread, as a
         // starting UI node would call it.
         unsafe {
