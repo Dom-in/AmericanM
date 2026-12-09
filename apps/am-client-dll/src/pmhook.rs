@@ -1,12 +1,13 @@
 //! The game's pause menu, trimmed: only the map and the settings entries
-//! stay, and the photo studio button at the bottom goes (build b99f876b
+//! stay, and the photo studio button at the bottom goes. And the map
+//! screen without its place categories and its story tabs (build b99f876b
 //! only).
 //!
 //! The menu's screen is built anew from its data each time it opens. An
 //! entry is a panel with an id of its own in that data, the same in every
 //! run, and the game's own "shown" bytes; with those cleared before the
 //! list is laid out, the game leaves the entry out: no gap, not
-//! selectable. The photo studio button is a record of the menu's input
+//! selectable. The map's category bar and its tabs are such panels too. The photo studio button is a record of the menu's input
 //! prompts (action, label, input); emptied before the menu takes it over,
 //! neither the prompt nor its button is there.
 //!
@@ -22,8 +23,10 @@ use windows::Win32::System::Memory::{
     VirtualProtect,
 };
 
-/// The panel class of the entries: vtable (rva) and its slots.
+/// The two panel classes looked at (the pause menu's entries and the map's
+/// category bar; the map's tabs): vtable (rva) and its slots.
 const PANEL_VT: (usize, usize) = (0x631_0470, 107);
+const ROW_VT: (usize, usize) = (0x631_00a0, 107);
 /// Where a panel's data id is, and its "shown" bytes (what it asks for and
 /// what it is).
 const PANEL_ID: usize = 0x80;
@@ -36,6 +39,10 @@ const DROP: [u64; 4] = [
     0xd59d_f070_770f_1a11,
 ];
 
+/// Taken off the map screen: the bar of place categories with their lists,
+/// and the tabs (the journal and the progress are the story's).
+const MAP_DROP: [u64; 2] = [0x2a1b_76ec_8646_b488, 0xfea1_fa60_8646_b488];
+
 /// The input prompt class: vtable (rva) and its slots.
 const PROMPT_VT: (usize, usize) = (0x61b_ea00, 28);
 /// A prompt's action, label, "has a label" and input.
@@ -46,11 +53,19 @@ const PROMPT_INPUT: usize = 0x98;
 /// The photo studio's action and label.
 const PHOTO_STUDIO: (u32, u32) = (0x7b52_6a93, 0x343a_a933);
 
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
+static MAP_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// The menu shows the kept entries only.
 pub fn trimmed() -> bool {
     TRIMMED.load(Ordering::Relaxed)
+}
+
+/// The map screen is just the map: no categories, no tabs. What opened them
+/// is for nothing then (see [`crate::input`]).
+pub fn map_only() -> bool {
+    MAP_ONLY.load(Ordering::Relaxed)
 }
 
 /// Could be an object of the game's heap (which sits above 4 GiB).
@@ -65,7 +80,8 @@ extern "system" fn on_panel(slot: u32, this: usize) {
     }
     // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
     unsafe {
-        if DROP.contains(&((this + PANEL_ID) as *const u64).read()) {
+        let id = ((this + PANEL_ID) as *const u64).read();
+        if (DROP.contains(&id) && trimmed()) || (MAP_DROP.contains(&id) && map_only()) {
             ((this + PANEL_SHOWN) as *mut u16).write(0);
         }
     }
@@ -73,7 +89,7 @@ extern "system" fn on_panel(slot: u32, this: usize) {
 
 /// Before each call on an input prompt.
 extern "system" fn on_prompt(slot: u32, this: usize) {
-    if slot == 0 || !heap(this) {
+    if slot == 0 || !heap(this) || !trimmed() {
         return;
     }
     // SAFETY: a live prompt the game is calling; all are 0xa0 bytes or more.
@@ -87,15 +103,19 @@ extern "system" fn on_prompt(slot: u32, this: usize) {
     }
 }
 
-/// Trims the game's pause menu from now on. Returns the calls watched.
-pub fn install(image: usize) -> Result<usize, String> {
-    if TRIMMED.swap(true, Ordering::SeqCst) {
+/// From now on trims the game's pause menu (`menu`) and the map screen
+/// (`map`). Returns the calls watched.
+pub fn install(image: usize, menu: bool, map: bool) -> Result<usize, String> {
+    if INSTALLED.swap(true, Ordering::SeqCst) {
         return Err("already installed".into());
     }
+    TRIMMED.store(menu, Ordering::Relaxed);
+    MAP_ONLY.store(map, Ordering::Relaxed);
     // SAFETY: this build's panel and prompt vtables.
     unsafe {
         Ok(
             hook_vtable(image, PANEL_VT, on_panel as *const () as usize)?
+                + hook_vtable(image, ROW_VT, on_panel as *const () as usize)?
                 + hook_vtable(image, PROMPT_VT, on_prompt as *const () as usize)?,
         )
     }
@@ -188,6 +208,7 @@ mod tests {
 
     #[test]
     fn only_the_story_entries_are_hidden() {
+        TRIMMED.store(true, Ordering::Relaxed);
         let mut panel = vec![0u64; 0x1d0 / 8];
         let at = panel.as_mut_ptr() as usize;
         let shown = |p: &[u64]| p[PANEL_SHOWN / 8] >> 32 & 0xffff_ffff;
@@ -201,6 +222,7 @@ mod tests {
 
     #[test]
     fn only_the_photo_studio_prompt_is_emptied() {
+        TRIMMED.store(true, Ordering::Relaxed);
         let mut prompt = vec![0u32; 0xb0 / 4];
         let at = prompt.as_mut_ptr() as usize;
         for (label, want) in [(PHOTO_STUDIO.1, 0), (0xd7ed_7f0c, 0xd7ed_7f0c)] {
