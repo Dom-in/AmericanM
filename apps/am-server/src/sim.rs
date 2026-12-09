@@ -22,9 +22,9 @@ use crate::entities::{self, Host, Scope, SharedHub, Viewer};
 use crate::grid::Grid;
 use crate::{Inbound, Out, ServerConfig, Shared, perms};
 
-/// Players listed per state datagram: ~30 bytes each stays well under a
-/// QUIC datagram's ~1200-byte budget.
-const STATES_PER_DATAGRAM: usize = 32;
+/// Players listed per state datagram: ~35 bytes each, at most ~73 with a
+/// movement action, stays under a QUIC datagram's ~1200-byte budget.
+const STATES_PER_DATAGRAM: usize = 15;
 /// Entity states per datagram: ~45 bytes each.
 const ENTITIES_PER_DATAGRAM: usize = 20;
 /// Most other players one player hears about.

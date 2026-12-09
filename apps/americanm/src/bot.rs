@@ -146,7 +146,7 @@ pub fn run(
                         }
                     }
                 }
-                sender.send(pos, vel, heading);
+                sender.send(pos, vel, heading, None);
                 if let Some(id) = *car_seen.lock().unwrap() {
                     seq += 1;
                     sender.send_entity(id, state(seq));

@@ -87,7 +87,7 @@ pub unsafe fn walk(ped: usize, speed: f32) -> bool {
     // SAFETY: the caller's promise; this build's lookups.
     unsafe {
         let handle = ((ped + 0x9c) as *const u32).read_volatile();
-        let obj = crate::boot::call::<extern "C" fn(u32) -> usize>(OBJECT_OF)(handle);
+        let obj = object(ped);
         if obj == 0 {
             return false;
         }
@@ -118,30 +118,69 @@ pub unsafe fn walk(ped: usize, speed: f32) -> bool {
     }
 }
 
+/// The object of the character with record `ped` (0: none yet).
+///
+/// # Safety
+/// `ped` is a live character record, on the game's main thread.
+pub unsafe fn object(ped: usize) -> usize {
+    // SAFETY: the caller's promise; this build's lookup.
+    unsafe {
+        let handle = ((ped + 0x9c) as *const u32).read_volatile();
+        crate::boot::call::<extern "C" fn(u32) -> usize>(OBJECT_OF)(handle)
+    }
+}
+
 /// The slot of `key` in a graph's parameter table, if it has one.
 ///
 /// # Safety
 /// `graph` is a live animation graph, on the main thread.
 unsafe fn param(graph: usize, key: u64) -> Option<usize> {
+    // SAFETY: the caller's promise.
+    unsafe { params(graph) }
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, slot)| slot)
+}
+
+/// Every parameter of a graph as (key, slot); the value is the u32 at
+/// slot+8.
+///
+/// # Safety
+/// As [`param`].
+pub unsafe fn params(graph: usize) -> Vec<(u64, usize)> {
+    let mut out = Vec::new();
     // SAFETY: the caller's promise; the table's layout in this build.
     unsafe {
         let groups = ((graph + PARAM_GROUP_COUNT) as *const u32).read_volatile() as usize;
         let base = ((graph + PARAM_GROUPS) as *const usize).read_volatile();
         if base == 0 || groups == 0 || groups > MAX_GROUPS {
-            return None;
+            return out;
         }
         for gi in 0..groups {
             let group = base + gi * PARAM_GROUP_SIZE;
             for s in 0..16 {
                 let used = ((group + s) as *const u8).read_volatile() & 0x80 == 0;
                 let slot = group + 0x10 + s * 16;
-                if used && (slot as *const u64).read_volatile() == key {
-                    return Some(slot);
+                if used {
+                    out.push(((slot as *const u64).read_volatile(), slot));
                 }
             }
         }
     }
-    None
+    out
+}
+
+/// The animation graph of the character with record `ped` (0: none yet).
+///
+/// # Safety
+/// As [`object`].
+pub unsafe fn graph(ped: usize) -> usize {
+    // SAFETY: the caller's promise; this build's lookup.
+    unsafe {
+        let handle = ((ped + 0x9c) as *const u32).read_volatile();
+        let anim = crate::boot::call::<extern "C" fn(u32) -> usize>(ANIMATION_OF)(handle);
+        if anim == 0 { 0 } else { anim + GRAPH }
+    }
 }
 
 #[cfg(test)]

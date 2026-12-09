@@ -26,6 +26,8 @@ use am_protocol::{ClientMsg, ServerMsg};
 use scripts::Effect;
 
 #[cfg(windows)]
+mod action;
+#[cfg(windows)]
 mod anim;
 #[cfg(windows)]
 pub mod boot;
@@ -649,6 +651,9 @@ pub fn run() {
                                     for n in vehicles::take_notes() {
                                         notes_log.line(&format!("vehicles: {n}"));
                                     }
+                                    for n in action::take_notes() {
+                                        notes_log.line(&format!("action: {n}"));
+                                    }
                                     for n in world::take_notes() {
                                         notes_log.line(&format!("world: {n}"));
                                     }
@@ -1115,6 +1120,7 @@ fn session(
                                 pos: st.pos,
                                 vel: st.vel,
                                 heading: st.heading,
+                                action: st.action.as_ref().map(action::from_wire),
                             },
                         )
                     }));
@@ -1809,7 +1815,8 @@ fn sync(
                 // Smooth the 20 Hz differences a little for the HUD.
                 speed += (v - speed) * 0.35;
             }
-            sender.send(r.pos, vel, r.heading);
+            let act = action::to_send().map(|(id, r)| action::to_wire(id, &r));
+            sender.send(r.pos, vel, r.heading, act);
             for a in vehicles::own_step(image) {
                 match a {
                     car::Action::Create {

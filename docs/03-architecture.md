@@ -50,8 +50,9 @@ user works today.
 ## 3.4 Networking
 
 - QUIC through quinn on one UDP port (default 30120). A reliable control stream carries
-  postcard frames; unreliable datagrams carry state (≤34 bytes per update); one
-  stream is used per file download.
+  postcard frames; unreliable datagrams carry state (≤35 bytes per update, ≤73
+  with a movement action, see `PlayerState::action`); one stream is used per file
+  download.
 - Servers use a stable self-signed certificate. Clients pin its BLAKE3 fingerprint on
   first contact and refuse a change.
 - Join: `Hello` (version, name, password, public key) → `Challenge(nonce)` →
@@ -61,7 +62,7 @@ user works today.
   datagrams per second, after which extras are dropped; a slow client's outbound
   queue (512) overflowing disconnects it.
 - Interest: a uniform grid. Each tick a player receives the states of others within
-  `stream_radius` (default 400 m), nearest first, at most 128, packed 32 per datagram.
+  `stream_radius` (default 400 m), nearest first, at most 128, packed 15 per datagram.
 - Interpolation and prediction are client-side and come with M3, once remote
   peds exist to move.
 

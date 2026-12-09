@@ -213,7 +213,14 @@ pub struct StateSender {
 }
 
 impl StateSender {
-    pub fn send(&self, pos: [f32; 3], vel: [f32; 3], heading: f32) {
+    /// This player's state, with the movement action it started lately.
+    pub fn send(
+        &self,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        heading: f32,
+        action: Option<am_protocol::Action>,
+    ) {
         let seq = self
             .seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -225,6 +232,7 @@ impl StateSender {
                 pos,
                 vel,
                 heading,
+                action,
             }),
         );
     }
@@ -258,7 +266,7 @@ impl Session {
     }
 
     pub fn send_state(&mut self, pos: [f32; 3], vel: [f32; 3], heading: f32) {
-        self.state_sender().send(pos, vel, heading);
+        self.state_sender().send(pos, vel, heading, None);
     }
 
     /// A handle for sending state from another thread while this session

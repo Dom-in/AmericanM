@@ -719,6 +719,14 @@ fn key_down(vk: u8) -> bool {
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
 
+/// Pad buttons the title read since [`take_buttons`] was last called.
+static SEEN_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The pad buttons the title read (any device) since the last call.
+pub fn take_buttons() -> u32 {
+    SEEN_BUTTONS.swap(0, Ordering::Relaxed)
+}
+
 type GetState = extern "system" fn(usize, *mut PadState) -> bool;
 
 extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> bool {
@@ -750,6 +758,7 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     merge(state, &f);
     state.buttons |= sim_pad;
     LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
+    SEEN_BUTTONS.fetch_or(state.buttons, Ordering::Relaxed);
     let now = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
     if let Ok(mut idle) = IDLE.lock()
         && let Some(rx) = idle.step(state, now)

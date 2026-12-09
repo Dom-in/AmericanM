@@ -307,6 +307,19 @@ fn tick() {
                 }
             }
         }
+        // The local character's movement actions, to send (and for the
+        // stand-ins to replay).
+        {
+            let image = IMAGE.load(Ordering::Acquire);
+            let here =
+                crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B);
+            // SAFETY: this build's global, on the main thread.
+            let ped = unsafe { ((image + LOCAL_PLAYER) as *const usize).read_volatile() };
+            if let Some(r) = here {
+                // SAFETY: the local character record (or 0), main thread.
+                unsafe { crate::action::watch(ped, r.pos) };
+            }
+        }
         crate::remote::tick(settled(), |ped, [x, y, z]| {
             let pos = Pos([x, y, z, 0.0]);
             // SAFETY: a character the remote module made, on the main thread.

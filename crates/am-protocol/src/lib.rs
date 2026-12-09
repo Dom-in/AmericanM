@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -397,6 +397,55 @@ pub struct PlayerState {
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub heading: f32,
+    /// A movement action (jump, vault, climb) the player's character
+    /// started lately; sent in a few states in a row, so receivers play
+    /// each `id` once.
+    pub action: Option<Action>,
+}
+
+/// A movement action as the sender's game requested it for its character.
+/// The request fields are the game's own (opaque here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Action {
+    /// Counts up (wrapping) per action of this player.
+    pub id: u8,
+    pub flags: u32,
+    pub conditions: u32,
+    pub variant: u32,
+    pub stage: u32,
+    /// The point it aims at (a ledge top), relative to `pos`, in
+    /// centimetres.
+    pub target: Option<[i16; 3]>,
+    /// Its direction, unit vector times 127.
+    pub direction: [i8; 3],
+}
+
+impl Action {
+    /// A target offset (m) in the wire's centimetres; None if out of range.
+    pub fn encode_target(t: [f32; 3]) -> Option<[i16; 3]> {
+        let ok = t
+            .iter()
+            .all(|v| v.is_finite() && (v * 100.0).abs() < i16::MAX as f32);
+        ok.then(|| t.map(|v| (v * 100.0).round() as i16))
+    }
+
+    pub fn target_m(&self) -> Option<[f32; 3]> {
+        self.target.map(|t| t.map(|v| v as f32 / 100.0))
+    }
+
+    pub fn encode_direction(d: [f32; 3]) -> [i8; 3] {
+        d.map(|v| {
+            if v.is_finite() {
+                (v.clamp(-1.0, 1.0) * 127.0).round() as i8
+            } else {
+                0
+            }
+        })
+    }
+
+    pub fn direction_unit(&self) -> [f32; 3] {
+        self.direction.map(|v| v as f32 / 127.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -680,9 +729,70 @@ mod tests {
             pos: [1.0, 2.0, 3.0],
             vel: [0.0; 3],
             heading: 1.5,
+            action: None,
         });
         assert_eq!(decode::<ClientDatagram>(&encode(&d)).unwrap(), d);
         assert!(encode(&d).len() <= 34);
+        // With a jump: still small.
+        let d = ClientDatagram::State(PlayerState {
+            seq: 9,
+            pos: [1.0, 2.0, 3.0],
+            vel: [0.0; 3],
+            heading: 1.5,
+            action: Some(Action {
+                id: 200,
+                flags: 0x160,
+                conditions: 0x0400_0800,
+                variant: 1,
+                stage: 3,
+                target: Action::encode_target([1.25, -0.5, 1.9]),
+                direction: Action::encode_direction([0.0, 1.0, f32::NAN]),
+            }),
+        });
+        assert_eq!(decode::<ClientDatagram>(&encode(&d)).unwrap(), d);
+        assert!(encode(&d).len() <= 56, "{}", encode(&d).len());
+        // The largest a listed player can be (the server packs 15 into one
+        // datagram of ~1200 bytes).
+        let worst = ServerDatagram::States {
+            tick: u32::MAX,
+            players: vec![
+                (
+                    PlayerId::MAX,
+                    PlayerState {
+                        seq: u32::MAX,
+                        action: Some(Action {
+                            id: 255,
+                            flags: u32::MAX,
+                            conditions: u32::MAX,
+                            variant: u32::MAX,
+                            stage: u32::MAX,
+                            target: Some([i16::MIN; 3]),
+                            direction: [-127; 3],
+                        }),
+                        ..Default::default()
+                    }
+                );
+                15
+            ],
+        };
+        assert!(encode(&worst).len() <= 1150, "{}", encode(&worst).len());
+    }
+
+    #[test]
+    fn action_fields_round_to_the_wire() {
+        let t = Action::encode_target([1.234, -0.5, 300.0]).unwrap();
+        assert_eq!(t, [123, -50, 30000]);
+        assert!(Action::encode_target([400.0, 0.0, 0.0]).is_none());
+        assert!(Action::encode_target([f32::NAN, 0.0, 0.0]).is_none());
+        let a = Action {
+            target: Some(t),
+            direction: Action::encode_direction([0.6, -0.8, 2.0]),
+            ..Default::default()
+        };
+        assert_eq!(a.direction, [76, -102, 127]);
+        let back = a.target_m().unwrap();
+        assert!((back[0] - 1.23).abs() < 1e-6 && (back[2] - 300.0).abs() < 1e-3);
+        assert!((a.direction_unit()[1] + 0.8).abs() < 0.01);
     }
 
     #[test]
