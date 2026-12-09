@@ -52,6 +52,10 @@ pub enum Effect {
         name: String,
         args: Vec<Value>,
     },
+    /// JSON for the loading page (`SendLoadingScreenMessage`).
+    LoadingMessage(String),
+    /// A script let the loading page close (`ShutdownLoadingScreenNui`).
+    LoadingShutdown,
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -292,6 +296,8 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
         },
         Output::Teleport(p) => Effect::Teleport(p),
         Output::LocalEvent { name, args } => Effect::LocalEvent { name, args },
+        Output::LoadingMessage(json) => Effect::LoadingMessage(json),
+        Output::LoadingShutdown => Effect::LoadingShutdown,
     })
 }
 
@@ -390,6 +396,7 @@ mod tests {
             scripts: vec!["client.lua".into()],
             ui_page: Some("ui/index.html".into()),
             loadscreen: None,
+            loadscreen_manual_shutdown: false,
         }
     }
 
@@ -408,6 +415,7 @@ mod tests {
             scripts: vec!["client.lua".into()],
             ui_page: None,
             loadscreen: None,
+            loadscreen_manual_shutdown: false,
         });
         assert_eq!(
             host.command("WHERE now"),
@@ -454,6 +462,7 @@ mod tests {
             scripts: vec!["client.lua".into()],
             ui_page: None,
             loadscreen: None,
+            loadscreen_manual_shutdown: false,
         });
         assert!(
             fx.iter()

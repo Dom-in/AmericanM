@@ -93,6 +93,10 @@ pub enum Output {
         name: String,
         args: Vec<Value>,
     },
+    /// `SendLoadingScreenMessage`: JSON for the loading page.
+    LoadingMessage(String),
+    /// `ShutdownLoadingScreenNui`: the loading page may close.
+    LoadingShutdown,
 }
 
 struct Shared {
@@ -301,6 +305,40 @@ impl ClientScript {
                 Ok(())
             })?,
         )?;
+        // The loading screen (FiveM's names): a JSON string or a table for
+        // the loading page, and the end of a manual-shutdown page.
+        let s = self.shared.clone();
+        g.set(
+            "SendLoadingScreenMessage",
+            lua.create_function(move |_, v: mlua::Value| {
+                let json = match &v {
+                    mlua::Value::String(t) => {
+                        let t = t.to_str()?;
+                        serde_json::from_str::<serde_json::Value>(&t)
+                            .map_err(|e| mlua::Error::runtime(format!("not JSON: {e}")))?;
+                        t.to_string()
+                    }
+                    _ => to_json(&v, 0)?.to_string(),
+                };
+                if json.len() > UI_MESSAGE_MAX {
+                    return Err(mlua::Error::RuntimeError(
+                        "loading screen message too large".into(),
+                    ));
+                }
+                s.push(Output::LoadingMessage(json));
+                Ok(true)
+            })?,
+        )?;
+        for name in ["ShutdownLoadingScreen", "ShutdownLoadingScreenNui"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| {
+                    s.push(Output::LoadingShutdown);
+                    Ok(())
+                })?,
+            )?;
+        }
 
         // Console commands (F8).
         let s = self.shared.clone();
@@ -718,6 +756,35 @@ mod tests {
         assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
         assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
         assert!(log(2).contains("false") && log(2).contains("own ped"));
+    }
+
+    #[test]
+    fn loading_screen_messages_and_shutdown() {
+        let mut s = ClientScript::new("ls").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                r#"
+                print(SendLoadingScreenMessage('{"eventName":"x"}'))
+                SendLoadingScreenMessage({ n = 2 })
+                print(pcall(SendLoadingScreenMessage, "not json"))
+                ShutdownLoadingScreenNui()
+                ShutdownLoadingScreen()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out[0],
+            Output::LoadingMessage(r#"{"eventName":"x"}"#.into())
+        );
+        assert_eq!(out[1], Output::Log("[ls] true".into()));
+        assert_eq!(out[2], Output::LoadingMessage(r#"{"n":2}"#.into()));
+        assert!(
+            matches!(&out[3], Output::Log(t) if t.contains("false")),
+            "{:?}",
+            out[3]
+        );
+        assert_eq!(out[4..], [Output::LoadingShutdown, Output::LoadingShutdown]);
     }
 
     #[test]

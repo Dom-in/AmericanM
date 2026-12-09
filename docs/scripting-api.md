@@ -32,7 +32,7 @@ again whenever the resource restarts. A full example is in
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
 - [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags
 - [Server functions](#server-functions)
-- [Client functions](#client-functions), controls
+- [Client functions](#client-functions): loading screen, controls
 - [Events](#events)
 - [Values](#values)
 - [Not available yet](#not-available-yet)
@@ -224,6 +224,8 @@ after the call.
 | `IsPauseMenuActive()` | The pause menu or another full-screen menu is up |
 | `GetGameTimer()` | Milliseconds since the resource started |
 | `SendNUIMessage(table)` | To the resource's `ui_page` as JSON; the page gets it as a `message` event (`event.data`) |
+| `SendLoadingScreenMessage(json)` | A JSON string or a table for the loading page (see [Loading screen](#loading-screen)); dropped once that page has closed |
+| `ShutdownLoadingScreenNui()`, `ShutdownLoadingScreen()` | Lets a page with `loadscreen_manual_shutdown` close |
 | `TriggerServerEvent(name, ...)` | Delivered only if a server resource called `RegisterNetEvent(name)` |
 | `TriggerEvent(name, ...)` | To every client resource's `AddEventHandler(name, …)` on this client, on the next tick |
 | `RegisterCommand(name, fn(source, args, raw))` | A command for the F8 console (`source` is 0). A line runs the first started resource's command of that name; lines no client resource handles go to the server |
@@ -253,6 +255,31 @@ they join, and on `TriggerEvent("spawn:respawn", player)` or the
 restricted `respawn` command; `examples/resources/baseevents` sends
 `baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat)
 to the server.
+
+### Loading screen
+
+A client page named `loadscreen` in `[client]` (and listed in `files`)
+replaces the built-in loading screen for everyone joining the server. It
+shows from the moment the client has the server's resources until the
+player stands at their spawn point, then fades out. With
+`loadscreen_manual_shutdown = true` it stays up after that until a client
+script calls `ShutdownLoadingScreenNui()` (at most two minutes more), so
+a server can finish its own setup first.
+
+The page gets the client's progress as `message` events:
+
+```js
+window.addEventListener("message", (e) => {
+  if (e.data.type !== "americanm:loading") return; // or a script's message
+  // e.data.steps: [{ stage, text, t }]  stage: "game", "pipelines",
+  //   "session", "server", "resources", "world", "spawn", …; t in seconds
+  // e.data.server: the server's name; e.data.done: the page closes soon
+});
+```
+
+`examples/resources/loadscreen` shows the server name, a progress bar and
+tips sent with `SendLoadingScreenMessage`, and shuts down on
+`playerSpawned`.
 
 ### Controls
 

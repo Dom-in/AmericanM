@@ -62,6 +62,11 @@ pub struct Side {
     /// of the built-in one (FiveM's `loadscreen`; must also be in `files`).
     #[serde(default)]
     pub loadscreen: Option<String>,
+    /// Client only: the loading page stays up after the player is placed,
+    /// until a client script calls `ShutdownLoadingScreenNui` (FiveM's
+    /// `loadscreen_manual_shutdown 'yes'`).
+    #[serde(default)]
+    pub loadscreen_manual_shutdown: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -216,6 +221,17 @@ impl Resource {
                 )));
             }
         }
+        if manifest.server.loadscreen_manual_shutdown || manifest.shared.loadscreen_manual_shutdown
+        {
+            return Err(invalid(
+                "loadscreen_manual_shutdown belongs in [client]".into(),
+            ));
+        }
+        if manifest.client.loadscreen_manual_shutdown && manifest.client.loadscreen.is_none() {
+            return Err(invalid(
+                "loadscreen_manual_shutdown needs a loadscreen page".into(),
+            ));
+        }
         Ok(Self {
             name,
             dir: dir.to_owned(),
@@ -269,6 +285,7 @@ impl Resource {
                 .collect(),
             ui_page: m.client.ui_page.as_ref().map(|p| p.replace('\\', "/")),
             loadscreen: m.client.loadscreen.as_ref().map(|p| p.replace('\\', "/")),
+            loadscreen_manual_shutdown: m.client.loadscreen_manual_shutdown,
         })
     }
 }
@@ -395,6 +412,45 @@ mod tests {
         let paths: Vec<_> = cv.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["sh.lua", "c.lua", "ui/i.html"]);
         assert_eq!(cv.files[0].blake3, *blake3::hash(b"-- sh.lua").as_bytes());
+    }
+
+    #[test]
+    fn the_example_resources_are_valid() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/resources");
+        let (all, errs) = scan(&dir);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(all.contains_key("loadscreen") && all.contains_key("spawn"));
+        for r in all.values() {
+            r.client_view().unwrap();
+        }
+    }
+
+    #[test]
+    fn manual_loadscreen_shutdown_needs_a_client_loadscreen() {
+        let t = tempfile::tempdir().unwrap();
+        res(
+            t.path(),
+            "ls",
+            "[client]\nfiles=[\"i.html\"]\nloadscreen=\"i.html\"\nloadscreen_manual_shutdown=true\n",
+            &["i.html"],
+        );
+        res(
+            t.path(),
+            "nopage",
+            "[client]\nloadscreen_manual_shutdown=true\n",
+            &[],
+        );
+        res(
+            t.path(),
+            "server",
+            "[server]\nloadscreen_manual_shutdown=true\n",
+            &[],
+        );
+        let (all, errs) = scan(t.path());
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        let cv = all["ls"].client_view().unwrap();
+        assert!(cv.loadscreen_manual_shutdown);
+        assert_eq!(cv.loadscreen.as_deref(), Some("i.html"));
     }
 
     #[test]
