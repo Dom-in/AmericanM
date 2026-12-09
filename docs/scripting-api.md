@@ -381,12 +381,49 @@ Built-in server events:
 
 | Event | Notes |
 |---|---|
+| `playerConnecting(name, setKickReason, deferrals)` | A player asks to join; `source` is the id they will get. `GetPlayerName(source)` and `GetPlayerIdentifier(source)` work, but they are not in `GetPlayers()` yet. See [Joining](#joining) |
 | `playerJoining` | `source` is the new player |
 | `playerDropped(reason)` | `source` is the player who left |
 | `chatMessage(name, text)` | |
 | `onResourceStart(name)`, `onResourceStop(name)` | |
 | `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
 | `playerEnteredScope(data)`, `playerLeftScope(data)` | `data.player` came into (or left) the scope of `data["for"]` (see [Entities and routing buckets](#entities-and-routing-buckets)); both are ids as strings, as in FiveM. A player who disconnects leaves no `playerLeftScope`; `playerDropped` covers it |
+
+### Joining
+
+`playerConnecting` lets resources refuse players or hold their join, as
+FiveM's deferrals do (whitelists, queues, checks against a database):
+
+```lua
+AddEventHandler("playerConnecting", function(name, setKickReason, deferrals)
+    local player = source
+    if name:find("admin") then
+        setKickReason("that name is reserved")
+        CancelEvent()                          -- refused, with that reason
+        return
+    end
+    deferrals.defer()                          -- hold the join
+    deferrals.update("Checking the whitelist...")  -- shown while they wait
+    SetTimeout(1000, function()
+        if IsWhitelisted(GetPlayerIdentifier(player)) then
+            deferrals.done()                   -- let them in
+        else
+            deferrals.done("whitelist only")   -- refused, with this reason
+        end
+    end)
+end)
+```
+
+- `CancelEvent()` refuses the player, with the reason from `setKickReason`
+  or "Connection refused". It only works in `playerConnecting`.
+- `deferrals.defer()` holds the join until `deferrals.done()`; every
+  handler that deferred must call it (or `done(reason)` to refuse). Joins
+  nobody held go through when the handlers return.
+- `deferrals.update(text)` shows `text` on the joining player's loading
+  screen.
+- A held join that hasn't ended after 10 minutes is refused. A player who
+  disconnects while held is forgotten.
+- `deferrals.presentCard` and `handover` are not available.
 
 Built-in client events:
 

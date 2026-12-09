@@ -824,7 +824,7 @@ fn session(
         #[cfg(windows)]
         loading::step("server", format!("Connecting to {server}"));
         let pinned = known.get(server);
-        let mut s = am_client_core::join(
+        let mut s = am_client_core::join_with(
             &am_client_core::JoinOptions {
                 addr,
                 name,
@@ -833,6 +833,21 @@ fn session(
                 pinned,
             },
             &identity,
+            // The server's resources hold the join (deferrals) and say why.
+            |text| {
+                log.line(&format!("server: {text}"));
+                #[cfg(windows)]
+                {
+                    loading::step("server", text.to_owned());
+                    frontend::with(|f| {
+                        f.show(frontend::Screen::Connecting {
+                            server: server.to_owned(),
+                            step: text.to_owned(),
+                            files: None,
+                        })
+                    });
+                }
+            },
         )
         .await?;
         if s.connected.first_contact {

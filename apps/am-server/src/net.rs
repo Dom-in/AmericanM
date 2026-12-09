@@ -10,7 +10,7 @@ use am_protocol::{ClientDatagram, ClientMsg, FileRequest, PROTOCOL_VERSION, Serv
 use anyhow::{Context, anyhow, bail};
 use tokio::time::timeout;
 
-use crate::{Inbound, Out, Shared};
+use crate::{Inbound, JoinReply, Out, Shared};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Control messages a client may send: a burst of 60, then 20 a second.
@@ -103,7 +103,7 @@ async fn session(
 
     let (out_tx, out_rx) = tokio::sync::mpsc::channel(512);
     let ping = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
     inbound
         .send(Inbound::Join {
             name,
@@ -114,9 +114,22 @@ async fn session(
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("server shutting down"))?;
-    let (player, welcome) = match reply_rx.await? {
-        Ok(x) => x,
-        Err(reason) => return reject(&mut send, &conn, &reason).await,
+    // Resources may hold the join (deferrals): their messages go to the
+    // client meanwhile.
+    let (player, welcome) = loop {
+        tokio::select! {
+            m = reply_rx.recv() => match m {
+                Some(JoinReply::Wait(text)) => {
+                    write_frame(&mut send, &ServerMsg::Deferral { text }).await?;
+                }
+                Some(JoinReply::Done(Ok(x))) => break x,
+                Some(JoinReply::Done(Err(reason))) => {
+                    return reject(&mut send, &conn, &reason).await;
+                }
+                None => bail!("server shutting down"),
+            },
+            _ = conn.closed() => bail!("left while joining"),
+        }
     };
     write_frame(&mut send, &welcome).await?;
 
