@@ -43,6 +43,8 @@ struct Player {
     suspicious_moves: u32,
     /// The entities this player was told about.
     scope: Scope,
+    /// The players in this player's scope at the last tick.
+    seen: BTreeSet<PlayerId>,
 }
 
 struct Running {
@@ -158,6 +160,16 @@ impl am_script_lua::ResourceHost for ResourceIndex {
 /// A command name (lowercase, without a leading `/`) and its arguments.
 /// Arguments are split on whitespace; a part in double quotes is one
 /// argument, without the quotes, as in FiveM's console.
+/// The table of `playerEnteredScope` and `playerLeftScope`, as FiveM gives
+/// it: `for` is the player whose scope changed, `player` who entered or
+/// left it, both as strings.
+fn scope_data(viewer: PlayerId, other: PlayerId) -> Value {
+    Value::Map(vec![
+        (Value::Str("for".into()), Value::Str(viewer.to_string())),
+        (Value::Str("player".into()), Value::Str(other.to_string())),
+    ])
+}
+
 fn split_command(line: &str) -> (String, Vec<String>) {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -390,6 +402,7 @@ impl Sim {
                 state: None,
                 suspicious_moves: 0,
                 scope: Scope::default(),
+                seen: BTreeSet::new(),
             },
         );
         self.hub().joined(id);
@@ -439,6 +452,9 @@ impl Sim {
         info!(id, name = %p.name, reason, "player left");
         self.store.lock().unwrap().drop_bag(&format!("player:{id}"));
         self.hub().left(id);
+        for other in self.players.values_mut() {
+            other.seen.remove(&id);
+        }
         self.broadcast(
             &ServerMsg::PlayerLeft {
                 id,
@@ -585,16 +601,36 @@ impl Sim {
         if self.players.len() < 2 {
             return;
         }
-        let mut grid = Grid::new(self.cfg.stream_radius.max(50.0) / 2.0);
+        // One grid a routing bucket: players only see their own bucket.
+        let buckets: BTreeMap<PlayerId, u32> = {
+            let hub = self.hub();
+            self.players
+                .keys()
+                .map(|id| (*id, hub.bucket(*id)))
+                .collect()
+        };
+        let mut grids: BTreeMap<u32, Grid> = BTreeMap::new();
         for (id, p) in &self.players {
             if let Some((s, _)) = p.state {
-                grid.insert(*id, s.pos);
+                grids
+                    .entry(buckets[id])
+                    .or_insert_with(|| Grid::new(self.cfg.stream_radius.max(50.0) / 2.0))
+                    .insert(*id, s.pos);
             }
         }
         let mut sends = Vec::new();
+        let mut scope_changes = Vec::new();
         for (id, p) in &self.players {
-            let Some((me, _)) = p.state else { continue };
-            let near = grid.near(*id, me.pos, self.cfg.stream_radius, MAX_VISIBLE);
+            let near = match (p.state, grids.get(&buckets[id])) {
+                (Some((me, _)), Some(grid)) => {
+                    grid.near(*id, me.pos, self.cfg.stream_radius, MAX_VISIBLE)
+                }
+                _ => Vec::new(),
+            };
+            let now: BTreeSet<PlayerId> = near.iter().copied().collect();
+            if now != p.seen {
+                scope_changes.push((*id, now));
+            }
             for chunk in near.chunks(STATES_PER_DATAGRAM) {
                 let players = chunk
                     .iter()
@@ -612,6 +648,20 @@ impl Sim {
         for (id, d) in sends {
             // Dropped if the queue is full: the next tick has newer data.
             let _ = self.players[&id].out.try_send(Out::Datagram(d));
+        }
+        for (id, now) in scope_changes {
+            let Some(p) = self.players.get_mut(&id) else {
+                continue;
+            };
+            let old = std::mem::replace(&mut p.seen, now);
+            let new = &self.players[&id].seen;
+            let entered: Vec<_> = new.difference(&old).copied().collect();
+            let left: Vec<_> = old.difference(new).copied().collect();
+            for (name, others) in [("playerEnteredScope", entered), ("playerLeftScope", left)] {
+                for other in others {
+                    self.emit(name, None, vec![scope_data(id, other)], false);
+                }
+            }
         }
     }
 

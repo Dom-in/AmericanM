@@ -518,6 +518,84 @@ async fn entities_owners_scope_and_buckets() {
     wait_for(&mut a, |m| matches!(m, ServerMsg::EntityRemoved { id: 1 })).await;
 }
 
+/// `playerEnteredScope` and `playerLeftScope` as players come near and
+/// part, and a routing bucket parts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn players_enter_and_leave_each_others_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/scope/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/scope/s.lua",
+        r#"
+        AddEventHandler("playerEnteredScope", function(d)
+            SendChatMessage(tonumber(d["for"]), "entered " .. d.player)
+        end)
+        AddEventHandler("playerLeftScope", function(d)
+            SendChatMessage(tonumber(d["for"]), "left " .. d.player)
+        end)
+        RegisterCommand("hide", function(src) SetPlayerRoutingBucket(src, 3) end)
+        "#,
+    );
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["scope".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let mut b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
+    let (ia, ib) = (a.player_id, b.player_id);
+    for _ in 0..3 {
+        a.send_state([0.0, 0.0, 10.0], [0.0; 3], 0.0);
+        b.send_state([50.0, 0.0, 10.0], [0.0; 3], 0.0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let said = |want: String| move |m: &ServerMsg| matches!(m, ServerMsg::Chat { text, .. } if *text == want);
+    wait_for(&mut a, said(format!("entered {ib}"))).await;
+    wait_for(&mut b, said(format!("entered {ia}"))).await;
+
+    // Another bucket: out of each other's scope, though 50 m apart.
+    b.send(&ClientMsg::Command {
+        line: "hide".into(),
+    })
+    .await
+    .unwrap();
+    wait_for(&mut a, said(format!("left {ib}"))).await;
+    wait_for(&mut b, said(format!("left {ia}"))).await;
+    // And Alice's datagrams no longer carry Bob (once those already on
+    // their way are read).
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let _ = a.next_datagram().await;
+        }
+    })
+    .await;
+    let clear = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            a.send_state([0.0, 0.0, 10.0], [0.0; 3], 0.0);
+            b.send_state([50.0, 0.0, 10.0], [0.0; 3], 0.0);
+            if let Ok(Ok(ServerDatagram::States { players, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), a.next_datagram()).await
+            {
+                assert!(players.iter().all(|(id, _)| *id != ib), "Bob still sent");
+            } else {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(clear.is_ok(), "Alice kept getting player states");
+}
+
 /// The example `spawn` resource: points from the ConVar, round robin, on
 /// the client's request.
 #[tokio::test]
