@@ -758,7 +758,9 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     state.buttons |= sim_pad;
     LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
     let now = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    if let Ok(mut idle) = IDLE.lock()
+    // Not in menus: on the pause map the right stick turns the map.
+    if ctx != Context::Menu
+        && let Ok(mut idle) = IDLE.lock()
         && let Some(rx) = idle.step(state, now)
     {
         state.axes[4] = rx;

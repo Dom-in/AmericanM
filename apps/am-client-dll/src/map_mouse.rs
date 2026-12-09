@@ -20,9 +20,9 @@
 
 /// How far the map moves in a second with the stick all the way, in client
 /// heights (measured in game at the map's default zoom).
-pub const PAN_SPEED: f32 = 0.55;
+pub const PAN_SPEED: f32 = 0.8;
 /// The stick's dead zone on the map: below it the map does not move.
-pub const STICK_DEAD: f32 = 0.25;
+pub const STICK_DEAD: f32 = 0.2;
 /// How long a wheel notch holds a trigger, in seconds.
 pub const NOTCH: f32 = 0.08;
 /// Movement (client heights) before a press counts as a drag, not a click.
