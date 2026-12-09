@@ -678,6 +678,28 @@ fn hold_spawn(image: usize, start: bool) {
     }
 }
 
+/// Whether the player is still being placed after the loading screen: the
+/// first placement has not happened, or a resource's spot has not held yet.
+pub fn placing() -> bool {
+    // Only after our own end of the loading screen (not with the title's
+    // own scripts running it).
+    if !installed() || !LOAD_ENDED.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !FIRST_PUT.load(Ordering::Relaxed) {
+        return true;
+    }
+    let spot = SCRIPT_SPOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    let holding = HOLD_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    spot && holding && !SPOT_DONE.load(Ordering::Relaxed)
+}
+
 /// The player has been put at the spawn (or a resource's spot) once.
 static FIRST_PUT: AtomicBool = AtomicBool::new(false);
 /// How long after the loading screen the first placement waits for a
