@@ -681,3 +681,85 @@ async fn example_spawn_resource_sends_players_to_spawn_points() {
         ]
     );
 }
+
+/// The example `scoreboard` resource and the `chat` one's server side:
+/// the list of everyone, and a player's line with their name.
+#[tokio::test]
+async fn example_scoreboard_and_chat_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    for (res, files) in [
+        (
+            "scoreboard",
+            [
+                "resource.toml",
+                "server.lua",
+                "client.lua",
+                "html/index.html",
+            ],
+        ),
+        (
+            "chat",
+            [
+                "resource.toml",
+                "server.lua",
+                "client.lua",
+                "html/index.html",
+            ],
+        ),
+    ] {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/resources")
+            .join(res);
+        for f in files {
+            write(
+                dir.path(),
+                &format!("resources/{res}/{f}"),
+                &std::fs::read_to_string(example.join(f)).unwrap(),
+            );
+        }
+    }
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["scoreboard".into(), "chat".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
+    let event = |want: &'static str| move |m: &ServerMsg| matches!(m, ServerMsg::Event { name, .. } if name == want);
+
+    a.send(&ClientMsg::Event {
+        name: "scoreboard:ask".into(),
+        args: encode_list(&[]),
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Event { args, .. } = wait_for(&mut a, event("scoreboard:list")).await else {
+        unreachable!()
+    };
+    let list = decode_list(&args).unwrap();
+    let text = format!("{list:?}");
+    for (id, name) in [(a.player_id, "Alice"), (b.player_id, "Bob")] {
+        assert!(
+            text.contains(&format!("Int({id})")) && text.contains(name),
+            "{text}"
+        );
+    }
+
+    a.send(&ClientMsg::Event {
+        name: "chat:say".into(),
+        args: encode_list(&[Value::Str("  hi\tall  ".into())]),
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Event { args, .. } = wait_for(&mut a, event("chatMessage")).await else {
+        unreachable!()
+    };
+    let args = decode_list(&args).unwrap();
+    assert_eq!(args[0], Value::Str("Alice".into()));
+    assert_eq!(args[2], Value::Str("hi all".into()));
+}

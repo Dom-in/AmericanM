@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>scoreboard</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: transparent;   /* the page draws over the game */
+      overflow: hidden;
+      font: 15px/1.4 "Segoe UI", sans-serif;
+      user-select: none;
+    }
+    #board {
+      position: absolute;
+      top: 12vh;
+      left: 50%;
+      width: min(420px, 80vw);
+      transform: translateX(-50%);
+      color: #f2f2f2;
+      background: rgba(12, 12, 14, 0.82);
+      border-radius: 6px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
+      transition: opacity 120ms ease;
+    }
+    #board.hidden { opacity: 0; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+      font-weight: 600;
+    }
+    header span { color: #9a9a9a; font-weight: 400; }
+    ol { list-style: none; margin: 0; padding: 4px 0; max-height: 60vh; overflow: hidden; }
+    li { display: flex; gap: 12px; padding: 4px 14px; }
+    li .id { width: 3ch; text-align: right; color: #9a9a9a; font-variant-numeric: tabular-nums; }
+    li .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    li .tag { color: #9a9a9a; font-size: 13px; }
+    li.me .name { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div id="board" class="hidden" aria-hidden="true">
+    <header>Players <span id="count"></span></header>
+    <ol id="rows"></ol>
+  </div>
+  <script>
+    const board = document.getElementById("board");
+    const rows = document.getElementById("rows");
+    const count = document.getElementById("count");
+
+    function row(p) {
+      const li = document.createElement("li");
+      if (p.me) li.className = "me";
+      const cell = (cls, text) => {
+        const s = document.createElement("span");
+        s.className = cls;
+        s.textContent = text;
+        li.appendChild(s);
+      };
+      cell("id", p.id);
+      cell("name", p.name);
+      cell("tag", p.me ? "you" : p.near ? "nearby" : "");
+      return li;
+    }
+
+    window.addEventListener("message", (e) => {
+      const m = e.data || {};
+      if (!m.show) {
+        board.classList.add("hidden");
+        return;
+      }
+      const list = Array.isArray(m.players) ? m.players : [];
+      rows.replaceChildren(...list.map(row));
+      count.textContent = list.length === 1 ? "1 online" : `${list.length} online`;
+      board.classList.remove("hidden");
+    });
+  </script>
+</body>
+</html>
