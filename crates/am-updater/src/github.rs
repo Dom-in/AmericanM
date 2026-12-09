@@ -147,11 +147,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_upstreams_answer() {
-        for (o, r) in [("iceboerg00", "larp-amd"), ("larpcity", "larp")] {
-            let list = releases(o, r, 5).unwrap();
-            assert!(!list.is_empty(), "{o}/{r}");
-            eprintln!("{o}/{r}: {} ({:?})", list[0].tag_name, list[0].published_at);
-            eprintln!("{:?}", head_commit(o, r, "main").unwrap());
-        }
+        let (o, r) = ("larpcity", "larp");
+        let list = releases(o, r, 5).unwrap();
+        assert!(!list.is_empty(), "{o}/{r}");
+        eprintln!("{o}/{r}: {} ({:?})", list[0].tag_name, list[0].published_at);
+        eprintln!("{:?}", head_commit(o, r, "main").unwrap());
     }
 }

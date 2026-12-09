@@ -1,8 +1,9 @@
 # AmericanM
 
 A multiplayer and modding platform for the Xbox Series build of the game,
-running on Windows through the **larp** translation layers: larp-amd for AMD
-cards, larp (larpcity) for NVIDIA cards. Written in Rust. GPL-3.0-or-later.
+running on Windows through LarpCity's **larp** translation layer
+([larpcity/larp](https://github.com/larpcity/larp)), its AMD build on Radeon
+cards and its NVIDIA build on GeForce cards. Written in Rust. GPL-3.0-or-later.
 
 AmericanM contains no game files, code or assets and never decrypts or downloads
 them. Sessions run the game as a **sandbox** (map and players); gameplay comes
@@ -37,8 +38,8 @@ americanm detect                                  # game, GPU, suggested layer
 americanm config game-dir D:\Games\XboxGame
 americanm config layer auto                       # or amd / nvidia
 americanm layer status                            # installed, newest, validated, upstream heads
-americanm layer install --tag amd-4.6             # verified download; keeps the old version
-americanm config custom-larp D:\larp-amd-main\target\release\larp.exe   # or use your own build
+americanm layer install --tag v1.3.0              # verified download; keeps the old version
+americanm config custom-larp D:\larp\target\release\larp.exe   # or use your own build
 americanm config name YourName
 americanm launch --connect 127.0.0.1:30120 --dry-run   # what would run
 americanm launch --connect 127.0.0.1:30120             # start (sandbox data folder)
