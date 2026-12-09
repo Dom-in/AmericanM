@@ -1792,7 +1792,14 @@ fn sync(
                     "the player died at ({:.1}, {:.1}, {:.1})",
                     r.pos[0], r.pos[1], r.pos[2]
                 )),
-                None => log.line("the player is no longer dead"),
+                None => {
+                    log.line("the player is no longer dead");
+                    if reading.is_some() {
+                        // The title brought them back (it doesn't always say
+                        // so otherwise): `americanm:gameRespawned`.
+                        boot::player_revived();
+                    }
+                }
             }
         }
         if let Some(r) = reading {

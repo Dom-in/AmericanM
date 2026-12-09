@@ -332,7 +332,7 @@ extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
         s.push((hash, allowed));
     }
     if hash == STORY_DIRECTOR && !allowed && is_respawn() {
-        GAME_RESPAWNS.fetch_add(1, Ordering::Relaxed);
+        respawn_seen(crate::death::Sign::Story);
         *RESPAWNED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     }
     if !allowed {
@@ -364,8 +364,9 @@ extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
 /// (after a death, or a fall out of the world), which the story would
 /// then fade in from black.
 const STORY_DIRECTOR: u32 = 0xf024_c932;
-/// The title respawned the local player this many times.
-static GAME_RESPAWNS: AtomicUsize = AtomicUsize::new(0);
+/// The title's respawns of the local player, from its two signs.
+static GAME_RESPAWNS: std::sync::Mutex<crate::death::Respawns> =
+    std::sync::Mutex::new(crate::death::Respawns::new());
 /// When it last did, until the screen is faded back in.
 static RESPAWNED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// How long after the title's respawn the screen comes back: a resource
@@ -375,9 +376,27 @@ const RESPAWN_FADE_IN: std::time::Duration = std::time::Duration::from_millis(15
 /// left to the hold).
 const RESPAWN_LAYERS: [u32; 3] = [0, 1, 3];
 
-/// Times the title respawned the local player (see [`STORY_DIRECTOR`]).
+/// Times the title respawned the local player: it asked for the story
+/// program (see [`STORY_DIRECTOR`]) or the player came back from the dead.
 pub fn game_respawns() -> usize {
-    GAME_RESPAWNS.load(Ordering::Relaxed)
+    GAME_RESPAWNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .count()
+}
+
+fn respawn_seen(sign: crate::death::Sign) {
+    GAME_RESPAWNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .seen(sign, std::time::Instant::now());
+}
+
+/// The local player was dead and is not any more: the title brought them
+/// back. It does not always ask for the story program then, so this counts
+/// as a respawn too (once, if the request also comes).
+pub fn player_revived() {
+    respawn_seen(crate::death::Sign::Revived);
 }
 
 /// A request for the story program now is a respawn: the player has been
