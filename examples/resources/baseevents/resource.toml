@@ -1,5 +1,5 @@
 version = "1.0.0"
-description = "Tells the server when a player gets into or out of a vehicle"
+description = "Tells the server when a player gets into or out of a vehicle, and when they die"
 author = "AmericanM"
 
 [client]

@@ -1,0 +1,179 @@
+//! Whether the local player's character is dead, read from the running
+//! title (build b99f876b only).
+//!
+//! Found by watching every component of the player's character while it
+//! died from lethal falls (three deaths, in two games) and survived smaller
+//! ones: one flag in character component 51 goes from 0 to 1 in the frame
+//! the character dies and stays 1 until the game brings the player back
+//! (about ten seconds later, when the title respawns them); it never moved
+//! while the player was alive (walking, smaller falls, teleports). Next to
+//! it a float runs up from 0 while dead. No health value was found in the
+//! character's components, so there is none here.
+//!
+//! The character's components are found the way the title does: the
+//! player record's handle gives an index into a table of component slots
+//! per character, and each component has a pool of fixed-size elements.
+//! Every read goes through [`Memory`], so a stale pointer is "not dead",
+//! never a crash.
+
+use am_memscan::Memory;
+
+/// Global holding the local player's entity record.
+const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+/// The character component table: slots per character (u32), the slot map
+/// (u16 per character and component) and the pools ({base, element size}).
+const COMP_STRIDE: usize = 0x0abb_eecc;
+const COMP_MAP: usize = 0x0abb_eed8;
+const COMP_POOLS: usize = 0x0abb_eee8;
+/// Component with the dead flag, and the flag's offset in it.
+const COMP_DEATH: usize = 51;
+const DEAD_FLAG: usize = 0xbf4;
+/// Entity record: type byte (3 = character) and handle.
+const RECORD_TYPE: usize = 0x30;
+const RECORD_HANDLE: usize = 0x9c;
+const TYPE_CHARACTER: u8 = 3;
+const HANDLE_INDEX: u32 = 0x0001_ffff;
+
+fn read<const N: usize>(mem: &dyn Memory, at: usize) -> Option<[u8; N]> {
+    let mut b = [0u8; N];
+    mem.read(at, &mut b).then_some(b)
+}
+
+fn u16_at(mem: &dyn Memory, at: usize) -> Option<u16> {
+    read(mem, at).map(u16::from_le_bytes)
+}
+
+fn u32_at(mem: &dyn Memory, at: usize) -> Option<u32> {
+    read(mem, at).map(u32::from_le_bytes)
+}
+
+/// A pointer that can be one: aligned, in user space, not near zero.
+fn ptr_at(mem: &dyn Memory, at: usize) -> Option<usize> {
+    let p = u64::from_le_bytes(read(mem, at)?);
+    (p >= 0x1_0000 && p >> 47 == 0 && p & 3 == 0).then_some(p as usize)
+}
+
+/// Whether the local player's character is dead; `None` when there is no
+/// player or the memory doesn't look as expected.
+pub fn dead(mem: &dyn Memory, image: usize) -> Option<bool> {
+    let record = ptr_at(mem, image + LOCAL_PLAYER)?;
+    if read::<1>(mem, record + RECORD_TYPE)?[0] != TYPE_CHARACTER {
+        return None;
+    }
+    let index = (u32_at(mem, record + RECORD_HANDLE)? & HANDLE_INDEX) as usize;
+    if index == HANDLE_INDEX as usize {
+        return None;
+    }
+    let stride = u32_at(mem, image + COMP_STRIDE)? as usize;
+    if !(COMP_DEATH + 1..=512).contains(&stride) {
+        return None;
+    }
+    let map = ptr_at(mem, image + COMP_MAP)?;
+    let pools = ptr_at(mem, image + COMP_POOLS)?;
+    let slot = u16_at(mem, map + (index * stride + COMP_DEATH) * 2)?;
+    if slot == 0xffff {
+        return None;
+    }
+    let pool = ptr_at(mem, pools + COMP_DEATH * 16)?;
+    let size = u64::from_le_bytes(read(mem, pools + COMP_DEATH * 16 + 8)?) as usize;
+    if !(DEAD_FLAG + 1..=0x4_0000).contains(&size) {
+        return None;
+    }
+    let comp = pool.checked_add(usize::from(slot).checked_mul(size)?)?;
+    Some(read::<1>(mem, comp + DEAD_FLAG)?[0] != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Sparse memory: unwritten bytes are unreadable.
+    #[derive(Default)]
+    struct Fake(HashMap<usize, u8>);
+
+    impl Fake {
+        fn put(&mut self, at: usize, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.0.insert(at + i, *b);
+            }
+        }
+    }
+
+    impl Memory for Fake {
+        fn regions(&self) -> Vec<am_memscan::Region> {
+            Vec::new()
+        }
+        fn read(&self, addr: usize, buf: &mut [u8]) -> bool {
+            for (i, b) in buf.iter_mut().enumerate() {
+                match self.0.get(&(addr + i)) {
+                    Some(v) => *b = *v,
+                    None => return false,
+                }
+            }
+            true
+        }
+    }
+
+    const IMAGE: usize = 0x7ff9_0000_0000;
+    const RECORD: usize = 0x2_0000_1000;
+    const MAP: usize = 0x3_0000_0000;
+    const POOLS: usize = 0x3_1000_0000;
+    const POOL: usize = 0x3_2000_0000;
+    const SIZE: usize = 0x33c0;
+    const STRIDE: usize = 0x4d;
+    const INDEX: usize = 1;
+    const SLOT: u16 = 2;
+
+    /// The player as seen in the game: character 1, component 51 in pool
+    /// slot 2; `flag` at the dead flag.
+    fn world(flag: u8) -> Fake {
+        let mut m = Fake::default();
+        m.put(IMAGE + LOCAL_PLAYER, &(RECORD as u64).to_le_bytes());
+        m.put(RECORD + RECORD_TYPE, &[TYPE_CHARACTER]);
+        m.put(
+            RECORD + RECORD_HANDLE,
+            &(0x0046_0000u32 | INDEX as u32).to_le_bytes(),
+        );
+        m.put(IMAGE + COMP_STRIDE, &(STRIDE as u32).to_le_bytes());
+        m.put(IMAGE + COMP_MAP, &(MAP as u64).to_le_bytes());
+        m.put(IMAGE + COMP_POOLS, &(POOLS as u64).to_le_bytes());
+        m.put(MAP + (INDEX * STRIDE + COMP_DEATH) * 2, &SLOT.to_le_bytes());
+        m.put(POOLS + COMP_DEATH * 16, &(POOL as u64).to_le_bytes());
+        m.put(POOLS + COMP_DEATH * 16 + 8, &(SIZE as u64).to_le_bytes());
+        m.put(
+            POOL + usize::from(SLOT) * SIZE + DEAD_FLAG,
+            &[flag, flag, 0, 0],
+        );
+        m
+    }
+
+    #[test]
+    fn reads_the_flag_of_the_players_character() {
+        assert_eq!(dead(&world(0), IMAGE), Some(false));
+        assert_eq!(dead(&world(1), IMAGE), Some(true));
+    }
+
+    #[test]
+    fn no_player_or_odd_memory_is_unknown() {
+        assert_eq!(dead(&Fake::default(), IMAGE), None);
+        let mut m = world(1);
+        m.put(IMAGE + LOCAL_PLAYER, &0u64.to_le_bytes());
+        assert_eq!(dead(&m, IMAGE), None);
+        // A vehicle record, not a character.
+        let mut m = world(1);
+        m.put(RECORD + RECORD_TYPE, &[2]);
+        assert_eq!(dead(&m, IMAGE), None);
+        // The character has no such component.
+        let mut m = world(1);
+        m.put(
+            MAP + (INDEX * STRIDE + COMP_DEATH) * 2,
+            &0xffffu16.to_le_bytes(),
+        );
+        assert_eq!(dead(&m, IMAGE), None);
+        // A table too narrow to hold component 51.
+        let mut m = world(1);
+        m.put(IMAGE + COMP_STRIDE, &20u32.to_le_bytes());
+        assert_eq!(dead(&m, IMAGE), None);
+    }
+}

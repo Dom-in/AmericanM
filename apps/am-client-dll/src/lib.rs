@@ -31,6 +31,8 @@ mod anim;
 pub mod boot;
 #[cfg(windows)]
 mod console;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod death;
 #[cfg(windows)]
 mod debug;
 #[cfg(windows)]
@@ -1596,6 +1598,7 @@ fn sync(
     let mut found = false;
     let mut seat = None;
     let mut speed = 0.0f32;
+    let mut dead = false;
     let mut sent = 0u64;
     while !sender.closed() {
         let now = Instant::now();
@@ -1618,6 +1621,17 @@ fn sync(
         if now_seat != seat {
             seat = now_seat;
             log.line(&format!("vehicle seat: {seat:?}"));
+        }
+        let now_dead = reading.is_some_and(|_| death::dead(mem, image).unwrap_or(false));
+        if now_dead != dead {
+            dead = now_dead;
+            match reading.filter(|_| dead) {
+                Some(r) => log.line(&format!(
+                    "the player died at ({:.1}, {:.1}, {:.1})",
+                    r.pos[0], r.pos[1], r.pos[2]
+                )),
+                None => log.line("the player is no longer dead"),
+            }
         }
         if let Some(r) = reading {
             let vel = match last {
@@ -1651,6 +1665,7 @@ fn sync(
             v.heading = reading.map_or(0.0, |r| r.heading);
             v.speed = speed;
             v.paused = paused;
+            v.dead = dead;
             v.seat = seat.map(|s| match s {
                 game_state::Seat::Driver => am_client_script::Seat::Driver,
                 game_state::Seat::Pilot => am_client_script::Seat::Pilot,

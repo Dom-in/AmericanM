@@ -43,7 +43,9 @@ player until a resource does. AmericanM therefore needs its own default set:
    running map (`map_name` metadata of the first started resource with
    spawn points) with `SetGameType`/`SetMapName`, for server lists.
 4. **`baseevents`**: can be built now on the client script runtime, because the
-   client already reads seat and position. Death events wait for health reads.
+   client already reads seat and position. It sends `onPlayerDied` and
+   `onPlayerWasted` when the player dies (the client reads a dead flag; the
+   killer and health are not known yet, so no `onPlayerKilled`).
 5. **`chat`**: belongs with the F8 console work (#3).
 
 The server should warn, not refuse, when `spawn` or `freeroam` is missing,
