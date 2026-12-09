@@ -1038,7 +1038,6 @@ fn session(
         }
         let cache = paths.resource_cache();
         let conn = s.conn.clone();
-        let control = s.control_sender();
         // Control messages are read in their own task: a frame read is not
         // cancel-safe, so it is never a `select!` branch.
         let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel();
@@ -1070,7 +1069,7 @@ fn session(
                             &mut *frontend::SERVER_COMMANDS.lock().unwrap_or_else(|e| e.into_inner()),
                         );
                         for line in cmds {
-                            let _ = control.send(&ClientMsg::Command { line }).await;
+                            let _ = to_scripts.send(ToScripts::Command(line));
                         }
                         match frontend::with(|f| f.next_request()) {
                             Some(frontend::Request::Disconnect) => break SessionEnd::Left,
@@ -1211,6 +1210,8 @@ enum ToScripts {
         value: am_protocol::Value,
     },
     PlayerLeft(am_protocol::PlayerId),
+    /// A console line: a client resource's command, or else the server's.
+    Command(String),
 }
 
 /// Client `TriggerEvent`s carried to the next tick, at most.
@@ -1248,6 +1249,14 @@ fn script_loop(
                     fx.extend(host.state(&bag, &key, value))
                 }
                 Ok(ToScripts::PlayerLeft(id)) => host.player_left(id),
+                Ok(ToScripts::Command(line)) => match host.command(&line) {
+                    Some(f) => fx.extend(f),
+                    None => {
+                        if outbox.send(ClientMsg::Command { line }).is_err() {
+                            return;
+                        }
+                    }
+                },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // The session ended: its pages go with it.

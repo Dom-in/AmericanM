@@ -2,7 +2,8 @@
 //! client's log and a command line (`ui/console/index.html`).
 //!
 //! Its own commands: `connect <address>`, `disconnect`, `quit`, `clear`,
-//! `help`; anything else goes to the server as a command (as `/name` in
+//! `help`; anything else runs a client resource's command (`RegisterCommand`)
+//! or, when none has it, goes to the server as a command (as `/name` in
 //! chat). Every client log line shows up here too.
 
 use std::collections::VecDeque;
@@ -121,7 +122,8 @@ pub fn parse(line: &str) -> Command {
     }
 }
 
-pub const HELP: &str = "connect <address>  join a server\ndisconnect         leave the server\nquit               close the game\nclear              empty this console\nanything else      runs a server command (/command in chat)";
+pub const HELP: &str = "connect <address>  join a server\ndisconnect         leave the server\nquit               close the game\nclear              empty this console\nanything else      a command of a client resource (RegisterCommand),
+                   or else the server's (/command in chat)";
 
 fn line_json((kind, text): &(Kind, String)) -> String {
     let k = match kind {

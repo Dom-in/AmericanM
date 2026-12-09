@@ -103,6 +103,8 @@ struct Shared {
     started: Instant,
     handlers: Mutex<HashMap<String, Vec<mlua::RegistryKey>>>,
     net_events: Mutex<HashSet<String>>,
+    /// `RegisterCommand`: console commands, by lowercase name.
+    commands: Mutex<HashMap<String, mlua::RegistryKey>>,
 }
 
 impl Shared {
@@ -138,6 +140,7 @@ impl ClientScript {
             started: Instant::now(),
             handlers: Mutex::new(HashMap::new()),
             net_events: Mutex::new(HashSet::new()),
+            commands: Mutex::new(HashMap::new()),
         });
         {
             let s = shared.clone();
@@ -299,6 +302,23 @@ impl ClientScript {
             })?,
         )?;
 
+        // Console commands (F8).
+        let s = self.shared.clone();
+        g.set(
+            "RegisterCommand",
+            lua.create_function(move |lua, (name, f): (String, Function)| {
+                if name.is_empty() || name.len() > 64 || name.contains(char::is_whitespace) {
+                    return Err(mlua::Error::runtime("bad command name"));
+                }
+                let key = lua.create_registry_value(f)?;
+                s.commands
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_ascii_lowercase(), key);
+                Ok(())
+            })?,
+        )?;
+
         // Events.
         let s = self.shared.clone();
         g.set(
@@ -402,6 +422,37 @@ impl ClientScript {
             return Vec::new();
         }
         self.local_event(name, args)
+    }
+
+    /// Whether this resource registered the console command `name`.
+    pub fn has_command(&self, name: &str) -> bool {
+        self.shared
+            .commands
+            .lock()
+            .unwrap()
+            .contains_key(&name.to_ascii_lowercase())
+    }
+
+    /// Runs a console command this resource registered, as FiveM calls it:
+    /// `(source, args, raw)` with source 0.
+    pub fn command(&mut self, name: &str, args: &[String], raw: &str) -> Vec<Output> {
+        let f: Option<Function> = self
+            .shared
+            .commands
+            .lock()
+            .unwrap()
+            .get(&name.to_ascii_lowercase())
+            .and_then(|k| self.lua.registry_value(k).ok());
+        if let Some(f) = f {
+            self.arm();
+            if let Err(e) = f.call::<()>((0, args.to_vec(), raw)) {
+                self.shared.push(Output::Log(format!(
+                    "[{}] command {name}: {e}",
+                    self.shared.resource
+                )));
+            }
+        }
+        self.take()
     }
 
     /// Runs the handlers of an event from this client (`TriggerEvent`, in
@@ -667,6 +718,25 @@ mod tests {
         assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
         assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
         assert!(log(2).contains("false") && log(2).contains("own ped"));
+    }
+
+    #[test]
+    fn console_commands_get_source_args_and_the_raw_line() {
+        let mut s = ClientScript::new("cmds").unwrap();
+        s.exec(
+            "a.lua",
+            r#"RegisterCommand("Hello", function(source, args, raw)
+                print(source, #args, args[2], raw)
+            end)"#,
+        )
+        .unwrap();
+        assert!(s.has_command("hello") && s.has_command("HELLO") && !s.has_command("bye"));
+        let out = s.command("hello", &["a".into(), "b".into()], "hello a b");
+        assert_eq!(out, [Output::Log("[cmds] 0\t2\tb\thello a b".into())]);
+        assert!(
+            s.exec("b.lua", r#"RegisterCommand("two words", function() end)"#)
+                .is_err()
+        );
     }
 
     #[test]
