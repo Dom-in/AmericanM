@@ -222,7 +222,10 @@ after the call.
 
 | Function | Notes |
 |---|---|
-| `GetPlayerServerId()` | This player's id on the server (0 before joining) |
+| `GetPlayerServerId(player?)` | A player's id on the server; without a player, or with `PlayerId()`, this player's (0 before joining) |
+| `GetActivePlayers()` | This player (`PlayerId()`, 0) and the players in its scope: the same routing bucket and near enough that the server sends their positions. Others are numbered by their server ids, so `GetPlayerServerId(p)` is `p` for them |
+| `GetPlayerName(player)`, `NetworkIsPlayerActive(player)` | For a player in `GetActivePlayers()`; otherwise `"**Invalid**"` and false, as in FiveM |
+| `GetPlayerFromServerId(id)` | The player for a server id: 0 for this player, the id for a player in scope, -1 otherwise |
 | `GetPlayerCoords()` | x, y, z, or nils before there is a player |
 | `GetPlayerHeading()` | Radians from +y, counter-clockwise |
 | `GetPlayerSpeed()` | Metres a second |

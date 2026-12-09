@@ -385,14 +385,6 @@ impl Sim {
             name: name.clone(),
         };
         self.broadcast(&ServerMsg::PlayerJoined(summary), None);
-        let players = self
-            .players
-            .iter()
-            .map(|(id, p)| PlayerSummary {
-                id: *id,
-                name: p.name.clone(),
-            })
-            .collect();
         self.players.insert(
             id,
             Player {
@@ -405,6 +397,15 @@ impl Sim {
                 seen: BTreeSet::new(),
             },
         );
+        // Everyone, this player too (its name may have been changed).
+        let players = self
+            .players
+            .iter()
+            .map(|(id, p)| PlayerSummary {
+                id: *id,
+                name: p.name.clone(),
+            })
+            .collect();
         self.hub().joined(id);
         self.world_dirty = true;
         self.shared.info.write().unwrap().players = self.players.len() as u16;

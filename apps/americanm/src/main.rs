@@ -724,7 +724,7 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
         }
         ctx.cfg.note_recent(address);
         ctx.save()?;
-        println!("joined {} as player {} ({} others online)", s.info.name, s.player_id, s.players.len());
+        println!("joined {} as player {} ({} others online)", s.info.name, s.player_id, s.players.len().saturating_sub(1));
         let n = s.sync_resources(&ctx.paths.resource_cache()).await?;
         println!("{} resources, {n} files downloaded", s.resources.len());
 

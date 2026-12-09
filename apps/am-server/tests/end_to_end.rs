@@ -105,7 +105,13 @@ async fn players_events_commands_resources_and_state() {
         ["base", "chat"]
     );
     let mut b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
-    assert_eq!(b.players.len(), 1);
+    // Everyone, Bob too.
+    assert_eq!(b.players.len(), 2);
+    assert!(
+        b.players
+            .iter()
+            .any(|p| p.id == b.player_id && p.name == "Bob")
+    );
     wait_for(
         &mut a,
         |m| matches!(m, ServerMsg::PlayerJoined(p) if p.name == "Bob"),

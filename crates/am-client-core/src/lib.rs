@@ -94,6 +94,7 @@ pub struct Session {
     pub connected: Connected,
     pub player_id: PlayerId,
     pub info: ServerInfo,
+    /// Everyone on the server, this player included.
     pub players: Vec<PlayerSummary>,
     pub resources: Vec<ClientResource>,
     /// The shared clock and weather at the time of joining.
