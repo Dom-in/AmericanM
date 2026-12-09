@@ -30,6 +30,8 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [REGISTER_COMMAND](ANM/REGISTER_COMMAND.md) (shared)
 - [REGISTER_NET_EVENT](ANM/REGISTER_NET_EVENT.md) (shared)
 - [SEND_CHAT_MESSAGE](ANM/SEND_CHAT_MESSAGE.md) (server)
+- [SET_GAME_TYPE](ANM/SET_GAME_TYPE.md) (server)
+- [SET_MAP_NAME](ANM/SET_MAP_NAME.md) (server)
 - [SET_TIMEOUT](ANM/SET_TIMEOUT.md) (shared)
 - [TRIGGER_CLIENT_EVENT](ANM/TRIGGER_CLIENT_EVENT.md) (server)
 - [TRIGGER_EVENT](ANM/TRIGGER_EVENT.md) (shared)

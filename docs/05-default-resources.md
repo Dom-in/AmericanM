@@ -37,8 +37,11 @@ player until a resource does. AmericanM therefore needs its own default set:
 2. **`map`** (mapmanager role): one current map resource, spawn points declared
    in the resource's own `resource.toml` instead of a Lua directive file.
    Simpler than mapmanager: no gametype switching until someone needs it.
-3. **`freeroam`** (basic-gamemode role): when the map starts, turn on
-   auto-spawn. This is the default a new server ensures.
+3. **`freeroam`** (basic-gamemode role), in `examples/resources/freeroam`.
+   `spawn` already spawns players at join and after a death, so free roam
+   needs no rules of its own; it names the game type ("Freeroam") and the
+   running map (`map_name` metadata of the first started resource with
+   spawn points) with `SetGameType`/`SetMapName`, for server lists.
 4. **`baseevents`**: can be built now on the client script runtime, because the
    client already reads seat and position. Death events wait for health reads.
 5. **`chat`**: belongs with the F8 console work (#3).

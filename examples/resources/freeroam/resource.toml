@@ -1,0 +1,6 @@
+version = "1.0.0"
+description = "The default game type: free roam. Names the game type and the running map for server lists"
+author = "AmericanM"
+
+[server]
+scripts = ["server.lua"]

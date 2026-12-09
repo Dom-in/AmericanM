@@ -237,6 +237,7 @@ Nesting in JSON is limited to 32 levels.
 | `IsPlayerAceAllowed(id, permission)` | Whether the player holds `permission` (see [Permissions](#permissions)); false for no such player |
 | `IsAceAllowed(permission)` | Whether this resource (principal `resource.<name>`) holds `permission` |
 | `GetGameName()` | `"gta6"`: the game AmericanM runs |
+| `SetGameType(name)` / `SetMapName(name)` | What server lists show for this server: the game type ("Freeroam") and the map. One line, at most 64 characters; `""` clears it. The in-game server browser and the console `status` line show them |
 | `os.time(t?)`, `os.date(format?, t?)`, `os.difftime(a, b)` | Lua's own, in UTC (a leading `!` changes nothing). `os.date` knows `*t` and the usual `%` codes (`%Y %m %d %H %M %S %p %A %B %j %F %T %c` and more); an unknown code is an error. `os.time(t)` rolls over out-of-range fields, as Lua does |
 | `os.clock()` | Seconds since the resource's Lua state was made, with a fraction: for measuring how long something takes |
 
@@ -422,7 +423,9 @@ AmericanM: `examples/resources/spawn` sends each player to one of the
 points in the `spawn_points` ConVar (`"x,y,z; x,y,z"`) and in started map
 resources' `spawnpoint` metadata (`examples/resources/map-start`), in turn, when
 they join, and on `TriggerEvent("spawn:respawn", player)` or the
-restricted `respawn` command; `examples/resources/baseevents` sends
+restricted `respawn` command; `examples/resources/freeroam` is the default
+game type (it sets `SetGameType("Freeroam")` and the running map's
+`map_name` metadata as the map name); `examples/resources/baseevents` sends
 `baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat)
 to the server; `examples/resources/chat` is a text chat (`T` to type,
 `Enter` to send, lines starting with `/` run commands) built on

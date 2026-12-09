@@ -88,6 +88,23 @@ pub enum Action {
         player: PlayerId,
         op: ConnectOp,
     },
+    /// `SetGameType`: the game type server lists show.
+    GameType(String),
+    /// `SetMapName`: the map name server lists show.
+    MapName(String),
+}
+
+/// Longest game type or map name, in characters.
+pub const GAME_INFO_MAX: usize = 64;
+
+/// `SetGameType`/`SetMapName` text as kept: control characters become
+/// spaces, outer spaces go, and it is cut to [`GAME_INFO_MAX`] characters.
+pub fn game_info_text(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clean.trim().chars().take(GAME_INFO_MAX).collect()
 }
 
 /// FiveM's `playerConnecting` decisions: `deferrals.defer/update/done` and
@@ -481,6 +498,23 @@ impl LuaResource {
                         s.push(Action::Command(format!("{cmd} {name}")));
                     }
                     Ok(ok)
+                })?,
+            )?;
+        }
+        // What the server runs, for server lists: FiveM's gametype and
+        // mapname. One line of at most GAME_INFO_MAX characters.
+        for (f, map) in [("SetGameType", false), ("SetMapName", true)] {
+            let s = self.shared.clone();
+            g.set(
+                f,
+                lua.create_function(move |_, text: String| {
+                    let text = game_info_text(&text);
+                    s.push(if map {
+                        Action::MapName(text)
+                    } else {
+                        Action::GameType(text)
+                    });
+                    Ok(())
                 })?,
             )?;
         }
@@ -1534,6 +1568,31 @@ mod tests {
         fn read_file(&self, name: &str, path: &str) -> Option<Vec<u8>> {
             (name == "map" && path == "a.txt").then(|| b"one two".to_vec())
         }
+    }
+
+    #[test]
+    fn game_type_and_map_name_are_one_clean_line() {
+        let r = LuaResource::new("freeroam").unwrap();
+        let long = "m".repeat(100);
+        let acts = r
+            .exec(
+                "s.lua",
+                &format!(
+                    r#"SetGameType("  Free\nroam ")
+                    SetMapName("{long}")
+                    SetMapName("")"#
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            acts,
+            [
+                Action::GameType("Free roam".into()),
+                Action::MapName("m".repeat(GAME_INFO_MAX)),
+                Action::MapName(String::new()),
+            ]
+        );
+        assert_eq!(game_info_text("\tżółw\u{7}"), "żółw");
     }
 
     #[test]

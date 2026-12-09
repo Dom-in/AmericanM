@@ -1203,3 +1203,51 @@ async fn ported_resources_guard_starts_save_files_and_check_aces() {
         "kept"
     );
 }
+
+/// The example `freeroam` resource names the game type and the running
+/// map in the server's info, and takes them back when it stops.
+#[tokio::test]
+async fn example_freeroam_names_game_type_and_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/resources");
+    for f in [
+        "freeroam/resource.toml",
+        "freeroam/server.lua",
+        "map-start/resource.toml",
+    ] {
+        write(
+            dir.path(),
+            &format!("resources/{f}"),
+            &std::fs::read_to_string(examples.join(f)).unwrap(),
+        );
+    }
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["freeroam".into(), "map-start".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (info, _, _) = query(h.addr, None).await.unwrap();
+    assert_eq!(info.game_type, "Freeroam");
+    // Started after freeroam: picked up through onResourceStart.
+    assert_eq!(info.map_name, "Sandbox start");
+
+    h.inbound
+        .send(Inbound::Console("stop map-start".into()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (info, _, _) = query(h.addr, None).await.unwrap();
+    assert_eq!(
+        (info.game_type.as_str(), info.map_name.as_str()),
+        ("Freeroam", "")
+    );
+
+    h.inbound
+        .send(Inbound::Console("stop freeroam".into()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (info, _, _) = query(h.addr, None).await.unwrap();
+    assert_eq!(info.game_type, "");
+}
