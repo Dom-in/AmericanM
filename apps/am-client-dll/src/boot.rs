@@ -90,6 +90,12 @@ const LOAD_REQUEST_END: usize = 0x01cd_70a0;
 /// The UI flow's fade node calls it with mode 2 and extra 0 as it leaves,
 /// right before it asks for the end of the loading screen.
 const START_FADE: usize = 0x01d8_7eb0;
+/// Fades the screen to a colour: `fn(ms: u32, a: u32, argb: *const u32, layer: u32, c: u32)`,
+/// as the fade node's other branch does (a = 1). A fade stays until one on
+/// the same layer replaces it.
+const FADE_TO: usize = 0x03dd_c2b0;
+/// The fade layer the UI flow's fade node (and [`START_FADE`] here) uses.
+const FADE_LAYER: u32 = 2;
 /// Moves an entity: `fn(entity, pos: *const [f32; 4])`, `pos` 16-byte
 /// aligned world x, y, z (the entity's cell is worked out from them).
 const TELEPORT: usize = 0x05cb_faf0;
@@ -607,6 +613,7 @@ fn hold_spawn(image: usize, start: bool) {
     let Some(t) = *until else { return };
     if std::time::Instant::now() >= t {
         *until = None;
+        fade_back();
         return;
     }
     // SAFETY: this build's global and the record it points at (matrix at
@@ -641,16 +648,24 @@ fn hold_spawn(image: usize, start: bool) {
         };
         // A resource's spot that held for a while (the ground there is in):
         // the hold is over, for good.
-        if spot.is_some()
-            && !start
-            && d2 <= near * near
-            && last.is_some_and(|t| t.elapsed() >= SPOT_STUCK)
-        {
+        // Below a resource's spot: falling through it, its ground not in yet.
+        let falling = spot.is_some_and(|s| here[2] < s[2] - 1.5);
+        let mut near_since = NEAR_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        if d2 <= near * near && !falling {
+            near_since.get_or_insert_with(std::time::Instant::now);
+        } else {
+            *near_since = None;
+        }
+        if spot.is_some() && !start && near_since.is_some_and(|t| t.elapsed() >= SPOT_STUCK) {
+            *near_since = None;
             *until = None;
             SPOT_DONE.store(true, Ordering::Relaxed);
+            fade_back();
             return;
         }
-        if start || (d2 > near * near && due) {
+        // A falling player goes back up at once, so they wait at the spot
+        // instead of dropping out of the world.
+        if start || falling || (d2 > near * near && due) {
             *last = Some(std::time::Instant::now());
             LAST_OFF.store(d2.sqrt().to_bits(), Ordering::Relaxed);
             for (a, v) in LAST_FROM.iter().zip(here) {
@@ -672,14 +687,40 @@ const FIRST_PUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ground there has streamed in, the title puts the player back where it
 /// last stood on ground.
 fn hold_at(p: [f32; 3]) {
+    if !FADED.swap(true, Ordering::Relaxed) {
+        let black: u32 = 0xff00_0000;
+        // SAFETY: this build's function, as its fade-to-black helper calls
+        // it, on the main thread.
+        unsafe {
+            f::<extern "C" fn(u32, u32, *const u32, u32, u32)>(FADE_TO)(
+                250, 1, &black, FADE_LAYER, 0,
+            )
+        };
+    }
     *SCRIPT_SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
     let end = std::time::Instant::now() + SPOT_HOLD;
     let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
     *until = Some(until.map_or(end, |t| t.max(end)));
 }
-const SPOT_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long a resource's spot must hold to end the hold.
-const SPOT_STUCK: std::time::Duration = std::time::Duration::from_secs(3);
+const SPOT_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+/// The screen was faded to black for a resource's spot.
+static FADED: AtomicBool = AtomicBool::new(false);
+
+/// Fades back in if [`hold_at`] faded out.
+fn fade_back() {
+    if FADED.swap(false, Ordering::Relaxed) {
+        let black: u32 = 0xff00_0000;
+        // SAFETY: as at the end of the loading screen, on the main thread.
+        unsafe {
+            f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(800, &black, FADE_LAYER, 0)
+        };
+    }
+}
+
+/// How long the player must stay at a resource's spot to end the hold.
+const SPOT_STUCK: std::time::Duration = std::time::Duration::from_secs(5);
+/// Since when the player has stood near the hold's spot.
+static NEAR_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// A resource's spot held: title scripts starting later no longer bring
 /// the spawn hold back.
 static SPOT_DONE: AtomicBool = AtomicBool::new(false);
