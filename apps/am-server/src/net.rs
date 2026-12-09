@@ -102,6 +102,7 @@ async fn session(
     }
 
     let (out_tx, out_rx) = tokio::sync::mpsc::channel(512);
+    let ping = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     inbound
         .send(Inbound::Join {
@@ -109,6 +110,7 @@ async fn session(
             public_key,
             game_build,
             out: out_tx,
+            ping: ping.clone(),
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("server shutting down"))?;
@@ -123,6 +125,7 @@ async fn session(
         r = read_states(&conn, player, &inbound) => r,
         r = serve_files(&conn, &shared) => r,
         r = write_out(send, &conn, out_rx) => r,
+        r = measure_ping(&conn, &ping) => r,
     };
     let _ = inbound.send(Inbound::Left {
         player,
@@ -246,4 +249,14 @@ async fn write_out(
         }
     }
     "server shutting down".into()
+}
+
+/// Keeps `ping` at the connection's round-trip time (ms), once a second,
+/// for `GetPlayerPing`. Never ends by itself.
+async fn measure_ping(conn: &Connection, ping: &std::sync::atomic::AtomicU32) -> String {
+    loop {
+        let ms = u32::try_from(conn.rtt().as_millis()).unwrap_or(u32::MAX);
+        ping.store(ms, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }

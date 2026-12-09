@@ -24,6 +24,7 @@ RegisterNetEvent("scoreboard:list", function(list)
         rows[#rows + 1] = {
             id = p.id,
             name = p.name,
+            ping = p.ping,
             me = p.id == me,
             near = p.id ~= me and GetPlayerFromServerId(p.id) ~= -1,
         }

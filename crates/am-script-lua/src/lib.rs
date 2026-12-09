@@ -84,6 +84,8 @@ pub struct PlayerView {
     pub principal: String,
     /// The last position its client reported, if any.
     pub position: Option<[f32; 3]>,
+    /// Round-trip time in ms, live.
+    pub ping: Arc<std::sync::atomic::AtomicU32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -331,6 +333,14 @@ impl LuaResource {
         g.set(
             "GetPlayerName",
             lua.create_function(move |_, id: PlayerId| Ok(s.player(id).map(|p| p.name)))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerPing",
+            lua.create_function(move |_, id: PlayerId| {
+                Ok(s.player(id)
+                    .map_or(0, |p| p.ping.load(std::sync::atomic::Ordering::Relaxed)))
+            })?,
         )?;
         let s = self.shared.clone();
         g.set(
@@ -1403,15 +1413,22 @@ mod tests {
                 name: "Lucia".into(),
                 principal: "key:ab".into(),
                 position: Some([1.0, 2.0, 3.0]),
+                ping: Arc::new(std::sync::atomic::AtomicU32::new(42)),
             }],
         }));
-        let acts = b.exec("b.lua", "local x, y, z = GetPlayerPosition(1) print(#GetPlayers(), GetPlayerName(1), x, GetPlayerPosition(9))").unwrap();
+        let acts = b.exec("b.lua", "local x, y, z = GetPlayerPosition(1) print(#GetPlayers(), GetPlayerName(1), x, GetPlayerPosition(9)) print(GetPlayerPing(1), GetPlayerPing(9))").unwrap();
         assert_eq!(
             acts,
-            [Action::Log {
-                resource: "b".into(),
-                text: "1\tLucia\t1.0\tnil\tnil\tnil".into()
-            }]
+            [
+                Action::Log {
+                    resource: "b".into(),
+                    text: "1\tLucia\t1.0\tnil\tnil\tnil".into()
+                },
+                Action::Log {
+                    resource: "b".into(),
+                    text: "42\t0".into()
+                }
+            ]
         );
     }
 

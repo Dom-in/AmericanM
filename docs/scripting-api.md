@@ -194,6 +194,7 @@ when it stops.
 | `DropPlayer(id, reason)` | |
 | `GetPlayers()` | Ids of connected players |
 | `GetPlayerName(id)` | |
+| `GetPlayerPing(id)` | Round-trip time to the player in ms (updated every second), or 0 for no such player |
 | `GetPlayerIdentifier(id)` | `key:<16 hex>`, the same for a player across sessions |
 | `GetPlayerPosition(id)` | x, y, z the player's game last reported, or nils |
 | `GetNumResources()`, `GetResourceByFindIndex(i)` | Every resource the server knows (`i` from 0) |

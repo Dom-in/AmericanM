@@ -45,6 +45,8 @@ struct Player {
     scope: Scope,
     /// The players in this player's scope at the last tick.
     seen: BTreeSet<PlayerId>,
+    /// Round-trip time in ms, kept current by the connection.
+    ping: Arc<std::sync::atomic::AtomicU32>,
 }
 
 struct Running {
@@ -310,9 +312,10 @@ impl Sim {
                 public_key,
                 game_build,
                 out,
+                ping,
                 reply,
             } => {
-                let r = self.join(name, public_key, game_build, out);
+                let r = self.join(name, public_key, game_build, out, ping);
                 let id = r.as_ref().ok().map(|(id, _)| *id);
                 // The connection may have gone during the handshake.
                 if reply.send(r).is_err()
@@ -356,6 +359,7 @@ impl Sim {
         public_key: [u8; 32],
         game_build: Option<String>,
         out: Sender<Out>,
+        ping: Arc<std::sync::atomic::AtomicU32>,
     ) -> Result<(PlayerId, ServerMsg), String> {
         let principal = am_net::identity::principal(&public_key);
         if self.bans.bans.contains(&principal) {
@@ -398,6 +402,7 @@ impl Sim {
                 suspicious_moves: 0,
                 scope: Scope::default(),
                 seen: BTreeSet::new(),
+                ping,
             },
         );
         // Everyone, this player too (its name may have been changed).
@@ -838,6 +843,7 @@ impl Sim {
                         name: p.name.clone(),
                         principal: p.principal.clone(),
                         position: p.state.map(|(s, _)| s.pos),
+                        ping: p.ping.clone(),
                     })
                     .collect(),
             });
