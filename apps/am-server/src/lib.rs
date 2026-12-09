@@ -17,11 +17,13 @@ use std::sync::{Arc, RwLock};
 
 use am_protocol::{ClientMsg, PlayerId, PlayerState, ServerDatagram, ServerInfo, ServerMsg};
 
+pub mod capture;
 pub mod config;
 pub mod entities;
 pub mod grid;
 mod net;
 pub mod perms;
+pub mod rcon;
 mod sim;
 
 pub use config::ServerConfig;
@@ -64,6 +66,11 @@ pub enum Inbound {
         reason: String,
     },
     Console(String),
+    /// A console line from RCON; the reply gets the lines it logged.
+    Rcon {
+        line: String,
+        reply: tokio::sync::oneshot::Sender<Vec<String>>,
+    },
     Shutdown,
 }
 
@@ -83,6 +90,8 @@ pub(crate) struct Shared {
 pub struct ServerHandle {
     pub addr: SocketAddr,
     pub fingerprint: am_net::Fingerprint,
+    /// Where RCON listens, if it is on.
+    pub rcon_addr: Option<SocketAddr>,
     pub inbound: std::sync::mpsc::Sender<Inbound>,
     sim: Option<std::thread::JoinHandle<()>>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -152,6 +161,16 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
             }
         });
     }
+    let rcon_addr = match cfg.rcon.enabled() {
+        Some(pw) => Some(rcon::start(
+            &runtime,
+            cfg.rcon.bind,
+            pw,
+            dir.join(rcon::AUDIT_FILE),
+            tx.clone(),
+        )?),
+        None => None,
+    };
     let sim = sim::Sim::new(cfg, dir.to_owned(), shared, rx)?;
     let sim = std::thread::Builder::new()
         .name("am-sim".into())
@@ -160,6 +179,7 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
     Ok(ServerHandle {
         addr,
         fingerprint: cert.fingerprint,
+        rcon_addr,
         inbound: tx,
         sim: Some(sim),
         runtime: Some(runtime),

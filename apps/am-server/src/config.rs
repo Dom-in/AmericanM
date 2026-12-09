@@ -32,6 +32,45 @@ pub struct ServerConfig {
     /// Answer the menu's search for servers on the local network (UDP
     /// port 30198).
     pub lan: bool,
+    /// Remote console; off unless it has a password.
+    pub rcon: RconConfig,
+}
+
+/// Remote console (`docs/rcon.md`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RconConfig {
+    /// Turns RCON on: 16-256 characters; use a long random one.
+    pub password: Option<String>,
+    /// TCP address to listen on. Keep it on 127.0.0.1 unless the port is
+    /// firewalled to your own addresses: commands are not encrypted.
+    pub bind: SocketAddr,
+}
+
+impl Default for RconConfig {
+    fn default() -> Self {
+        Self {
+            password: None,
+            bind: "127.0.0.1:30121".parse().unwrap(),
+        }
+    }
+}
+
+// Never prints the password.
+impl std::fmt::Debug for RconConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RconConfig")
+            .field("password", &self.password.as_ref().map(|_| "<hidden>"))
+            .field("bind", &self.bind)
+            .finish()
+    }
+}
+
+impl RconConfig {
+    /// The password, if RCON is on.
+    pub fn enabled(&self) -> Option<&str> {
+        self.password.as_deref().filter(|p| !p.is_empty())
+    }
 }
 
 /// The clock and weather all players share at start.
@@ -112,6 +151,7 @@ impl Default for ServerConfig {
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
             lan: true,
+            rcon: RconConfig::default(),
         }
     }
 }
@@ -147,6 +187,12 @@ impl ServerConfig {
             self.stream_radius > 0.0 && self.stream_radius.is_finite(),
             "stream_radius must be positive"
         );
+        if let Some(p) = self.rcon.enabled() {
+            anyhow::ensure!(
+                (16..=256).contains(&p.chars().count()),
+                "rcon.password must be 16-256 characters"
+            );
+        }
         self.world.start()?;
         anyhow::ensure!(
             am_protocol::WorldState {
@@ -182,6 +228,12 @@ minute_ms = 5500
 # SUNNY, CLEAR, CLOUDS, OVERCAST, DRIZZLE, RAIN, THUNDER, ...
 weather = "SUNNY"
 
+# Remote console, off unless a password is set (docs/rcon.md). Use a long
+# random password; keep bind on 127.0.0.1 unless the port is firewalled.
+[rcon]
+# password = "a-long-random-password"
+bind = "127.0.0.1:30121"
+
 [permissions.principals]
 # Players are identified by their key; `players` on the console shows it.
 # "key:0123456789abcdef" = ["admin"]
@@ -199,5 +251,20 @@ mod tests {
         c.check().unwrap();
         assert_eq!(c.ensure, ["hello"]);
         assert_eq!(c.permissions.groups["admin"], ["command"]);
+        assert!(c.rcon.enabled().is_none(), "rcon is off by default");
+    }
+
+    #[test]
+    fn rcon_password_is_checked_and_never_printed() {
+        let mut c = super::ServerConfig::default();
+        c.rcon.password = Some("short".into());
+        assert!(c.check().is_err());
+        c.rcon.password = Some("a-long-enough-password".into());
+        c.check().unwrap();
+        assert!(!format!("{c:?}").contains("a-long-enough-password"));
+        // Empty means off.
+        c.rcon.password = Some(String::new());
+        assert!(c.rcon.enabled().is_none());
+        c.check().unwrap();
     }
 }

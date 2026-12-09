@@ -80,6 +80,14 @@ enum Cmd {
         #[arg(long)]
         fixed: bool,
     },
+    /// Run one server console command remotely (RCON) and print its output.
+    /// The password comes from the AMERICANM_RCON_PASSWORD environment
+    /// variable. Address: host[:port], port 30121 by default.
+    Rcon {
+        address: String,
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -200,6 +208,9 @@ fn gpu() -> (Vec<am_gpu::AdapterInfo>, Option<am_gpu::Recommendation>) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Rcon { address, command } = &cli.cmd {
+        return rcon(address, command);
+    }
     let mut ctx = Ctx::load()?;
     match cli.cmd {
         Cmd::Detect { game_dir } => detect(&ctx, game_dir.as_deref()),
@@ -213,6 +224,7 @@ fn main() -> Result<()> {
         } => launch(&mut ctx, connect, dry_run, single_player, probe),
         Cmd::Servers { what } => servers(&mut ctx, what),
         Cmd::Connect { address } => connect(&mut ctx, &address),
+        Cmd::Rcon { .. } => unreachable!("handled above"),
         Cmd::Bot {
             address,
             name,
@@ -607,13 +619,17 @@ fn launch(
 }
 
 fn resolve(addr: &str) -> Result<SocketAddr> {
+    resolve_port(addr, DEFAULT_PORT)
+}
+
+fn resolve_port(addr: &str, port: u16) -> Result<SocketAddr> {
     let with_port = if addr
         .rsplit_once(':')
         .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
     {
         addr.to_owned()
     } else {
-        format!("{addr}:{DEFAULT_PORT}")
+        format!("{addr}:{port}")
     };
     with_port
         .to_socket_addrs()?
@@ -856,4 +872,41 @@ fn spawn_reporting(plan: &LaunchPlan, file: &Path) -> Result<std::process::Child
         pump(e, true, out);
     }
     Ok(child)
+}
+
+const RCON_PORT: u16 = 30121;
+const RCON_PASSWORD_ENV: &str = "AMERICANM_RCON_PASSWORD";
+
+/// `americanm rcon`: one command, its output on stdout.
+fn rcon(address: &str, command: &[String]) -> Result<()> {
+    let password = std::env::var(RCON_PASSWORD_ENV)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .with_context(|| format!("set {RCON_PASSWORD_ENV} to the server's rcon password"))?;
+    let addr = resolve_port(address, RCON_PORT)?;
+    // Words with spaces stay one argument on the server, as typed.
+    let line = command
+        .iter()
+        .map(|w| {
+            if w.is_empty() || w.contains(char::is_whitespace) {
+                format!("\"{w}\"")
+            } else {
+                w.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (status, lines) = runtime()?.block_on(am_net::rcon::send(
+        addr,
+        &password,
+        &line,
+        std::time::Duration::from_secs(40),
+    ))?;
+    for l in &lines {
+        println!("{l}");
+    }
+    match status {
+        am_net::rcon::Status::Ok => Ok(()),
+        s => bail!("rcon {}", s.as_str()),
+    }
 }

@@ -34,10 +34,16 @@ end)
 "#;
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    // The console log as always, plus a copy of each RCON command's lines
+    // for its reply.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        ))
+        .with(am_server::capture::layer())
         .init();
     let args = Args::parse();
     let cfg_path = args.dir.join("server.toml");
