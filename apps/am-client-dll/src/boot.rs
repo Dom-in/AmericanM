@@ -280,11 +280,20 @@ fn tick() {
         if FIRST_PUT.load(Ordering::Relaxed)
             && let Some([x, y, z]) = take_teleport_request()
         {
-            // The spot becomes the spawn hold's: while the hold lasts, the
-            // title's own late placement is undone towards it.
-            hold_at([x, y, z]);
-            *LAST_PUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             let image = IMAGE.load(Ordering::Acquire);
+            let here =
+                crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+                    .map(|r| r.pos);
+            if needs_hold(here, [x, y, z]) {
+                // The spot becomes the spawn hold's: while the hold lasts,
+                // the title's own late placement is undone towards it.
+                hold_at([x, y, z]);
+            } else {
+                // An earlier spot's hold would pull the player back to it.
+                *HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                fade_back();
+            }
+            *LAST_PUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             // SAFETY: this build's global and function, on the main thread.
             unsafe {
                 let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
@@ -754,6 +763,28 @@ fn hold_at(p: [f32; 3]) {
     *until = Some(until.map_or(end, |t| t.max(end)));
 }
 const SPOT_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+/// After this long since the loading screen the title no longer pulls the
+/// player back to its start.
+const PULL_BACK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// A move shorter than this (horizontally) lands where the world is
+/// already streamed in.
+const STREAMED: f32 = 150.0;
+
+/// Whether a script's move to `to` needs the hold: early on (the title
+/// still pulls the player back) or far away (the ground there may not be
+/// in yet, so a player could fall through it). A short move later on is
+/// left alone, even into the air: a resource may mean the player to fall.
+fn needs_hold(here: Option<[f32; 3]>, to: [f32; 3]) -> bool {
+    let early = LOAD_ENDED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none_or(|t| t.elapsed() < PULL_BACK_WINDOW);
+    early || needs_streaming(here, to)
+}
+
+fn needs_streaming(here: Option<[f32; 3]>, to: [f32; 3]) -> bool {
+    here.is_none_or(|h| (h[0] - to[0]).hypot(h[1] - to[1]) > STREAMED)
+}
 /// The screen was faded to black for a resource's spot.
 static FADED: AtomicBool = AtomicBool::new(false);
 
@@ -807,4 +838,18 @@ pub fn request_teleport(pos: [f32; 3]) {
 
 fn take_teleport_request() -> Option<[f32; 3]> {
     TELEPORT_REQUEST.lock().ok()?.take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_far_moves_need_streaming() {
+        let here = Some([-1820.5, -2004.5, 4.9]);
+        assert!(!needs_streaming(here, [-1820.5, -2004.5, 400.0]));
+        assert!(!needs_streaming(here, [-1720.5, -1904.5, 4.9]));
+        assert!(needs_streaming(here, [-1520.5, -2004.5, 4.9]));
+        assert!(needs_streaming(None, [0.0, 0.0, 0.0]));
+    }
 }
