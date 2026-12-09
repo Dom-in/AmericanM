@@ -41,10 +41,13 @@ americanm config language --clear                          # leave the game's se
 ```
 
 The launcher passes the choice to the in-game client as
-`AMERICANM_LANGUAGE`. Once the game has loaded its profile (session state
-13 or later) the client puts the language into the game's language
-setting and does what the game does on a settings change: "set language",
-then the text reload. A code the game does not have is left out (the log
+`AMERICANM_LANGUAGE`. Once the world is in (the loading screen ended and
+the world had a few seconds to settle) the client puts the language into
+the game's language setting and does what the game does on a settings
+change: "set language", then the text reload. Doing it earlier, while the
+world session was still starting, stopped the game on the loading screen
+for good (first version, #67); `AMERICANM_LANGUAGE_AT=boot` still does
+that, for testing only. A code the game does not have is left out (the log
 says so) and the setting stays as it was. `client.log` shows the game's
 values once (`language: game setting ..., in use ..., system ...`) and
 each change it made.
