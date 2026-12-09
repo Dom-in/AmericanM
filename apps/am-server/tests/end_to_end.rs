@@ -1471,3 +1471,69 @@ async fn players_register_drive_and_delete_their_cars() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn javascript_resources_answer_net_events_and_use_timers_and_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/bank/resource.toml",
+        "[server]\nscripts=[\"bank.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/bank/bank.lua",
+        r#"exports("balance", function(who) return 100 + who end)"#,
+    );
+    write(
+        dir.path(),
+        "resources/js/resource.toml",
+        "dependencies=[\"bank\"]\n[server]\nscripts=[\"server.js\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/js/server.js",
+        r#"
+        onNet("js:ping", (text, n) => {
+            const player = source;
+            const money = exports.bank.balance(player);
+            setTimeout(() => {
+                emitNet("js:pong", player, `${text}!`, n + 1, GetPlayerName(player), money);
+            }, 50);
+        });
+        "#,
+    );
+    let cfg = ServerConfig {
+        name: "JS server".into(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["js".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Jo"), &Identity::generate()).await.unwrap();
+    a.send(&ClientMsg::Event {
+        name: "js:ping".into(),
+        args: encode_list(&[Value::Str("hi".into()), Value::Int(41)]),
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Event { args, .. } = wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::Event { name, .. } if name == "js:pong"),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        decode_list(&args).unwrap(),
+        [
+            Value::Str("hi!".into()),
+            Value::Int(42),
+            Value::Str("Jo".into()),
+            Value::Int(100 + i64::from(a.player_id)),
+        ]
+    );
+}

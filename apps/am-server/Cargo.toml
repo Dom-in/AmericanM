@@ -16,6 +16,7 @@ am-net.workspace = true
 am-shared.workspace = true
 am-resources.workspace = true
 am-script-lua.workspace = true
+am-script-js.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
