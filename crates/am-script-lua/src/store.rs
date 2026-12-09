@@ -133,6 +133,19 @@ impl Store {
             .retain(|c| !matches!(c, Change::Bag { bag: b, .. } if b == bag));
     }
 
+    /// Removes every key of a bag, telling everyone (a deleted entity: its
+    /// id may be given to a new one).
+    pub fn clear_bag(&mut self, bag: &str) {
+        let keys: Vec<String> = self
+            .bags
+            .get(bag)
+            .map(|kv| kv.keys().cloned().collect())
+            .unwrap_or_default();
+        for k in keys {
+            let _ = self.set(bag, &k, Value::Nil);
+        }
+    }
+
     /// Every bag key and value, for a client that just joined.
     pub fn snapshot(&self) -> Vec<(String, String, Value)> {
         self.bags
@@ -180,6 +193,13 @@ function Player(id)
         error("Player needs a player id", 2)
     end
     return { state = bag("player:" .. floor(id)) }
+end
+function Entity(id)
+    id = tonumber(id)
+    if not id or id < 1 or id > 65535 or id ~= floor(id) then
+        error("Entity needs an entity id", 2)
+    end
+    return { state = bag("entity:" .. floor(id)) }
 end
 local handlers, last = {}, 0
 function AddStateBagChangeHandler(key, bagName, fn)
@@ -314,6 +334,27 @@ mod tests {
         assert!(s.replicated().is_empty());
         assert_eq!(s.convar("sv_hostname"), Some("Mine"));
         assert!(s.set_convar("bad name", "x", false).is_err());
+    }
+
+    #[test]
+    fn entity_bags_are_cleared_for_everyone() {
+        let mut s = Store::default();
+        s.set("entity:7", "fuel", Value::Int(50)).unwrap();
+        s.set("entity:7", "plate", Value::Str("AM 1".into()))
+            .unwrap();
+        for bad in ["entity:0", "entity:65536", "entity:+7", "entity:x", "car:7"] {
+            assert!(s.set(bad, "x", Value::Int(1)).is_err(), "{bad}");
+        }
+        s.take_changes();
+        s.clear_bag("entity:7");
+        let changes = s.take_changes();
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes.iter().all(
+                |c| matches!(c, Change::Bag { bag, value: Value::Nil, .. } if bag == "entity:7")
+            )
+        );
+        assert!(s.snapshot().is_empty());
     }
 
     #[test]

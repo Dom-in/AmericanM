@@ -386,6 +386,7 @@ async fn entities_owners_scope_and_buckets() {
         r#"
         RegisterCommand("car", function(src)
             CAR = CreateVehicle("adder", 10.0, 0.0, 10.0, 90.0)
+            Entity(CAR).state.fuel = 50
             SendChatMessage(src, "car " .. CAR .. " " .. GetEntityType(CAR) .. " " .. string.format("%08x", GetEntityModel(CAR)))
         end)
         RegisterCommand("where", function(src)
@@ -514,6 +515,13 @@ async fn entities_owners_scope_and_buckets() {
         &mut a,
         |m| matches!(m, ServerMsg::Chat { text, .. } if text == "removed 1"),
     )
+    .await;
+    // Its state bag is emptied for everyone (the id will be reused).
+    wait_for(&mut a, |m| {
+        matches!(m, ServerMsg::StateBag { bag, key, value }
+            if bag == "entity:1" && key == "fuel"
+                && decode_list(value).unwrap() == [Value::Nil])
+    })
     .await;
     wait_for(&mut a, |m| matches!(m, ServerMsg::EntityRemoved { id: 1 })).await;
 }
