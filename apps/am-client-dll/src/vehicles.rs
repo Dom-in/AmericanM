@@ -37,6 +37,11 @@ const BLOCK_ROWS: usize = 0x650;
 const BLOCK_POS: usize = 0x680;
 const BLOCK_KIND: usize = 0x638;
 const KIND_KEPT: u32 = 7;
+/// 1: the car starts with a live physics body.
+const BLOCK_AWAKE: usize = 0x691;
+/// Both 1: and falls to the ground, where it goes to sleep. Else it stays
+/// where it was put, awake.
+const BLOCK_DROP: usize = 0x709;
 /// Where the block sits in a queued request (its id is at +0).
 const REQUEST_BLOCK: usize = 0x430;
 /// Default creation block: `fn(block)`, one after the other.
@@ -188,7 +193,13 @@ static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 ///
 /// # Safety
 /// On the game's main thread, with the world running.
-unsafe fn request(image: usize, index: u32, pos: [f32; 3], rows: car::Rows) -> Option<u32> {
+unsafe fn request(
+    image: usize,
+    index: u32,
+    pos: [f32; 3],
+    rows: car::Rows,
+    drop: bool,
+) -> Option<u32> {
     if !READY.load(Ordering::Acquire) {
         return None;
     }
@@ -220,6 +231,10 @@ unsafe fn request(image: usize, index: u32, pos: [f32; 3], rows: car::Rows) -> O
     put(BLOCK_KIND, &KIND_KEPT.to_le_bytes());
     put(0x644, &9u16.to_le_bytes());
     put(0x6e0, &[1]);
+    put(BLOCK_AWAKE, &[1]);
+    if drop {
+        put(BLOCK_DROP, &[1, 1]);
+    }
     for (i, row) in rows.iter().enumerate() {
         for (j, v) in row.iter().enumerate() {
             put(BLOCK_ROWS + i * 16 + j * 4, &v.to_le_bytes());
@@ -307,9 +322,54 @@ pub unsafe fn set_velocity(veh: usize, vel: [f32; 3], spin: [f32; 3]) -> bool {
     true
 }
 
+/// The title's wake: gives a physics instance a live body at once,
+/// `fn(instance, options)`. The three option bytes set marks on the new body;
+/// 0 sets none.
+const WAKE: usize = 0x050a_04c0;
+/// The instance's shape in the world (0 while it is not in it), without
+/// which the title never wakes it.
+const INSTANCE_LEVEL: usize = 0x10;
+
+/// Gives a sleeping car a live physics body (one that stands still, or was
+/// teleported, has none).
+///
+/// # Safety
+/// `veh` is a live vehicle, on the main thread.
+unsafe fn wake(veh: usize) {
+    let image = IMAGE.load(Ordering::Acquire);
+    let Some(inst) = read::<usize>(veh + car::PHYSICS).filter(|&i| i != 0) else {
+        return;
+    };
+    if read::<u32>(inst + INSTANCE_LEVEL).is_none_or(|l| l == 0)
+        || car::body(&am_memscan::SelfProcess, veh).is_some()
+    {
+        return;
+    }
+    // SAFETY: the title's own function, with the checks it makes itself; the
+    // car is live (the caller's promise).
+    unsafe {
+        let call: extern "C" fn(usize, *const u8) = std::mem::transmute(image + WAKE);
+        call(inst, [0u8; 4].as_ptr());
+    }
+}
+
+/// Waking a shown car.
+#[derive(Default)]
+pub struct Wakes {
+    /// When it was last asked, and how often without effect.
+    at: Option<std::time::Instant>,
+    failed: u32,
+}
+
+/// How long the title gets to wake a car, and how often it is tried before
+/// the car is placed every frame instead.
+const WAKE_TIME: std::time::Duration = std::time::Duration::from_millis(150);
+const WAKE_TRIES: u32 = 5;
+
 /// Moves a vehicle towards a network state: a teleport when far, else a
-/// velocity that closes the gap (a car without a physics body is placed
-/// outright); the rotation is set outright.
+/// velocity that closes the gap; the rotation is set outright. A sleeping
+/// car is left alone while it should stand where it is, else placed and
+/// woken.
 ///
 /// # Safety
 /// `veh` is a live vehicle, on the main thread.
@@ -318,19 +378,34 @@ pub unsafe fn follow(
     want: [f32; 3],
     vel: [f32; 3],
     rows: &car::Rows,
+    wakes: &mut Wakes,
     teleport: &dyn Fn(usize, [f32; 3]),
 ) -> Option<f32> {
     let here = car::read(&am_memscan::SelfProcess, veh)?;
     let gap = car::dist(here.pos, want);
     // SAFETY: the caller's promise.
     unsafe {
-        if gap > car::SNAP {
-            teleport(veh, want);
-            set_velocity(veh, vel, [0.0; 3]);
-        } else if !set_velocity(veh, car::follow(want, here.pos, vel), [0.0; 3]) {
-            // Asleep, no body to push: placed every frame.
+        if car::body(&am_memscan::SelfProcess, veh).is_none() {
+            if car::resting(gap, vel, &here.rows, rows) {
+                return Some(gap);
+            }
+            if wakes.failed < WAKE_TRIES {
+                // A teleport in between would undo it.
+                if wakes.at.is_some_and(|t| t.elapsed() < WAKE_TIME) {
+                    return Some(gap);
+                }
+                wakes.at = Some(std::time::Instant::now());
+                wakes.failed += 1;
+            }
             set_rows(veh, rows);
             teleport(veh, want);
+            wake(veh);
+        } else if gap > car::SNAP {
+            teleport(veh, want);
+            wake(veh);
+        } else {
+            wakes.failed = 0;
+            set_velocity(veh, car::follow(want, here.pos, vel), [0.0; 3]);
         }
         set_rows(veh, rows);
     }
@@ -345,9 +420,12 @@ use am_protocol::{EntityId, EntityKind, PlayerId};
 struct Shown {
     record: usize,
     handle: u32,
+    /// The player who simulates it (its driver, when one sits in it).
+    owner: Option<PlayerId>,
     /// The newest state's sequence number, and when it was first seen.
     seq: u32,
     at: std::time::Instant,
+    wakes: Wakes,
 }
 
 #[derive(Default)]
@@ -490,8 +568,10 @@ pub fn owner_changed(id: EntityId, mine: bool) {
                 Shown {
                     record,
                     handle,
+                    owner: None,
                     seq: 0,
                     at: std::time::Instant::now(),
+                    wakes: Wakes::default(),
                 },
             );
         }
@@ -530,6 +610,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
     let n = g.get_or_insert_with(Net::default);
     // Every car the server has in our scope but those our game made (a
     // script's car we own is made here, then simulated by us).
+    let mut owners = std::collections::HashMap::new();
     let wanted: Vec<(EntityId, u32, am_protocol::EntityState, bool)> = match &n.mirror {
         Some((m, me)) => {
             let m = m.lock().unwrap_or_else(|e| e.into_inner());
@@ -537,6 +618,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                 .into_iter()
                 .filter_map(|id| {
                     let e = m.get(id)?;
+                    owners.insert(id, e.owner);
                     Some((id, e.model, e.state, e.owner == Some(*me)))
                 })
                 .collect()
@@ -587,7 +669,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
     n.spare.retain(|(v, h)| alive(*v, *h));
     let status = n
         .last_status
-        .is_none_or(|t| now.duration_since(t).as_secs() >= 30);
+        .is_none_or(|t| now.duration_since(t).as_secs() >= 3);
     if status {
         n.last_status = Some(now);
     }
@@ -598,17 +680,24 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         let rows = car::rows(state.rot);
         match n.shown.get_mut(&id) {
             Some(s) if alive(s.record, s.handle) => {
+                s.owner = owners.get(&id).copied().flatten();
                 if state.seq != s.seq {
                     s.seq = state.seq;
                     s.at = now;
                 }
                 let want = car::reckon(&state, now.duration_since(s.at).as_secs_f32());
                 // SAFETY: a live vehicle we show, on the main thread.
-                let gap = unsafe { follow(s.record, want, state.vel, &rows, teleport) };
+                let gap =
+                    unsafe { follow(s.record, want, state.vel, &rows, &mut s.wakes, teleport) };
                 if status {
                     note(format!(
-                        "car {id} shown at {:?}, {:.1} m from its state",
+                        "car {id} shown at {:?}, {}, {:.1} m from its state",
                         car::read(mem, s.record).map(|c| c.pos),
+                        if car::body(mem, s.record).is_some() {
+                            "awake"
+                        } else {
+                            "asleep"
+                        },
                         gap.unwrap_or(f32::NAN)
                     ));
                 }
@@ -665,7 +754,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                                 };
                                 *tries += 1;
                                 // SAFETY: main thread, world settled.
-                                match unsafe { request(image, index, state.pos, rows) } {
+                                match unsafe { request(image, index, state.pos, rows, mine) } {
                                     Some(ask) => {
                                         n.waiting.insert(id, (ask, now));
                                     }
@@ -682,7 +771,12 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                     continue;
                 }
                 note(format!("car {id}: model {model:08x} -> {record:#x}"));
-                teleport(record, state.pos);
+                // A teleport puts the car's body to sleep: only when needed (a
+                // car used again; a new one was asked for there).
+                let there = car::read(mem, record).map(|c| car::dist(c.pos, state.pos));
+                if there.is_none_or(|d| d > car::SNAP) {
+                    teleport(record, state.pos);
+                }
                 if mine {
                     n.own.adopt((record, handle), id);
                 } else {
@@ -691,32 +785,97 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                         Shown {
                             record,
                             handle,
+                            owner: owners.get(&id).copied().flatten(),
                             seq: state.seq,
                             at: now,
+                            wakes: Wakes::default(),
                         },
                     );
                 }
             }
         }
     }
-    let at: Vec<[f32; 3]> = n
+    let at = n
         .shown
         .values()
-        .filter_map(|s| car::read(mem, s.record).map(|c| c.pos))
+        .filter(|s| alive(s.record, s.handle))
+        .filter_map(|s| {
+            Some((
+                car::read(mem, s.record)?.pos,
+                (s.record, s.handle),
+                s.owner?,
+            ))
+        })
         .collect();
     if let Ok(mut s) = SHOWN_AT.lock() {
         *s = at;
     }
 }
 
-/// Where the cars shown for others were this frame.
-static SHOWN_AT: Mutex<Vec<[f32; 3]>> = Mutex::new(Vec::new());
+/// A car's record and handle.
+pub type Car = (usize, u32);
 
-/// Whether a player at `pos` sits in a car shown for another player
-/// (within 3 m of one, on the ground plane).
-pub fn in_shown_car(pos: [f32; 3]) -> bool {
-    SHOWN_AT.lock().is_ok_and(|s| {
-        s.iter()
-            .any(|c| (c[0] - pos[0]).hypot(c[1] - pos[1]) < 3.0 && (c[2] - pos[2]).abs() < 3.0)
-    })
+/// Where the cars shown for others were this frame.
+static SHOWN_AT: Mutex<Vec<([f32; 3], Car, PlayerId)>> = Mutex::new(Vec::new());
+
+/// The car shown for others that `player`, at `pos`, drives: one they
+/// simulate, within `reach` m of them.
+pub fn driven_by(player: PlayerId, pos: [f32; 3], reach: f32) -> Option<Car> {
+    let flat = |c: &[f32; 3]| (c[0] - pos[0]).hypot(c[1] - pos[1]);
+    let s = SHOWN_AT.lock().ok()?;
+    s.iter()
+        .filter(|(c, (v, h), o)| {
+            *o == player && flat(c) < reach && (c[2] - pos[2]).abs() < reach && alive(*v, *h)
+        })
+        .min_by(|a, b| flat(&a.0).total_cmp(&flat(&b.0)))
+        .map(|(_, car, _)| *car)
+}
+
+/// The title's "put this character in that seat" (it takes them out of
+/// another car first): `fn(&{character, car, seat})`.
+const SEAT: usize = 0x046f_3d00;
+/// A character's record of the car it is in, by handle (0: none).
+const IN_CAR: usize = 0x04dd_7540;
+/// Takes a character out of its car, standing: `fn(in_car, flags)`.
+const LEAVE: usize = 0x0078_d0c0;
+/// The flags [`SEAT`] itself leaves another car with.
+const LEAVE_FLAGS: u64 = 0x4_0000_0038;
+
+/// Puts a character in the driver's seat of a car.
+///
+/// # Safety
+/// `ped` is a live character and `car` a live vehicle, on the main thread.
+pub unsafe fn seat(ped: usize, car: usize) {
+    #[repr(C)]
+    struct Into {
+        ped: usize,
+        car: usize,
+        seat: u32,
+    }
+    let image = IMAGE.load(Ordering::Acquire);
+    // SAFETY: the title's own function and argument (the caller's promise).
+    unsafe {
+        let call: extern "C" fn(*const Into) = std::mem::transmute(image + SEAT);
+        call(&Into { ped, car, seat: 0 });
+    }
+}
+
+/// Takes a character out of its car.
+///
+/// # Safety
+/// `ped` is a live character, on the main thread.
+pub unsafe fn unseat(ped: usize) {
+    let image = IMAGE.load(Ordering::Acquire);
+    let Some(handle) = read::<u32>(ped + HANDLE) else {
+        return;
+    };
+    // SAFETY: the title's own functions (the caller's promise).
+    unsafe {
+        let get: extern "C" fn(u32) -> usize = std::mem::transmute(image + IN_CAR);
+        let at = get(handle);
+        if at != 0 {
+            let leave: extern "C" fn(usize, u64) = std::mem::transmute(image + LEAVE);
+            leave(at, LEAVE_FLAGS);
+        }
+    }
 }

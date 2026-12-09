@@ -24,14 +24,18 @@ pub enum StandIns {
     Circle,
     /// One 3 m ahead of the player, moving as it does.
     Lead,
+    /// A character the game's own AI walks and runs about, sent through the
+    /// sync as another player would be: its copy shows what others see.
+    Npc,
 }
 
 impl StandIns {
-    const ALL: [StandIns; 4] = [
+    const ALL: [StandIns; 5] = [
         StandIns::Off,
         StandIns::Around,
         StandIns::Circle,
         StandIns::Lead,
+        StandIns::Npc,
     ];
 
     fn label(self) -> &'static str {
@@ -40,15 +44,17 @@ impl StandIns {
             StandIns::Around => "four around me",
             StandIns::Circle => "one walking a circle",
             StandIns::Lead => "one leading me",
+            StandIns::Npc => "an AI player and its copy",
         }
     }
 
-    /// From AMERICANM_TEST_PED (1, walk, lead), the starting choice.
+    /// From AMERICANM_TEST_PED (1, walk, lead, npc), the starting choice.
     pub fn from_env(v: Option<&str>) -> StandIns {
         match v {
             Some("1") => StandIns::Around,
             Some("walk") => StandIns::Circle,
             Some("lead") => StandIns::Lead,
+            Some("npc") => StandIns::Npc,
             _ => StandIns::Off,
         }
     }
@@ -637,7 +643,7 @@ mod tests {
         assert_eq!(m.settings.stand_ins, StandIns::Around);
         m.key(Key::Left);
         m.key(Key::Left);
-        assert_eq!(m.settings.stand_ins, StandIns::Lead);
+        assert_eq!(m.settings.stand_ins, StandIns::Npc);
         m.selected = ROWS.iter().position(|(r, _)| *r == Row::Gait).unwrap();
         m.key(Key::Right);
         assert_eq!(m.settings.gait, Gait::Fixed(0.0));
