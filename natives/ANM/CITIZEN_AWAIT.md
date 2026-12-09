@@ -1,5 +1,5 @@
 ---
-ns: CFX
+ns: ANM
 aliases: ["Await"]
 apiset: shared
 ---

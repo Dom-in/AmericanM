@@ -1,5 +1,5 @@
 ---
-ns: CFX
+ns: ANM
 aliases: ["Citizen.CreateThread", "Citizen.CreateThreadNow"]
 apiset: shared
 ---

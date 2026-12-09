@@ -1,5 +1,5 @@
 ---
-ns: CFX
+ns: ANM
 apiset: shared
 ---
 
