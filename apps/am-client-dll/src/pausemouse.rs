@@ -45,6 +45,18 @@ pub fn row_at(lx: f32, ly: f32, rows: usize) -> Option<usize> {
     (i < rows).then_some(i)
 }
 
+/// The pad presses that move the selection from row `from` to `target` of
+/// `rows` (the list wraps around: down from the last row is the first),
+/// then A when `pick`.
+pub fn moves(from: usize, target: usize, rows: usize, pick: bool) -> Vec<u32> {
+    use crate::input::{A, DOWN};
+    let mut p = vec![DOWN; (target + rows - from % rows) % rows];
+    if pick {
+        p.push(A);
+    }
+    p
+}
+
 /// The pad presses that pick row `target` of `rows`, from anywhere in the
 /// list: up to the first row (the selection stops there), down to the
 /// target, then A.
@@ -119,12 +131,16 @@ pub fn from_page(text: &str) {
                 return;
             };
             let was = HOVER.swap(i, Ordering::Relaxed);
-            let taps = match hover {
-                // The selection may have been moved with the keys since;
-                // with two entries one press settles it either way.
-                true if i == was || n != 2 => return,
-                true => vec![[crate::input::UP, crate::input::DOWN][i]],
-                false => presses(i, n),
+            // Where the selection really is, when the menu's icons tell.
+            let taps = match crate::pmhook::menu_selected().filter(|_| n == 2) {
+                Some(at) => moves(at, i, n, !hover),
+                None => match hover {
+                    // The selection may have been moved with the keys since;
+                    // with two entries one press settles it either way.
+                    true if i == was || n != 2 => return,
+                    true => vec![[crate::input::UP, crate::input::DOWN][i]],
+                    false => presses(i, n),
+                },
             };
             for b in taps {
                 crate::input::tap(b);
@@ -161,6 +177,15 @@ mod tests {
         assert_eq!(presses(0, 2), vec![UP, A]);
         assert_eq!(presses(1, 2), vec![UP, DOWN, A]);
         assert_eq!(presses(2, 6), vec![UP, UP, UP, UP, UP, DOWN, DOWN, A]);
+    }
+
+    #[test]
+    fn moving_wraps_down_to_the_target() {
+        assert_eq!(moves(0, 0, 2, true), vec![A]);
+        assert_eq!(moves(0, 1, 2, true), vec![DOWN, A]);
+        assert_eq!(moves(1, 0, 2, true), vec![DOWN, A]);
+        assert_eq!(moves(1, 0, 2, false), vec![DOWN]);
+        assert_eq!(moves(4, 2, 6, true), vec![DOWN, DOWN, DOWN, DOWN, A]);
     }
 
     #[test]

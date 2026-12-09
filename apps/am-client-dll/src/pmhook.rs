@@ -18,7 +18,7 @@
 //! was.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualAlloc,
@@ -64,6 +64,46 @@ pub fn want_death_screen(resource: &str, on: bool) {
         w.push(resource.to_owned());
     }
     DEATH_SHOWN.store(!w.is_empty(), Ordering::Relaxed);
+}
+
+/// The icon class: each pause menu entry has two icons, one shown while
+/// the entry is selected.
+const ICON_VT: (usize, usize) = (0x619_dba0, 107);
+/// The selected icons of the kept entries (map, settings), in menu order.
+const SELECTED_ICON: [u64; 2] = [0xe60b_1b93_770f_1a11, 0xc9f2_196a_770f_1a11];
+/// Where those icons last were.
+static ICONS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Before each call on an icon: keeps where the selected icons are.
+extern "system" fn on_icon(slot: u32, this: usize) {
+    if slot == 0 || !heap(this) {
+        return;
+    }
+    // SAFETY: a live panel the game is calling.
+    let id = unsafe { ((this + PANEL_ID) as *const u64).read() };
+    if let Some(i) = SELECTED_ICON.iter().position(|&s| s == id) {
+        ICONS[i].store(this, Ordering::Relaxed);
+    }
+}
+
+/// The trimmed pause menu's selected entry, as its icons show it (the
+/// selection wraps around, so it cannot be found by pressing up). None
+/// when the icons are not known (yet).
+pub fn menu_selected() -> Option<usize> {
+    let shown: Vec<bool> = (0..2)
+        .map(|i| {
+            let p = ICONS[i].load(Ordering::Relaxed);
+            // SAFETY: an icon the game called; checked to still be it.
+            heap(p)
+                && unsafe { ((p + PANEL_ID) as *const u64).read() } == SELECTED_ICON[i]
+                && unsafe { ((p + PANEL_SHOWN) as *const u16).read() } != 0
+        })
+        .collect();
+    match shown[..] {
+        [true, false] => Some(0),
+        [false, true] => Some(1),
+        _ => None,
+    }
 }
 
 /// The input prompt class: vtable (rva) and its slots.
@@ -153,7 +193,12 @@ pub fn install(image: usize, menu: bool, map: bool) -> Result<usize, String> {
         Ok(
             hook_vtable(image, PANEL_VT, on_panel as *const () as usize)?
                 + hook_vtable(image, ROW_VT, on_panel as *const () as usize)?
-                + hook_vtable(image, PROMPT_VT, on_prompt as *const () as usize)?,
+                + hook_vtable(image, PROMPT_VT, on_prompt as *const () as usize)?
+                + if menu {
+                    hook_vtable(image, ICON_VT, on_icon as *const () as usize)?
+                } else {
+                    0
+                },
         )
     }
 }
