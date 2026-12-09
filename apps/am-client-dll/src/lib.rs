@@ -417,18 +417,73 @@ fn native_experiment(base: usize, build: &str, spec: &str, log: &mut Log) {
     }
 }
 
+/// `AMERICANM_INPUT_TRACE=1`: ten times a second, the situation, the pad
+/// buttons the title got (keys included), the actions held and where the
+/// player is, to see what a button does in game (a jump lifts z, a sprint
+/// covers more ground).
+#[cfg(windows)]
+fn input_trace(log: &mut Log, base: usize) {
+    let t0 = std::time::Instant::now();
+    loop {
+        let pos = player::read(&am_memscan::SelfProcess, base, &player::B99F876B)
+            .map_or("-".to_owned(), |r| {
+                format!("{:.2} {:.2} {:.2}", r.pos[0], r.pos[1], r.pos[2])
+            });
+        log.line(&format!(
+            "input t={} {:?} pad={:#06x} keys={:?} pos={pos}",
+            t0.elapsed().as_millis(),
+            input::context(),
+            input::last_buttons(),
+            input::pressed(),
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `AMERICANM_KEY_SCRIPT=<file>` (for runs nobody plays: nothing can type
+/// into the game then): once the player has been in the world for 3 s,
+/// holds the script's keys and pad buttons at their times. A key goes
+/// through the bindings like a real one.
+#[cfg(windows)]
+fn play_key_script(log: &mut Log, base: usize, steps: Vec<input::ScriptStep>) {
+    let mut in_world = None;
+    loop {
+        let here = player::read(&am_memscan::SelfProcess, base, &player::B99F876B).is_some()
+            && input::context() != input::Context::Menu;
+        match (here, in_world) {
+            (false, _) => in_world = None,
+            (true, None) => in_world = Some(std::time::Instant::now()),
+            (true, Some(t)) if t.elapsed() >= Duration::from_secs(3) => break,
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    log.line("key script: the player is in the world, starting");
+    let t0 = std::time::Instant::now();
+    for s in steps {
+        let at = Duration::from_secs_f32(s.at.max(0.0));
+        if let Some(wait) = at.checked_sub(t0.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        log.line(&format!("key script: {:?} for {} ms", s.what, s.ms));
+        input::hold_scripted(s.what, s.ms);
+    }
+}
+
 /// Our keyboard controls: bindings from `keybinds.txt` (written with every
-/// action commented out when missing), the pad hook, and the horn finder
+/// action commented out when missing or unchanged), the pad hook, and the horn finder
 /// when asked for.
 #[cfg(windows)]
 fn install_input(log: &mut Log, base: usize) {
     let home = std::env::var_os("AMERICANM_HOME").map(PathBuf::from);
     if let Some(home) = &home {
         let file = home.join("keybinds.txt");
-        if !file.is_file() {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        // Missing, or nothing changed in it: the current defaults, so the
+        // comments list the keys that are really in use.
+        if !input::has_bindings(&text) && text != input::reference() {
             let _ = std::fs::write(&file, input::reference());
         }
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
         for p in input::load_bindings(&text) {
             log.line(&format!("keybinds.txt {p}"));
         }
@@ -447,6 +502,26 @@ fn install_input(log: &mut Log, base: usize) {
             let _ = std::thread::Builder::new()
                 .name("americanm-input".into())
                 .spawn(move || input::track(base));
+            if let Some(path) = std::env::var_os("AMERICANM_KEY_SCRIPT") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                match input::parse_key_script(&text) {
+                    Ok(steps) => {
+                        log.line(&format!("key script: {} steps", steps.len()));
+                        let mut l = log.try_clone();
+                        let _ = std::thread::Builder::new()
+                            .name("americanm-key-script".into())
+                            .spawn(move || play_key_script(&mut l, base, steps));
+                    }
+                    Err(e) => log.line(&format!("key script refused: {e}")),
+                }
+            }
+            if std::env::var_os("AMERICANM_INPUT_TRACE").is_some_and(|v| v == "1") {
+                log.line("input trace on (AMERICANM_INPUT_TRACE)");
+                let mut l = log.try_clone();
+                let _ = std::thread::Builder::new()
+                    .name("americanm-input-trace".into())
+                    .spawn(move || input_trace(&mut l, base));
+            }
         }
         Err(e) => log.line(&format!("keyboard controls off: {e}")),
     }
