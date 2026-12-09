@@ -853,3 +853,83 @@ async fn resources_call_each_others_exports() {
         "{text}"
     );
 }
+
+/// FiveM's `playerConnecting`: refuse with `setKickReason` + `CancelEvent`,
+/// hold with deferrals (the waiting player hears `update`s), let in or
+/// refuse with `done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn player_connecting_refuses_and_defers() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/gate/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/gate/s.lua",
+        r#"
+        AddEventHandler("playerConnecting", function(name, setKickReason, deferrals)
+            local src = source
+            if name == "Mallory" then
+                setKickReason("not on the list")
+                CancelEvent()
+            elseif name == "Slow" then
+                deferrals.defer()
+                deferrals.update("checking " .. GetPlayerName(src) .. " (" .. #GetPlayers() .. " in)")
+                SetTimeout(300, function() deferrals:done() end)
+            end
+        end)
+        -- A second resource's hold: the join waits for both.
+        AddEventHandler("playerConnecting", function(name, _, deferrals)
+            if name == "Slow" then
+                deferrals.defer()
+                SetTimeout(600, function()
+                    deferrals.update("second check done")
+                    deferrals.done()
+                end)
+            end
+        end)
+        AddEventHandler("playerConnecting", function(name, setKickReason, deferrals)
+            if name == "Denied" then
+                deferrals.defer()
+                SetTimeout(100, function() deferrals.done("whitelist only") end)
+            end
+        end)
+        "#,
+    );
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["gate".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = |r: Result<Session, am_client_core::Error>| match r {
+        Err(am_client_core::Error::Rejected(reason)) => reason,
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("let in"),
+    };
+    assert_eq!(
+        refused(join(&opts(&h, "Mallory"), &Identity::generate()).await),
+        "not on the list"
+    );
+    assert_eq!(
+        refused(join(&opts(&h, "Denied"), &Identity::generate()).await),
+        "whitelist only"
+    );
+    let mut heard = Vec::new();
+    let slow = am_client_core::join_with(&opts(&h, "Slow"), &Identity::generate(), |t| {
+        heard.push(t.to_owned())
+    })
+    .await
+    .unwrap();
+    assert_eq!(heard, ["checking Slow (0 in)", "second check done"]);
+    assert_eq!(slow.players.len(), 1);
+    // Nobody else held: straight in.
+    let a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    assert_eq!(a.players.len(), 2);
+}

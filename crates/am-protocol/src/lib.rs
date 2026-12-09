@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -209,6 +209,12 @@ pub enum ServerMsg {
     EntityOwner {
         id: EntityId,
         owner: Option<PlayerId>,
+    },
+    /// While joining, before [`ServerMsg::Welcome`]: the server's resources
+    /// hold the join (FiveM's deferrals) and say why. More may follow; the
+    /// client keeps waiting while they come.
+    Deferral {
+        text: String,
     },
 }
 

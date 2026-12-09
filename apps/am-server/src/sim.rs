@@ -49,6 +49,24 @@ struct Player {
     ping: Arc<std::sync::atomic::AtomicU32>,
 }
 
+/// A player whose join resources may still hold (`playerConnecting`).
+struct Connecting {
+    name: String,
+    principal: String,
+    game_build: Option<String>,
+    out: Sender<Out>,
+    ping: Arc<std::sync::atomic::AtomicU32>,
+    reply: tokio::sync::mpsc::UnboundedSender<crate::JoinReply>,
+    /// Handlers that called `deferrals.defer()` and not yet `done()`.
+    holds: u32,
+    refused: Option<String>,
+    /// Refused if still held then.
+    deadline: Instant,
+}
+
+/// How long resources may hold a join.
+const CONNECT_HOLD: Duration = Duration::from_secs(600);
+
 struct Running {
     lua: LuaResource,
     view: ClientResource,
@@ -75,6 +93,8 @@ pub struct Sim {
     shared: Arc<Shared>,
     rx: Receiver<Inbound>,
     players: BTreeMap<PlayerId, Player>,
+    /// Players whose join is with the resources (`playerConnecting`).
+    connecting: BTreeMap<PlayerId, Connecting>,
     next_id: PlayerId,
     available: BTreeMap<String, Resource>,
     running: BTreeMap<String, Running>,
@@ -235,6 +255,7 @@ impl Sim {
             shared,
             rx,
             players: BTreeMap::new(),
+            connecting: BTreeMap::new(),
             next_id: 1,
             available: BTreeMap::new(),
             running: BTreeMap::new(),
@@ -315,14 +336,7 @@ impl Sim {
                 ping,
                 reply,
             } => {
-                let r = self.join(name, public_key, game_build, out, ping);
-                let id = r.as_ref().ok().map(|(id, _)| *id);
-                // The connection may have gone during the handshake.
-                if reply.send(r).is_err()
-                    && let Some(id) = id
-                {
-                    self.leave(id, "left during handshake");
-                }
+                self.connect(name, public_key, game_build, out, ping, reply);
             }
             Inbound::Msg { player, msg } => self.player_msg(player, msg),
             Inbound::State { player, state } => self.player_state(player, state),
@@ -342,7 +356,9 @@ impl Sim {
         let taken = |n: &str| {
             self.players
                 .values()
-                .any(|p| p.name.eq_ignore_ascii_case(n))
+                .map(|p| &p.name)
+                .chain(self.connecting.values().map(|c| &c.name))
+                .any(|p| p.eq_ignore_ascii_case(n))
         };
         if !taken(&name) {
             return name;
@@ -353,16 +369,110 @@ impl Sim {
             .unwrap_or(name)
     }
 
-    fn join(
+    /// A player asks to join: checked, then offered to the resources'
+    /// `playerConnecting` handlers, which may hold (defer) or refuse it.
+    fn connect(
         &mut self,
         name: String,
         public_key: [u8; 32],
         game_build: Option<String>,
         out: Sender<Out>,
         ping: Arc<std::sync::atomic::AtomicU32>,
-    ) -> Result<(PlayerId, ServerMsg), String> {
+        reply: tokio::sync::mpsc::UnboundedSender<crate::JoinReply>,
+    ) {
         let principal = am_net::identity::principal(&public_key);
-        if self.bans.bans.contains(&principal) {
+        if let Err(reason) = self.admit(&principal) {
+            let _ = reply.send(crate::JoinReply::Done(Err(reason)));
+            return;
+        }
+        let name = self.free_name(name);
+        let id = self.next_id;
+        self.next_id += 1;
+        info!(id, %name, %principal, "player connecting");
+        self.connecting.insert(
+            id,
+            Connecting {
+                name: name.clone(),
+                principal,
+                game_build,
+                out,
+                ping,
+                reply,
+                holds: 0,
+                refused: None,
+                deadline: Instant::now() + CONNECT_HOLD,
+            },
+        );
+        self.world_dirty = true;
+        self.emit("playerConnecting", Some(id), vec![Value::Str(name)], false);
+        self.settle(id);
+    }
+
+    /// A `playerConnecting` decision.
+    fn connecting_op(&mut self, player: PlayerId, op: am_script_lua::ConnectOp) {
+        use am_script_lua::ConnectOp;
+        let Some(c) = self.connecting.get_mut(&player) else {
+            return;
+        };
+        match op {
+            ConnectOp::Defer => c.holds += 1,
+            ConnectOp::Update(text) => {
+                let _ = c.reply.send(crate::JoinReply::Wait(text));
+            }
+            ConnectOp::Done(None) => c.holds = c.holds.saturating_sub(1),
+            ConnectOp::Done(Some(reason)) | ConnectOp::Refuse(reason) => {
+                c.refused.get_or_insert(reason);
+            }
+        }
+    }
+
+    /// Ends a join that is no longer held: refused, gone, timed out, or
+    /// let in.
+    fn settle(&mut self, id: PlayerId) {
+        let Some(c) = self.connecting.get(&id) else {
+            return;
+        };
+        let refused = if c.reply.is_closed() {
+            Some(String::new())
+        } else if Instant::now() >= c.deadline {
+            Some("the server took too long to let you in".to_owned())
+        } else {
+            c.refused.clone()
+        };
+        let held = c.holds > 0;
+        if refused.is_none() && held {
+            return;
+        }
+        let c = self.connecting.remove(&id).expect("checked above");
+        self.world_dirty = true;
+        if let Some(reason) = refused {
+            info!(id, name = %c.name, %reason, "join refused");
+            let _ = c
+                .reply
+                .send(crate::JoinReply::Done(Err(if reason.is_empty() {
+                    "left while joining".into()
+                } else {
+                    reason
+                })));
+            return;
+        }
+        // Things may have changed while it was held.
+        if let Err(reason) = self.admit(&c.principal) {
+            let _ = c.reply.send(crate::JoinReply::Done(Err(reason)));
+            return;
+        }
+        let reply = c.reply.clone();
+        let r = self.join(id, c);
+        // The connection may have gone meanwhile.
+        if reply.send(crate::JoinReply::Done(Ok(r))).is_err() {
+            self.leave(id, "left during handshake");
+        }
+    }
+
+    /// Whether a player with `principal` may join now; an older session of
+    /// the same key makes way.
+    fn admit(&mut self, principal: &str) -> Result<(), String> {
+        if self.bans.bans.contains(principal) {
             return Err("you are banned from this server".into());
         }
         // The same key again is the same player reconnecting (a game that
@@ -378,15 +488,27 @@ impl Sim {
             self.kick(old, "connected again");
             self.leave(old, "connected again");
         }
-        if self.players.len() >= usize::from(self.cfg.max_players) {
+        let others = self
+            .connecting
+            .values()
+            .filter(|c| c.principal != principal)
+            .count();
+        if self.players.len() + others >= usize::from(self.cfg.max_players) {
             return Err("the server is full".into());
         }
-        // Names are labels (players are told apart by their keys): a name
-        // already in use gets a number, as two players on one PC with the
-        // same launcher settings would otherwise be refused.
-        let name = self.free_name(name);
-        let id = self.next_id;
-        self.next_id += 1;
+        Ok(())
+    }
+
+    /// Lets a player in; returns its id and welcome.
+    fn join(&mut self, id: PlayerId, c: Connecting) -> (PlayerId, ServerMsg) {
+        let Connecting {
+            name,
+            principal,
+            game_build,
+            out,
+            ping,
+            ..
+        } = c;
         let summary = PlayerSummary {
             id,
             name: name.clone(),
@@ -449,7 +571,7 @@ impl Sim {
             );
         }
         self.emit("playerJoining", Some(id), vec![], false);
-        Ok((id, welcome))
+        (id, welcome)
     }
 
     fn leave(&mut self, id: PlayerId, reason: &str) {
@@ -601,6 +723,11 @@ impl Sim {
 
     fn step(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        // Held joins whose player left or whose time ran out.
+        let held: Vec<PlayerId> = self.connecting.keys().copied().collect();
+        for id in held {
+            self.settle(id);
+        }
         self.run_threads();
         if self.world_sent.elapsed() >= WORLD_RESEND {
             self.send_world();
@@ -846,6 +973,17 @@ impl Sim {
                         ping: p.ping.clone(),
                     })
                     .collect(),
+                connecting: self
+                    .connecting
+                    .iter()
+                    .map(|(id, c)| PlayerView {
+                        id: *id,
+                        name: c.name.clone(),
+                        principal: c.principal.clone(),
+                        position: None,
+                        ping: c.ping.clone(),
+                    })
+                    .collect(),
             });
             self.world_dirty = false;
         }
@@ -979,6 +1117,7 @@ impl Sim {
         actions: Vec<Action>,
     ) -> Vec<(String, Option<PlayerId>, Vec<Value>, bool)> {
         let mut locals = Vec::new();
+        let mut joins = Vec::new();
         for a in actions {
             match a {
                 Action::Log { resource, text } => info!(target: "script", "[{resource}] {text}"),
@@ -1003,7 +1142,15 @@ impl Sim {
                 Action::Drop { player, reason } => {
                     self.kick(player, &reason);
                 }
+                Action::Connecting { player, op } => {
+                    self.connecting_op(player, op);
+                    joins.push(player);
+                }
             }
+        }
+        // After the whole batch: `update` then `defer` from one call holds.
+        for id in joins {
+            self.settle(id);
         }
         locals
     }

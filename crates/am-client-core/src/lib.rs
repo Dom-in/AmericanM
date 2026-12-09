@@ -103,7 +103,21 @@ pub struct Session {
 }
 
 pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
-    within(async {
+    join_with(opts, identity, |_| {}).await
+}
+
+/// How long a join may wait once the server's resources hold it
+/// (deferrals); before they say anything, the usual handshake time.
+const HELD_JOIN: Duration = Duration::from_secs(600);
+
+/// [`join`], telling `waiting` what the server's resources say while they
+/// hold the join (FiveM's deferrals: queues, whitelists, checks).
+pub async fn join_with(
+    opts: &JoinOptions,
+    identity: &Identity,
+    mut waiting: impl FnMut(&str),
+) -> Result<Session> {
+    let (endpoint, conn, connected, send, mut recv) = within(async {
         let (endpoint, conn, connected) = am_net::connect(opts.addr, opts.pinned).await?;
         let (mut send, mut recv) = conn
             .open_bi()
@@ -133,31 +147,47 @@ pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
             },
         )
         .await?;
-        match expect(&mut recv).await? {
+        Ok((endpoint, conn, connected, send, recv))
+    })
+    .await?;
+    let started = std::time::Instant::now();
+    let mut held = false;
+    loop {
+        let limit = if held { HELD_JOIN } else { HANDSHAKE_TIMEOUT };
+        let left = limit.saturating_sub(started.elapsed());
+        let msg = tokio::time::timeout(left, expect(&mut recv))
+            .await
+            .map_err(|_| Error::Timeout)??;
+        match msg {
+            ServerMsg::Deferral { text } => {
+                held = true;
+                waiting(&text);
+            }
             ServerMsg::Welcome {
                 player_id,
                 info,
                 players,
                 resources,
                 world,
-            } => Ok(Session {
-                _endpoint: endpoint,
-                conn,
-                send: std::sync::Arc::new(tokio::sync::Mutex::new(send)),
-                recv,
-                connected,
-                player_id,
-                info,
-                players,
-                resources,
-                world,
-                seq: Default::default(),
-            }),
-            ServerMsg::Rejected { reason } => Err(Error::Rejected(reason)),
-            _ => Err(Error::Unexpected),
+            } => {
+                return Ok(Session {
+                    _endpoint: endpoint,
+                    conn,
+                    send: std::sync::Arc::new(tokio::sync::Mutex::new(send)),
+                    recv,
+                    connected,
+                    player_id,
+                    info,
+                    players,
+                    resources,
+                    world,
+                    seq: Default::default(),
+                });
+            }
+            ServerMsg::Rejected { reason } => return Err(Error::Rejected(reason)),
+            _ => return Err(Error::Unexpected),
         }
-    })
-    .await
+    }
 }
 
 /// Sends control messages (chat, commands, events) from any task while the

@@ -126,7 +126,15 @@ impl Probe {
                 "\n## {:#x} {:?} ({:.2}, {:.2}, {:.2})\n",
                 c.addr, c.layout, c.pos[0], c.pos[1], c.pos[2]
             );
-            for (_, chain) in chains.iter().filter(|(t, _)| *t == c.addr).take(50) {
+            // The likeliest first: fewest hops, then the smallest offsets
+            // (stray pointers near the object tend to have large ones).
+            let mut mine: Vec<_> = chains
+                .iter()
+                .filter(|(t, _)| *t == c.addr)
+                .map(|(_, chain)| chain)
+                .collect();
+            mine.sort_by_key(|ch| (ch.offsets.len(), ch.offsets.iter().sum::<usize>()));
+            for chain in mine.into_iter().take(50) {
                 out += &format!("{chain}\n");
             }
         }

@@ -26,6 +26,14 @@ mod sim;
 
 pub use config::ServerConfig;
 
+/// The simulation's answer to a join.
+pub enum JoinReply {
+    /// Still joining: a resource holds the join and says why.
+    Wait(String),
+    /// Joined (the id and the welcome), or refused and why.
+    Done(Result<(PlayerId, ServerMsg), String>),
+}
+
 pub enum Inbound {
     Join {
         name: String,
@@ -34,7 +42,8 @@ pub enum Inbound {
         out: tokio::sync::mpsc::Sender<Out>,
         /// The connection's round-trip time in ms, kept current.
         ping: std::sync::Arc<std::sync::atomic::AtomicU32>,
-        reply: tokio::sync::oneshot::Sender<Result<(PlayerId, ServerMsg), String>>,
+        /// Waiting messages (deferrals), then the outcome.
+        reply: tokio::sync::mpsc::UnboundedSender<JoinReply>,
     },
     Msg {
         player: PlayerId,

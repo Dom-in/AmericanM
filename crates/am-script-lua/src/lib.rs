@@ -75,6 +75,25 @@ pub enum Action {
         player: PlayerId,
         reason: String,
     },
+    /// What a `playerConnecting` handler decided for a joining player.
+    Connecting {
+        player: PlayerId,
+        op: ConnectOp,
+    },
+}
+
+/// FiveM's `playerConnecting` decisions: `deferrals.defer/update/done` and
+/// `CancelEvent` (with `setKickReason`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectOp {
+    /// The join waits until `done`.
+    Defer,
+    /// A message for the joining player while they wait.
+    Update(String),
+    /// `done()`: let them in; `done(reason)`: refuse.
+    Done(Option<String>),
+    /// `CancelEvent()`: refused, with the kick reason if one was set.
+    Refuse(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,6 +110,9 @@ pub struct PlayerView {
 #[derive(Debug, Clone, Default)]
 pub struct World {
     pub players: Vec<PlayerView>,
+    /// Players still joining (`playerConnecting`): their names and
+    /// identifiers can be read, but they are not in `GetPlayers()`.
+    pub connecting: Vec<PlayerView>,
 }
 
 struct Shared {
@@ -101,6 +123,9 @@ struct Shared {
     handlers: Mutex<HashMap<String, Vec<RegistryKey>>>,
     net_events: Mutex<HashSet<String>>,
     deadline: Mutex<Instant>,
+    /// The `playerConnecting` call in progress: the player and the kick
+    /// reason set so far.
+    connecting: Mutex<Option<(PlayerId, Option<String>)>>,
 }
 
 pub struct LuaResource {
@@ -140,6 +165,7 @@ impl LuaResource {
             handlers: Mutex::new(HashMap::new()),
             net_events: Mutex::new(HashSet::new()),
             deadline: Mutex::new(Instant::now() + CALL_BUDGET),
+            connecting: Mutex::new(None),
         });
         {
             let s = shared.clone();
@@ -322,6 +348,24 @@ impl LuaResource {
             })?,
         )?;
 
+        // Only in `playerConnecting`: refuse the joining player.
+        let s = self.shared.clone();
+        g.set(
+            "CancelEvent",
+            lua.create_function(move |_, ()| {
+                let Some((player, reason)) = s.connecting.lock().unwrap().clone() else {
+                    return Err(mlua::Error::runtime(
+                        "CancelEvent: only playerConnecting can be cancelled here",
+                    ));
+                };
+                s.push(Action::Connecting {
+                    player,
+                    op: ConnectOp::Refuse(reason.unwrap_or_else(|| "Connection refused".into())),
+                });
+                Ok(())
+            })?,
+        )?;
+
         let s = self.shared.clone();
         g.set(
             "GetPlayers",
@@ -426,16 +470,80 @@ impl LuaResource {
                 .unwrap_or_default()
         };
         let mut errors = Vec::new();
+        if funcs.is_empty() {
+            return (self.take_actions(), errors);
+        }
+        // FiveM's `playerConnecting(name, setKickReason, deferrals)`.
+        let connecting = match (name, source) {
+            ("playerConnecting", Some(id)) => match self.connecting_args(id) {
+                Ok(extra) => {
+                    *self.shared.connecting.lock().unwrap() = Some((id, None));
+                    Some(extra)
+                }
+                Err(e) => {
+                    errors.push(e.into());
+                    return (self.take_actions(), errors);
+                }
+            },
+            _ => None,
+        };
         for f in funcs {
             if let Err(e) = self.call(&f, source, |lua| {
-                args.iter()
+                let mut v = args
+                    .iter()
                     .map(|v| from_value(lua, v))
-                    .collect::<mlua::Result<MultiValue>>()
+                    .collect::<mlua::Result<Vec<_>>>()?;
+                if let Some(extra) = &connecting {
+                    v.truncate(1);
+                    v.extend(extra.iter().cloned());
+                }
+                Ok(MultiValue::from_vec(v))
             }) {
                 errors.push(e);
             }
         }
+        if connecting.is_some() {
+            *self.shared.connecting.lock().unwrap() = None;
+        }
         (self.take_actions(), errors)
+    }
+
+    /// `setKickReason` and `deferrals` for a `playerConnecting` call about
+    /// `player`. The deferrals keep working after the call (from a thread).
+    fn connecting_args(&self, player: PlayerId) -> mlua::Result<[mlua::Value; 2]> {
+        let lua = &self.lua;
+        let s = self.shared.clone();
+        let set_reason = lua.create_function(move |_, reason: String| {
+            if let Some((id, r)) = s.connecting.lock().unwrap().as_mut()
+                && *id == player
+            {
+                *r = Some(reason);
+            }
+            Ok(())
+        })?;
+        let op = |op: fn(Option<String>) -> ConnectOp| {
+            let s = self.shared.clone();
+            lua.create_function(move |_, args: MultiValue| {
+                // Called as `deferrals.update(msg)` or `deferrals:update(msg)`.
+                let text = match args.iter().find(|v| !v.is_table()) {
+                    Some(mlua::Value::String(t)) => Some(t.to_str()?.chars().take(512).collect()),
+                    _ => None,
+                };
+                s.push(Action::Connecting {
+                    player,
+                    op: op(text),
+                });
+                Ok(())
+            })
+        };
+        let deferrals = lua.create_table()?;
+        deferrals.set("defer", op(|_| ConnectOp::Defer)?)?;
+        deferrals.set("update", op(|t| ConnectOp::Update(t.unwrap_or_default()))?)?;
+        deferrals.set("done", op(ConnectOp::Done)?)?;
+        Ok([
+            mlua::Value::Function(set_reason),
+            mlua::Value::Table(deferrals),
+        ])
     }
 
     /// Runs a command: `(source, args, raw)` as in FiveM, source 0 for the
@@ -546,7 +654,12 @@ impl Shared {
         self.world.lock().unwrap().clone()
     }
     fn player(&self, id: PlayerId) -> Option<PlayerView> {
-        self.world().players.iter().find(|p| p.id == id).cloned()
+        let w = self.world();
+        w.players
+            .iter()
+            .chain(&w.connecting)
+            .find(|p| p.id == id)
+            .cloned()
     }
 }
 
@@ -1415,6 +1528,7 @@ mod tests {
                 position: Some([1.0, 2.0, 3.0]),
                 ping: Arc::new(std::sync::atomic::AtomicU32::new(42)),
             }],
+            connecting: vec![],
         }));
         let acts = b.exec("b.lua", "local x, y, z = GetPlayerPosition(1) print(#GetPlayers(), GetPlayerName(1), x, GetPlayerPosition(9)) print(GetPlayerPing(1), GetPlayerPing(9))").unwrap();
         assert_eq!(
@@ -1427,6 +1541,37 @@ mod tests {
                 Action::Log {
                     resource: "b".into(),
                     text: "42\t0".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_event_only_refuses_joins() {
+        let r = LuaResource::new("gate").unwrap();
+        let err = r.exec("a.lua", "CancelEvent()").unwrap_err().to_string();
+        assert!(err.contains("only playerConnecting"), "{err}");
+        r.exec(
+            "b.lua",
+            r#"AddEventHandler("playerConnecting", function(name, setKickReason, d)
+                   d:update("hi " .. name)
+                   setKickReason("no")
+                   CancelEvent()
+               end)"#,
+        )
+        .unwrap();
+        let (acts, errs) = r.dispatch("playerConnecting", Some(4), &[Value::Str("Ann".into())]);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(
+            acts,
+            [
+                Action::Connecting {
+                    player: 4,
+                    op: ConnectOp::Update("hi Ann".into())
+                },
+                Action::Connecting {
+                    player: 4,
+                    op: ConnectOp::Refuse("no".into())
                 }
             ]
         );

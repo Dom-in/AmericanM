@@ -713,9 +713,10 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
     let rt = runtime()?;
     let password = std::env::var("AMERICANM_PASSWORD").ok();
     rt.block_on(async {
-        let mut s = am_client_core::join(
+        let mut s = am_client_core::join_with(
             &am_client_core::JoinOptions { addr: sa, name, password, game_build: None, pinned },
             &identity,
+            |text| println!("server: {text}"),
         )
         .await?;
         if s.connected.first_contact {
