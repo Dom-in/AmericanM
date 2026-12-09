@@ -1444,6 +1444,48 @@ mod tests {
     }
 
     #[test]
+    fn promises_settle_and_threads_await_them() {
+        let r = LuaResource::new("p").unwrap();
+        let acts = r
+            .exec(
+                "server.lua",
+                r#"local p = promise.new()
+                CreateThread(function()
+                    print("got", Citizen.Await(p))
+                    print(pcall(Citizen.Await, promise.reject("no")))
+                    print(table.concat(Citizen.Await(promise.all({ promise.resolve(1), p })), ","))
+                end)
+                p:next(function(v) return v * 2 end):next(function(v) print("next", v) end)
+                print(pcall(Citizen.Await, p))
+                SetTimeout(10, function() p:resolve(21) p:resolve(5) end)"#,
+            )
+            .unwrap();
+        let log = |acts: &[Action]| -> Vec<String> {
+            acts.iter()
+                .filter_map(|a| match a {
+                    Action::Log { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = log(&acts);
+        assert_eq!(first.len(), 1);
+        assert!(
+            first[0].starts_with("false\t") && first[0].contains("inside CreateThread"),
+            "{first:?}"
+        );
+        let t0 = Instant::now();
+        let mut lines = Vec::new();
+        for ms in [0, 20, 40, 60] {
+            let (acts, errs) = r.tick(t0 + Duration::from_millis(ms));
+            assert!(errs.is_empty(), "{errs:?}");
+            lines.extend(log(&acts));
+        }
+        assert_eq!(lines, ["next\t42", "got\t21", "false\tno", "1,21"]);
+        assert_eq!(r.threads(), 0);
+    }
+
+    #[test]
     fn server_timers_run_on_ticks() {
         let r = LuaResource::new("timers").unwrap();
         r.exec(
