@@ -565,6 +565,16 @@ fn launch(
     let mut session = Vec::new();
     let mut loading = None;
     if !single_player {
+        // A session starts without story progress (see `clear_story_saves`).
+        let sandbox = ctx.paths.sandbox_data(inst.layer.key());
+        match am_translation::clear_story_saves(&sandbox) {
+            Ok(0) => {}
+            Ok(n) => println!("removed {n} story save(s) from the session data"),
+            Err(e) => println!(
+                "warning: could not clear story saves in {}: {e}",
+                sandbox.display()
+            ),
+        }
         session.push(("AMERICANM_SESSION".to_owned(), "1".to_owned()));
         session.push((
             "AMERICANM_HOME".to_owned(),
