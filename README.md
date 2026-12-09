@@ -68,3 +68,9 @@ sets the game's setting for AmericanM sessions; see
 
 The pause map is fully open from the start: no fog over unexplored areas and
 no story chapter border (`AMERICANM_MAP_AS_GAME=1` keeps the game's own map).
+
+The game's own pause menu (Esc or P) shows only the map and the settings: the
+story entries (game, store, help, photo studio) are taken out each time the
+menu is built (`AMERICANM_PAUSE_MENU_AS_GAME=1` keeps them). While it is open
+the mouse pointer shows: a left click on an entry opens it, a right click goes
+back; the keys work as before.

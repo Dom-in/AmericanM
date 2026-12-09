@@ -122,6 +122,12 @@ pub fn map_open(mem: &dyn Memory, base: usize) -> bool {
         .is_some_and(|(entries, count)| hud_comp_visible(&r, base, entries, count, UI_MAP))
 }
 
+/// The game's own pause menu (its HUD component) is up.
+pub fn pause_menu_open(mem: &dyn Memory, base: usize) -> bool {
+    let r = R(mem);
+    hud_table(&r, base).is_some_and(|(e, n)| hud_comp_visible(&r, base, e, n, HUD_PAUSE_MENU))
+}
+
 fn hud_table(r: &R, base: usize) -> Option<(usize, usize)> {
     let mgr = r.ptr(base + UI_HUD_MGR)?;
     let entries = r.ptr(mgr + 0x20)?;

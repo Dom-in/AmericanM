@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AmericanM pause menu mouse</title>
+<style>
+  /* See-through: the game's own pause menu shows below. This page only
+     brings the mouse pointer and reports clicks; the client turns a click
+     on an entry into the pad presses that pick it.  */
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; cursor: default; user-select: none; }
+</style>
+</head>
+<body>
+<script>
+  // A left click: where; a right click goes back. Where, in the page's size (the game window's client area).
+  addEventListener("mousedown", (e) => {
+    if (!window.ipc) return;
+    if (e.button === 2) window.ipc.postMessage(JSON.stringify({ back: true }));
+    if (e.button !== 0) return;
+    window.ipc.postMessage(JSON.stringify({ x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight }));
+  });
+  // The pointer over an entry selects it: at most 10 a second, the last spot always.
+  let at = null, timer = 0;
+  addEventListener("mousemove", (e) => {
+    at = { x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, hover: true };
+    if (timer || !window.ipc) return;
+    timer = setTimeout(() => { timer = 0; window.ipc.postMessage(JSON.stringify(at)); }, 100);
+  });
+  addEventListener("contextmenu", (e) => e.preventDefault());
+</script>
+</body>
+</html>

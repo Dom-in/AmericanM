@@ -531,6 +531,9 @@ pub fn track(base: usize) {
         if !WHEEL_HOOKED.load(Ordering::Relaxed) {
             hook_wheel();
         }
+        crate::pausemouse::set_open(
+            ctx == Context::Menu && game_state::pause_menu_open(&mem, base),
+        );
         GAME_HAS_KEYS.store(
             crate::frontend::in_front() && !PAGE_HAS_KEYS.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -768,6 +771,9 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     if let Ok(mut p) = PRESSED.lock() {
         *p = f.pressed;
     }
+    if let Ok(mut q) = TAPS.lock() {
+        state.buttons |= q.step(now);
+    }
     map_mouse_step(state, keys_on);
     ok
 }
@@ -970,6 +976,115 @@ fn hook_wheel() {
             Err(e) => {
                 WHEEL_HOOKED.store(true, Ordering::Relaxed);
                 note(format!("wheel not watched: {e}"));
+            }
+        }
+    }
+}
+
+// --- Injected taps ----------------------------------------------------------
+
+/// How long an injected button is held, and the pause after it (ms): long
+/// enough for the title to see a press and a release between two taps.
+const TAP_HOLD: u64 = 70;
+const TAP_GAP: u64 = 90;
+
+/// Buttons tapped for us (mouse clicks in the pause menu, tests), one at a
+/// time: pressed for [`TAP_HOLD`], then released for [`TAP_GAP`].
+#[derive(Debug, Default)]
+pub struct TapQueue {
+    queue: std::collections::VecDeque<u32>,
+    /// The tap in progress and when it started.
+    current: Option<(u32, u64)>,
+}
+
+impl TapQueue {
+    pub fn push(&mut self, buttons: u32) {
+        if self.queue.len() < 64 {
+            self.queue.push_back(buttons);
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.current.is_none()
+    }
+
+    /// The buttons to add to the reading taken at `now_ms`.
+    pub fn step(&mut self, now_ms: u64) -> u32 {
+        if let Some((b, t)) = self.current {
+            let age = now_ms.saturating_sub(t);
+            if age < TAP_HOLD {
+                return b;
+            }
+            if age < TAP_HOLD + TAP_GAP {
+                return 0;
+            }
+            self.current = None;
+        }
+        match self.queue.pop_front() {
+            Some(b) => {
+                self.current = Some((b, now_ms));
+                b
+            }
+            None => 0,
+        }
+    }
+}
+
+static TAPS: Mutex<TapQueue> = Mutex::new(TapQueue {
+    queue: std::collections::VecDeque::new(),
+    current: None,
+});
+
+/// Taps `buttons` on the pad after the taps already queued.
+pub fn tap(buttons: u32) {
+    if let Ok(mut q) = TAPS.lock() {
+        q.push(buttons);
+    }
+}
+
+/// No injected tap is queued or in progress.
+pub fn taps_done() -> bool {
+    TAPS.lock().map(|q| q.is_idle()).unwrap_or(true)
+}
+
+/// A pad button by name (`A`, `MENU`, `DOWN`, ...).
+pub fn button(name: &str) -> Option<u32> {
+    Some(match name.trim().to_ascii_uppercase().as_str() {
+        "MENU" => MENU,
+        "VIEW" => VIEW,
+        "A" => A,
+        "B" => B,
+        "X" => X,
+        "Y" => Y,
+        "UP" => UP,
+        "DOWN" => DOWN,
+        "LEFT" => LEFT,
+        "RIGHT" => RIGHT,
+        "LB" => LB,
+        "RB" => RB,
+        _ => return None,
+    })
+}
+
+/// Test aid (`AMERICANM_PAD_TAPS=1`): taps the buttons named in
+/// `pad-taps.txt` in `AMERICANM_HOME` (whitespace-separated), then deletes
+/// the file. A `{..}` line goes to the pause menu's mouse as if its page had
+/// sent it. Lets a test drive the game's menus while it runs.
+pub fn tap_file_loop(home: std::path::PathBuf) {
+    let file = home.join("pad-taps.txt");
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let _ = std::fs::remove_file(&file);
+        for l in text.lines() {
+            if l.trim_start().starts_with('{') {
+                crate::pausemouse::from_page(l);
+                continue;
+            }
+            for b in l.split_whitespace().filter_map(button) {
+                tap(b);
             }
         }
     }

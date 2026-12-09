@@ -51,6 +51,10 @@ pub fn start(data_dir: std::path::PathBuf) -> Result<(), String> {
                     crate::frontend::menu_file(path)
                 };
             }
+            if res == crate::pausemouse::RESOURCE {
+                return (path == crate::pausemouse::PAGE)
+                    .then(|| include_bytes!("../ui/pausemouse/index.html").to_vec());
+            }
             if res == crate::console::RESOURCE {
                 return (path == crate::console::PAGE)
                     .then(|| include_bytes!("../ui/console/index.html").to_vec());
@@ -69,6 +73,8 @@ pub fn start(data_dir: std::path::PathBuf) -> Result<(), String> {
                 crate::frontend::with(|f| f.page_message(&text));
             } else if res == crate::console::RESOURCE {
                 crate::console::from_page(&text);
+            } else if res == crate::pausemouse::RESOURCE {
+                crate::pausemouse::from_page(&text);
             } else if let Some((name, data, id)) = page_call(&text)
                 && !crate::page_call(res, name, data, id)
             {
