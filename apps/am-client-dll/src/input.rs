@@ -216,6 +216,12 @@ pub fn key_code(name: &str) -> Option<u8> {
         ("RIGHT", K_RIGHT),
         ("DOWN", K_DOWN),
         ("CAPSLOCK", 0x14),
+        ("PAGEUP", 0x21),
+        ("PAGEDOWN", 0x22),
+        ("END", 0x23),
+        ("HOME", 0x24),
+        ("INSERT", 0x2d),
+        ("DELETE", 0x2e),
         ("MOUSE1", 0x01),
         ("MOUSE2", 0x02),
         ("MOUSE3", 0x04),
@@ -284,6 +290,14 @@ pub fn key_name(vk: u8) -> String {
         (K_UP, "Up"),
         (K_RIGHT, "Right"),
         (K_DOWN, "Down"),
+        (0x12, "Alt"),
+        (0x14, "CapsLock"),
+        (0x21, "PageUp"),
+        (0x22, "PageDown"),
+        (0x23, "End"),
+        (0x24, "Home"),
+        (0x2d, "Insert"),
+        (0x2e, "Delete"),
     ];
     match named.iter().find(|(k, _)| *k == vk) {
         Some((_, n)) => (*n).to_owned(),
@@ -701,6 +715,11 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(key_code("f5"), Some(0x74));
         assert_eq!(key_code("ctrl"), Some(K_CTRL));
+        for k in [
+            "Home", "End", "PageUp", "PageDown", "Insert", "Delete", "Alt", "CapsLock",
+        ] {
+            assert_eq!(key_name(key_code(k).unwrap()), k);
+        }
     }
 
     #[test]

@@ -238,7 +238,7 @@ after the call.
 | `SetNuiFocus(focus, cursor?)` | `true` hands keyboard and mouse to the resource's `ui_page` (the game stops reading them) until `SetNuiFocus(false)` or the resource stops. The F8 console and the pause menu still come first |
 | `RegisterNUICallback(name, fn(data, cb))` | Answers the page's `fetch("https://<resource>/<name>", { method: "POST", body: JSON.stringify(data) })`. Call `cb(value)` once; the page's promise resolves to `value` as JSON. A call with no handler resolves to `null` |
 | `GetParentResourceName()` | This resource's name; pages have the same function |
-| `RegisterKeyMapping(command, description, "keyboard", key)` | The key (a `keybinds.txt` name: `T`, `F5`, `Num4`, `Enter`, …) runs the console command while the game has the keyboard (not while a page, the menu or the console has it). A `+name` command also runs `-name` when the key comes up. Other mappers than `"keyboard"` are ignored; the keys go when the resource stops |
+| `RegisterKeyMapping(command, description, "keyboard", key)` | The key (a `keybinds.txt` name: `T`, `F5`, `Num4`, `Enter`, `Home`, `PageUp`, …) runs the console command while the game has the keyboard (not while a page, the menu or the console has it). A `+name` command also runs `-name` when the key comes up. Other mappers than `"keyboard"` are ignored; the keys go when the resource stops |
 | `ExecuteCommand(line)` | Runs a console line as if typed in F8: a client resource's command, or else the server's |
 | `SendLoadingScreenMessage(json)` | A JSON string or a table for the loading page (see [Loading screen](#loading-screen)); dropped once that page has closed |
 | `ShutdownLoadingScreenNui()`, `ShutdownLoadingScreen()` | Lets a page with `loadscreen_manual_shutdown` close |
@@ -292,7 +292,10 @@ restricted `respawn` command; `examples/resources/baseevents` sends
 `baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat)
 to the server; `examples/resources/chat` is a text chat (`T` to type,
 `Enter` to send, lines starting with `/` run commands) built on
-`SetNuiFocus`, `RegisterNUICallback` and `RegisterKeyMapping`.
+`SetNuiFocus`, `RegisterNUICallback` and `RegisterKeyMapping`;
+`examples/resources/scoreboard` lists everyone on the server while `Home`
+is held (a `+scoreboard`/`-scoreboard` key mapping), marking the players
+nearby.
 
 ### Loading screen
 
