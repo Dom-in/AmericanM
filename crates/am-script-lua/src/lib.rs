@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod exports;
 pub mod kvp;
 pub mod sched;
 pub mod store;
@@ -679,6 +680,24 @@ impl LuaResource {
     /// The resource functions, backed by `host` (see [`install_resource_api`]).
     pub fn install_resources(&self, host: Arc<dyn ResourceHost>) -> Result<()> {
         Ok(install_resource_api(&self.lua, host)?)
+    }
+
+    /// `exports`, shared with the other server resources.
+    pub fn install_exports(&self, exports: exports::SharedExports) -> Result<()> {
+        let shared = self.shared.clone();
+        let arm = Arc::new(move || *shared.deadline.lock().unwrap() = Instant::now() + CALL_BUDGET);
+        Ok(exports::install(
+            &self.lua,
+            &self.shared.resource,
+            exports,
+            arm,
+        )?)
+    }
+
+    /// What the resource's calls queued outside its own events and threads
+    /// (another resource called its exports).
+    pub fn take_pending(&self) -> Vec<Action> {
+        self.take_actions()
     }
 }
 

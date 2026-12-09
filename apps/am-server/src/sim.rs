@@ -98,6 +98,8 @@ pub struct Sim {
     entity_ids: BTreeSet<am_protocol::EntityId>,
     /// The resources as scripts see them (GetResourceState, metadata).
     resource_index: ResourceIndex,
+    /// The server resources' `exports`.
+    exports: am_script_lua::exports::SharedExports,
 }
 
 /// Every known resource's metadata and which are started, shared with the
@@ -252,6 +254,7 @@ impl Sim {
             hub: SharedHub::default(),
             entity_ids: BTreeSet::new(),
             resource_index: ResourceIndex::default(),
+            exports: Default::default(),
         })
     }
 
@@ -871,6 +874,10 @@ impl Sim {
                 }
                 actions.extend(acts);
             }
+            // What handlers' calls to other resources' exports queued there.
+            for r in &self.order {
+                actions.extend(self.running[r].lua.take_pending());
+            }
             if from_net && !accepted {
                 tracing::debug!(event = %name, ?source, "client event nobody registered; dropped");
             }
@@ -892,6 +899,8 @@ impl Sim {
             if let Err(e) = res.lua.flush_kvp() {
                 warn!(resource = %r, "KVP not saved: {e}");
             }
+            // What other resources' calls to its exports queued.
+            actions.extend(res.lua.take_pending());
             if res.lua.threads() == 0 {
                 continue;
             }
@@ -1034,9 +1043,12 @@ impl Sim {
         let world = self.world();
         let res = &self.running[&owner];
         res.lua.set_world(world);
-        if let Some((actions, err)) = res.lua.run_command(&name, source, &args, line.trim()) {
+        if let Some((mut actions, err)) = res.lua.run_command(&name, source, &args, line.trim()) {
             if let Some(e) = err {
                 warn!(resource = %owner, command = %name, "script error: {e}");
+            }
+            for r in &self.order {
+                actions.extend(self.running[r].lua.take_pending());
             }
             for (n, s, a, f) in self.apply(actions) {
                 self.emit(&n, s, a, f);
@@ -1088,6 +1100,8 @@ impl Sim {
         lua.install_entities(Arc::new(Host(self.hub.clone())))
             .map_err(|e| e.to_string())?;
         lua.install_resources(Arc::new(self.resource_index.clone()))
+            .map_err(|e| e.to_string())?;
+        lua.install_exports(self.exports.clone())
             .map_err(|e| e.to_string())?;
         lua.open_kvp(
             self.dir
@@ -1164,6 +1178,7 @@ impl Sim {
 
     fn stop_one(&mut self, name: &str) {
         self.emit("onResourceStop", None, vec![Value::Str(name.into())], false);
+        self.exports.remove(name);
         if let Some(r) = self.running.remove(name)
             && let Err(e) = r.lua.flush_kvp()
         {

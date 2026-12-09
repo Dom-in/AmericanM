@@ -736,6 +736,20 @@ impl ClientScript {
         self.take()
     }
 
+    /// `exports`, shared with this client's other resources.
+    pub fn install_exports(&self, exports: am_script_lua::exports::SharedExports) -> Result<()> {
+        let shared = self.shared.clone();
+        let arm = std::sync::Arc::new(move || {
+            *shared.deadline.lock().unwrap() = Instant::now() + CALL_BUDGET
+        });
+        Ok(am_script_lua::exports::install(
+            &self.lua,
+            &self.shared.resource,
+            exports,
+            arm,
+        )?)
+    }
+
     /// The entity functions (`GetAllVehicles`, `GetEntityCoords`, ...) over
     /// this client's copy of the server's entities.
     pub fn install_entities(

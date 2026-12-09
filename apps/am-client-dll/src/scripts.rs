@@ -91,6 +91,8 @@ pub struct Host {
     ui: HashSet<String>,
     /// The server's entities as this client sees them, for scripts.
     entities: Option<Arc<dyn am_script_lua::EntityHost>>,
+    /// The client resources' `exports`.
+    exports: am_script_lua::exports::SharedExports,
 }
 
 /// Makes a resource's files readable through the index.
@@ -117,6 +119,7 @@ impl Host {
             running: Vec::new(),
             ui: HashSet::new(),
             entities: None,
+            exports: Default::default(),
         }
     }
 
@@ -166,6 +169,9 @@ impl Host {
         {
             fx.push(Effect::Log(format!("[{}] entity functions: {e}", r.name)));
         }
+        if let Err(e) = script.install_exports(self.exports.clone()) {
+            fx.push(Effect::Log(format!("[{}] exports: {e}", r.name)));
+        }
         for path in &r.scripts {
             let Some(bytes) = Self::read(&self.cache, &self.files, &r.name, path) else {
                 fx.push(Effect::Log(format!(
@@ -195,6 +201,7 @@ impl Host {
             index.retain(|(res, _), _| res != name);
         }
         self.running.retain(|(n, _)| n != name);
+        self.exports.remove(name);
         let mut fx = vec![Effect::ControlsReset {
             resource: name.to_owned(),
         }];
@@ -445,6 +452,48 @@ mod tests {
             loadscreen: None,
             loadscreen_manual_shutdown: false,
         }
+    }
+
+    #[test]
+    fn client_resources_share_exports_until_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::new(dir.path().into());
+        let res = |name: &str, code: &str| ClientResource {
+            name: name.into(),
+            version: "1".into(),
+            files: vec![put(dir.path(), &format!("{name}.lua"), code)],
+            scripts: vec![format!("{name}.lua")],
+            ui_page: None,
+            loadscreen: None,
+            loadscreen_manual_shutdown: false,
+        };
+        host.start(&res(
+            "notify",
+            r#"exports("show", function(text) print("note: " .. text) return #text end)"#,
+        ));
+        host.start(&res(
+            "job",
+            r#"RegisterCommand("work", function()
+                   print(pcall(function() return exports.notify:show("hired") end))
+               end)"#,
+        ));
+        let fx = host.command("work").unwrap();
+        assert_eq!(fx, [Effect::Log("[job] true\t5".into())]);
+        // The callee's print is its own output, taken on the next tick.
+        let fx = host.tick(Instant::now(), &GameView::default());
+        assert!(
+            fx.contains(&Effect::Log("[notify] note: hired".into())),
+            "{fx:?}"
+        );
+        host.stop("notify");
+        let fx = host.command("work").unwrap();
+        let [Effect::Log(line)] = fx.as_slice() else {
+            panic!("{fx:?}")
+        };
+        assert!(
+            line.starts_with("[job] false") && line.contains("no export show"),
+            "{line}"
+        );
     }
 
     #[test]
