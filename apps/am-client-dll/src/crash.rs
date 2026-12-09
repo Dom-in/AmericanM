@@ -2,8 +2,8 @@
 //!
 //! - A Rust panic in our code: message, place and backtrace.
 //! - A fatal exception anywhere in the process (the game, the layer or us):
-//!   its code, where it happened as module+offset, and the values on the
-//!   stack that point into code, newest first: enough to tell whose code
+//!   its code, where it happened as module+offset, the registers (and what
+//!   class of object each points at), and the values on the stack that point into code, newest first: enough to tell whose code
 //!   crashed and what called it. The filter that was set before ours still
 //!   runs afterwards.
 
@@ -34,6 +34,7 @@ pub fn exception_text(
     code: u32,
     at: &str,
     access: Option<(bool, usize)>,
+    registers: &[String],
     frames: &[String],
 ) -> String {
     let mut t = format!(
@@ -46,6 +47,12 @@ pub fn exception_text(
             "{} address {addr:#x}\n",
             if write { "writing" } else { "reading" }
         );
+    }
+    if !registers.is_empty() {
+        t += "\nregisters:\n";
+        for r in registers {
+            t += &format!("  {r}\n");
+        }
     }
     t += "\nstack values pointing into code (newest first):\n";
     for f in frames {
@@ -130,7 +137,7 @@ unsafe extern "system" fn on_exception(
 ) -> i32 {
     use am_memscan::Memory;
     // SAFETY: the system passes valid exception pointers.
-    let (code, addr, params, rsp) = unsafe {
+    let (code, addr, params, rsp, regs) = unsafe {
         let rec = &*(*info).ExceptionRecord;
         let ctx = &*(*info).ContextRecord;
         (
@@ -143,8 +150,43 @@ unsafe extern "system" fn on_exception(
                 )
             }),
             ctx.Rsp as usize,
+            [
+                ("rax", ctx.Rax),
+                ("rbx", ctx.Rbx),
+                ("rcx", ctx.Rcx),
+                ("rdx", ctx.Rdx),
+                ("rsi", ctx.Rsi),
+                ("rdi", ctx.Rdi),
+                ("rbp", ctx.Rbp),
+                ("rsp", ctx.Rsp),
+                ("r8", ctx.R8),
+                ("r9", ctx.R9),
+                ("r10", ctx.R10),
+                ("r11", ctx.R11),
+                ("r12", ctx.R12),
+                ("r13", ctx.R13),
+                ("r14", ctx.R14),
+                ("r15", ctx.R15),
+            ],
         )
     };
+    let registers: Vec<String> = regs
+        .iter()
+        .map(|(name, v)| {
+            let v = *v as usize;
+            let mut first = [0u8; 8];
+            let what = describe(v).or_else(|| {
+                // An object: its first word is its class's function table.
+                (v > 0x10000 && am_memscan::SelfProcess.read(v, &mut first))
+                    .then(|| describe(usize::from_le_bytes(first)))
+                    .flatten()
+                    .map(|d| format!("-> {d}"))
+            });
+            format!("{name:<3} {v:#018x} {}", what.unwrap_or_default())
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
     let at = describe(addr).unwrap_or_else(|| format!("{addr:#x}"));
     let mut frames = Vec::new();
     // In pieces: a short thread's stack ends soon after `rsp`.
@@ -167,7 +209,8 @@ unsafe extern "system" fn on_exception(
     }
     let access = if code == 0xc000_0005 { params } else { None };
     if let Some(dir) = DIR.get() {
-        let _ = am_shared::crash::write(dir, &exception_text(code, &at, access, &frames));
+        let _ =
+            am_shared::crash::write(dir, &exception_text(code, &at, access, &registers, &frames));
     }
     match Some(PREVIOUS.load(std::sync::atomic::Ordering::Acquire)).filter(|&p| p != 0) {
         Some(p) => {
@@ -191,11 +234,13 @@ mod tests {
             0xc000_0005,
             "game.dll+0x1234",
             Some((true, 0x40)),
+            &["rax 0x0000000000000040".into()],
             &["game.dll+0x99".into()],
         );
         assert!(t.contains("code: 0xc0000005 (access violation)"), "{t}");
         assert!(t.contains("at: game.dll+0x1234"));
         assert!(t.contains("writing address 0x40"));
+        assert!(t.contains("registers:\n  rax 0x0000000000000040\n"));
         assert!(t.contains("  game.dll+0x99\n"));
     }
 }

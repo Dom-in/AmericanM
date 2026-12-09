@@ -6,15 +6,16 @@
 //!   (storage at +0, element size at +8, capacity at +0xc, per-slot flag
 //!   words at +0x28, the in-use mask at +0x30). A record's handle is at
 //!   +0x9c.
-//! * The title makes the vehicles that arrive in its world from a creation
-//!   block: at 0xc2fa66 it calls 0x2363cb0(block), which returns the
-//!   vehicle, and then 0xa7e7e0(scene, vehicle, block, -1) to finish it
-//!   (the scene is the global at 0x99aad30). In the block: the model
-//!   index at +0x630 (low 24 bits; flags above), the rotation rows at
-//!   +0x650, +0x660, +0x670 and the world position at +0x680.
+//! * The title's spawner takes a request: 0x792150(callback, callback,
+//!   request, callback) queues it and returns its id (u32::MAX: refused).
+//!   A request is a 0x730-byte creation block and a flag word; the title's
+//!   own constructor makes a default one. It picks the car's parts, loads
+//!   the model and the parts, and then calls 0x2363cb0(block) at 0xc2fa66,
+//!   which returns the vehicle. The block it passes there sits at +0x430
+//!   of the queued request, whose id is at +0.
 //!
-//! Making our own: a copy of a block the title used, with its lists
-//! emptied (`template`), the model and place changed.
+//! So a car of ours is asked for like the title's own traffic, and picked
+//! up at that call by its request's id.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,31 +32,22 @@ const HANDLE: usize = 0x9c;
 
 const SPAWN_CALL_SITE: usize = 0x00c2_fa66;
 const CREATE: usize = 0x0236_3cb0;
-const FINISH: usize = 0x00a7_e7e0;
-const SCENE: usize = 0x099a_ad30;
-const BLOCK_LEN: usize = 0x800;
 const BLOCK_MODEL: usize = 0x630;
 const BLOCK_ROWS: usize = 0x650;
 const BLOCK_POS: usize = 0x680;
-/// Lists in the block (pointer, size, count words): emptied in a copy, as
-/// the title's create takes their contents.
-const BLOCK_LISTS: std::ops::Range<usize> = 0x130..0x150;
+const BLOCK_KIND: usize = 0x638;
+const KIND_KEPT: u32 = 7;
+/// Where the block sits in a queued request (its id is at +0).
+const REQUEST_BLOCK: usize = 0x430;
+/// Default creation block: `fn(block)`, one after the other.
+const BLOCK_NEW: usize = 0x0528_5ab0;
+const BLOCK_INIT: usize = 0x008b_1290;
+const SUBMIT: usize = 0x0079_2150;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-pub fn note(s: String) {
-    // Also straight to a file: an experiment can take the game down.
-    if let Some(home) = std::env::var_os("AMERICANM_HOME") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(
-            std::path::Path::new(&home)
-                .join("logs")
-                .join("vehicles.txt"),
-        ) {
-            let _ = writeln!(f, "{s}");
-        }
-    }
+fn note(s: String) {
     if let Ok(mut n) = NOTES.lock() {
         n.push(s);
     }
@@ -77,7 +69,7 @@ fn read<T: Copy + Default>(at: usize) -> Option<T> {
 }
 
 /// The vehicles in the pool now: (record, handle).
-pub fn live(image: usize) -> Vec<(usize, u32)> {
+fn live(image: usize) -> Vec<(usize, u32)> {
     for g in [POOL, POOL_ALT] {
         let Some(pool) = read::<usize>(image + g).filter(|p| *p != 0) else {
             continue;
@@ -107,20 +99,50 @@ pub fn live(image: usize) -> Vec<(usize, u32)> {
     Vec::new()
 }
 
+/// The class (function table) a record is left with once the title has
+/// destroyed it: the handle and the type stay, and calling into it takes
+/// the game down.
+const DESTROYED: usize = 0x066c_7160;
+
 /// Whether the record still is the vehicle with that handle.
 pub fn alive(veh: usize, handle: u32) -> bool {
-    read::<u8>(veh + ENTITY_TYPE) == Some(ENTITY_TYPE_VEHICLE)
+    let gone = IMAGE.load(Ordering::Acquire) + DESTROYED;
+    read::<usize>(veh).is_some_and(|class| class != 0 && class != gone)
+        && read::<u8>(veh + ENTITY_TYPE) == Some(ENTITY_TYPE_VEHICLE)
         && read::<u32>(veh + HANDLE) == Some(handle)
 }
 
-// ----- the creation block template -----
+// ----- making one -----
 
-#[repr(C, align(16))]
-struct Block([u8; BLOCK_LEN]);
+/// A spawn request as the title takes it: the creation block, then flags.
+#[repr(C, align(32))]
+struct Request {
+    block: [u8; 0x730],
+    flags: u16,
+    _rest: [u8; 0x4e],
+}
 
-/// A copy of the first block the title used (lists emptied).
-static TEMPLATE: Mutex<Option<Box<Block>>> = Mutex::new(None);
-static SPAWNS: AtomicUsize = AtomicUsize::new(0);
+/// One of the title's callback objects; all zero is none.
+#[repr(C, align(32))]
+struct Callback([u8; 0x20]);
+
+/// A vehicle's record and handle.
+type Made = (usize, u32);
+
+/// Our requests by id, and the vehicle once made.
+static REQUESTS: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
+
+struct Asked {
+    id: u32,
+    made: Option<(Made, std::time::Instant)>,
+}
+
+/// The title goes on setting a new car up on its worker threads: it is left
+/// alone until it is drawn (the pointer here is set) and [`SETTLE`] old, or
+/// until it is [`GIVE_UP`] old.
+const DRAWN: usize = 0x80;
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(5);
 
 extern "C" fn spawn_spy(block: usize) -> usize {
     let image = IMAGE.load(Ordering::Acquire);
@@ -129,38 +151,18 @@ extern "C" fn spawn_spy(block: usize) -> usize {
         let original: extern "C" fn(usize) -> usize = std::mem::transmute(image + CREATE);
         original(block)
     };
-    let n = SPAWNS.fetch_add(1, Ordering::Relaxed);
-    if made != 0
-        && let Ok(mut t) = TEMPLATE.lock()
-        && t.is_none()
+    if let Some(id) = read::<u32>(block - REQUEST_BLOCK)
+        && let Ok(mut all) = REQUESTS.lock()
+        && let Some(r) = all.iter_mut().find(|r| r.id == id && r.made.is_none())
     {
-        let mut b = Box::new(Block([0; BLOCK_LEN]));
-        if am_memscan::SelfProcess.read(block, &mut b.0) {
-            let ptrs: Vec<String> = (0..BLOCK_LEN / 8)
-                .filter_map(|i| {
-                    let v = u64::from_le_bytes(b.0[i * 8..i * 8 + 8].try_into().ok()?);
-                    (v > 0x1_0000 && v >> 47 == 0 && v & 7 == 0 && read::<u8>(v as usize).is_some())
-                        .then(|| format!("+{:#x}={v:#x}", i * 8))
-                })
-                .collect();
-            b.0[BLOCK_LISTS].fill(0);
-            note(format!(
-                "spawn {n}: block {block:#x} -> {made:#x}; model word {:#x}; pointers {}",
-                u32::from_le_bytes(
-                    b.0[BLOCK_MODEL..BLOCK_MODEL + 4]
-                        .try_into()
-                        .unwrap_or([0; 4])
-                ),
-                ptrs.join(" ")
-            ));
-            *t = Some(b);
-        }
+        let handle = read::<u32>(made + HANDLE).unwrap_or(0);
+        r.made = Some(((made, handle), std::time::Instant::now()));
     }
     made
 }
 
-/// Watches the title's vehicle creation for a block to copy. At start,
-/// before the title runs.
+/// Watches the title's vehicle creation for our requests. At start, before
+/// the title runs.
 pub fn install(image: usize) -> String {
     IMAGE.store(image, Ordering::Release);
     // SAFETY: this build's call site, patched before the title runs it.
@@ -171,69 +173,98 @@ pub fn install(image: usize) -> String {
             spawn_spy as *const () as usize,
         )
     } {
-        Ok(()) => "vehicles: creation watched".into(),
+        Ok(()) => {
+            READY.store(true, Ordering::Release);
+            "vehicles: creation watched".into()
+        }
         Err(e) => format!("vehicles: creation not watched: {e:?}"),
     }
 }
 
-pub fn have_template() -> bool {
-    TEMPLATE.lock().is_ok_and(|t| t.is_some())
-}
+static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Makes a vehicle of model `index` (the model pool's slot) at `pos` with
-/// rotation `rows`, from the template. `finish`: also the title's finishing
-/// step. On the game's main thread.
+/// Asks the title for a vehicle of model `index` (the model pool's slot) at
+/// `pos` with rotation `rows`; see [`made`] for the result. `None`: refused.
 ///
 /// # Safety
-/// Main thread, world running, the model loaded.
-pub unsafe fn create(
-    image: usize,
-    index: Option<u32>,
-    pos: [f32; 3],
-    rows: car::Rows,
-    finish: bool,
-) -> usize {
-    let Some(mut b) = TEMPLATE
-        .lock()
-        .ok()
-        .and_then(|t| t.as_ref().map(|t| Box::new(Block(t.0))))
-    else {
-        return 0;
-    };
-    if let Some(index) = index {
-        let w = u32::from_le_bytes(
-            b.0[BLOCK_MODEL..BLOCK_MODEL + 4]
-                .try_into()
-                .unwrap_or([0; 4]),
-        );
-        let w = (w & 0xff00_0000) | (index & 0x00ff_ffff);
-        b.0[BLOCK_MODEL..BLOCK_MODEL + 4].copy_from_slice(&w.to_le_bytes());
+/// On the game's main thread, with the world running.
+unsafe fn request(image: usize, index: u32, pos: [f32; 3], rows: car::Rows) -> Option<u32> {
+    if !READY.load(Ordering::Acquire) {
+        return None;
     }
+    let mut r = Box::new(Request {
+        block: [0; 0x730],
+        flags: 0,
+        _rest: [0; 0x4e],
+    });
+    let none = Callback([0; 0x20]);
+    let at = r.block.as_mut_ptr() as usize;
+    // SAFETY: the title's own constructor and initialiser on a block of the
+    // right size and alignment.
+    unsafe {
+        let call: extern "C" fn(usize) = std::mem::transmute(image + BLOCK_NEW);
+        call(at);
+        let call: extern "C" fn(usize) = std::mem::transmute(image + BLOCK_INIT);
+        call(at);
+    }
+    let mut put = |o: usize, v: &[u8]| r.block[o..o + v.len()].copy_from_slice(v);
+    put(
+        BLOCK_MODEL,
+        &((index & 0xff_ffff) | 0x0b00_0000).to_le_bytes(),
+    );
+    // None of these four may be 0: the request is refused. The values are
+    // those of the title's own traffic, but for the kind of car: 5 there
+    // (ambient: the title takes it away as it likes), 7 (a script's, kept)
+    // here.
+    put(0x634, &0xcu32.to_le_bytes());
+    put(BLOCK_KIND, &KIND_KEPT.to_le_bytes());
+    put(0x644, &9u16.to_le_bytes());
+    put(0x6e0, &[1]);
     for (i, row) in rows.iter().enumerate() {
         for (j, v) in row.iter().enumerate() {
-            let at = BLOCK_ROWS + i * 16 + j * 4;
-            b.0[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            put(BLOCK_ROWS + i * 16 + j * 4, &v.to_le_bytes());
         }
     }
     for (j, v) in pos.iter().enumerate() {
-        let at = BLOCK_POS + j * 4;
-        b.0[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(BLOCK_POS + j * 4, &v.to_le_bytes());
     }
-    let at = b.0.as_mut_ptr() as usize;
-    // SAFETY: the title's own create and finish, with a block shaped like
-    // the ones it uses (the caller's promise covers the rest).
-    unsafe {
-        let make: extern "C" fn(usize) -> usize = std::mem::transmute(image + CREATE);
-        let veh = make(at);
-        let scene = read::<usize>(image + SCENE).unwrap_or(0);
-        if veh != 0 && finish && scene != 0 {
-            let fin: extern "C" fn(usize, usize, usize, u32) = std::mem::transmute(image + FINISH);
-            fin(scene, veh, at, u32::MAX);
+    let c = none.0.as_ptr() as usize;
+    // SAFETY: the title's own submit; it copies the request and callbacks.
+    let id = unsafe {
+        let submit: extern "C" fn(usize, usize, usize, usize) -> u32 =
+            std::mem::transmute(image + SUBMIT);
+        submit(c, c, &raw const *r as usize, c)
+    };
+    if id == u32::MAX {
+        return None;
+    }
+    if let Ok(mut q) = REQUESTS.lock() {
+        q.push(Asked { id, made: None });
+    }
+    Some(id)
+}
+
+/// The vehicle made for a request, once: `None` while the title still loads
+/// it or sets it up, `(0, 0)` if it made none or took it away again.
+fn made(id: u32) -> Option<Made> {
+    let mut q = REQUESTS.lock().ok()?;
+    let i = q.iter().position(|r| r.id == id)?;
+    let ((veh, handle), at) = q[i].made?;
+    let there = veh != 0 && alive(veh, handle);
+    if there {
+        let drawn = read::<usize>(veh + DRAWN).is_some_and(|p| p != 0);
+        if at.elapsed() < if drawn { SETTLE } else { GIVE_UP } {
+            return None;
         }
-        // The block is kept alive: the title may keep pointers into it.
-        std::mem::forget(b);
-        veh
     }
+    q.swap_remove(i);
+    if !there && veh != 0 {
+        note(format!(
+            "request {id:#x}: the game took the car away again after {:.2} s",
+            at.elapsed().as_secs_f32()
+        ));
+    }
+    Some(if there { (veh, handle) } else { (0, 0) })
 }
 
 // ----- moving a vehicle -----
@@ -277,7 +308,8 @@ pub unsafe fn set_velocity(veh: usize, vel: [f32; 3], spin: [f32; 3]) -> bool {
 }
 
 /// Moves a vehicle towards a network state: a teleport when far, else a
-/// velocity that closes the gap; the rotation is set outright.
+/// velocity that closes the gap (a car without a physics body is placed
+/// outright); the rotation is set outright.
 ///
 /// # Safety
 /// `veh` is a live vehicle, on the main thread.
@@ -295,147 +327,14 @@ pub unsafe fn follow(
         if gap > car::SNAP {
             teleport(veh, want);
             set_velocity(veh, vel, [0.0; 3]);
-        } else {
-            set_velocity(veh, car::follow(want, here.pos, vel), [0.0; 3]);
+        } else if !set_velocity(veh, car::follow(want, here.pos, vel), [0.0; 3]) {
+            // Asleep, no body to push: placed every frame.
+            set_rows(veh, rows);
+            teleport(veh, want);
         }
         set_rows(veh, rows);
     }
     Some(gap)
-}
-
-// ----- the experiment (AMERICANM_VEHICLE_TEST) -----
-
-struct Test {
-    started: Option<std::time::Instant>,
-    veh: Option<(usize, u32)>,
-    centre: [f32; 3],
-    last_log: Option<std::time::Instant>,
-    teleported: bool,
-}
-
-static TEST: Mutex<Test> = Mutex::new(Test {
-    started: None,
-    veh: None,
-    centre: [0.0; 3],
-    last_log: None,
-    teleported: false,
-});
-
-/// `AMERICANM_VEHICLE_TEST`: `make` makes a car from the template 6 m in
-/// front of the player (`make-nofinish`: without the finishing step);
-/// `parked` takes the nearest car in the pool instead. Then it is
-/// teleported 2 m up after 5 s and driven round a 10 m circle from 10 s to
-/// 30 s, as a remote car would be. On the main thread.
-pub fn test_tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
-    let Ok(mode) = std::env::var("AMERICANM_VEHICLE_TEST") else {
-        return;
-    };
-    if !settled {
-        return;
-    }
-    let Ok(mut t) = TEST.lock() else { return };
-    let now = std::time::Instant::now();
-    let Some(me) = crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
-    else {
-        return;
-    };
-    if t.started.is_none() {
-        let first = *t.last_log.get_or_insert(now);
-        // Some time for traffic to arrive (and a template with it).
-        if now.duration_since(first).as_secs() < 8 {
-            return;
-        }
-        t.started = Some(now);
-        let (s, c) = me.heading.sin_cos();
-        let at = [me.pos[0] - s * 6.0, me.pos[1] + c * 6.0, me.pos[2] + 0.5];
-        t.centre = at;
-        let cars = live(image);
-        note(format!(
-            "test {mode}: {} vehicles in the pool, template {}, {} spawns seen; player at {:?}",
-            cars.len(),
-            have_template(),
-            SPAWNS.load(Ordering::Relaxed),
-            me.pos
-        ));
-        if mode.starts_with("make") {
-            let rows = car::rows([0.0, 0.0, me.heading.to_degrees() + 90.0]);
-            // SAFETY: main thread, world settled; the template's own model.
-            let veh = unsafe { create(image, None, at, rows, mode == "make") };
-            let handle = read::<u32>(veh + HANDLE).unwrap_or(0);
-            note(format!(
-                "test: made {veh:#x} handle {handle:#x}; {} vehicles now; state {:?}",
-                live(image).len(),
-                car::read(&am_memscan::SelfProcess, veh)
-            ));
-            if veh != 0 {
-                t.veh = Some((veh, handle));
-            }
-        } else {
-            let near = cars
-                .iter()
-                .filter_map(|(v, h)| Some((*v, *h, car::read(&am_memscan::SelfProcess, *v)?)))
-                .min_by(|a, b| car::dist(a.2.pos, me.pos).total_cmp(&car::dist(b.2.pos, me.pos)));
-            if let Some((v, h, c)) = near {
-                note(format!(
-                    "test: nearest car {v:#x} handle {h:#x} model {:08x} at {:?}, {:.1} m",
-                    c.model,
-                    c.pos,
-                    car::dist(c.pos, me.pos)
-                ));
-                t.centre = c.pos;
-                t.veh = Some((v, h));
-            }
-        }
-        return;
-    }
-    let Some((veh, handle)) = t.veh else { return };
-    let s = now.duration_since(t.started.unwrap_or(now)).as_secs_f32();
-    if !alive(veh, handle) {
-        if t.last_log.is_some() {
-            note(format!("test: car gone at {s:.1} s"));
-            t.last_log = None;
-        }
-        return;
-    }
-    let state = car::read(&am_memscan::SelfProcess, veh);
-    if t.last_log
-        .is_none_or(|l| now.duration_since(l).as_secs_f32() >= 1.0)
-    {
-        t.last_log = Some(now);
-        let body = car::body(&am_memscan::SelfProcess, veh);
-        note(format!(
-            "test {s:.1} s: car at {:?} vel {:?} body {body:x?}",
-            state.map(|c| c.pos),
-            state.map(|c| c.vel)
-        ));
-    }
-    if s >= 5.0 && !t.teleported {
-        t.teleported = true;
-        let up = [t.centre[0], t.centre[1], t.centre[2] + 2.0];
-        teleport(veh, up);
-        note(format!(
-            "test: teleported to {up:?}: now {:?}",
-            car::read(&am_memscan::SelfProcess, veh).map(|c| c.pos)
-        ));
-    }
-    if (10.0..30.0).contains(&s) {
-        // 10 m circle at 6 m/s round the start.
-        let (r, v) = (10.0f32, 6.0f32);
-        let a = (s - 10.0) * v / r;
-        let (sa, ca) = a.sin_cos();
-        let want = [t.centre[0] + r * ca, t.centre[1] + r * sa, t.centre[2]];
-        let vel = [-v * sa, v * ca, 0.0];
-        // Facing along the circle: heading = atan2(-vx, vy).
-        let heading = (-vel[0]).atan2(vel[1]).to_degrees();
-        let z = state.map_or(want[2], |c| c.pos[2]);
-        let want = [want[0], want[1], z];
-        let vel = [vel[0], vel[1], state.map_or(0.0, |c| c.vel[2])];
-        // SAFETY: a live vehicle (checked above), main thread.
-        let gap = unsafe { follow(veh, want, vel, &car::rows([0.0, 0.0, heading]), teleport) };
-        if (s - s.floor()) < 0.02 {
-            note(format!("test drive {s:.1} s: gap {gap:?}"));
-        }
-    }
 }
 
 // ----- networked cars -----
@@ -459,6 +358,10 @@ struct Net {
     shown: std::collections::HashMap<EntityId, Shown>,
     /// Cars no longer needed, kept far below the map to be used again.
     spare: Vec<(usize, u32)>,
+    /// Cars asked for and not made yet: the request's id and when.
+    waiting: std::collections::HashMap<EntityId, (u32, std::time::Instant)>,
+    /// Requests whose entity went away meanwhile: the car becomes a spare.
+    orphans: Vec<u32>,
     /// Creations tried per entity (one that keeps failing is let be).
     tries: std::collections::HashMap<EntityId, u32>,
     last_status: Option<std::time::Instant>,
@@ -471,30 +374,71 @@ fn net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     f(g.get_or_insert_with(Net::default))
 }
 
-/// Vehicle models in the model pool: name hash -> index (filled once, off
-/// the main thread).
-static MODELS: std::sync::OnceLock<std::collections::HashMap<u32, u32>> =
-    std::sync::OnceLock::new();
-static MODELS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Vehicle models in the model pool (the title loads and drops them with
+/// parts of the map, so the list is read again when one is missing).
+#[derive(Default)]
+struct Models {
+    /// Name hash -> index.
+    known: std::collections::HashMap<u32, u32>,
+    /// When the list was last read.
+    read: Option<std::time::Instant>,
+    reading: bool,
+}
 
-fn model_index(image: usize, hash: u32) -> Option<u32> {
-    if let Some(m) = MODELS.get() {
-        return m.get(&hash).copied();
+static MODELS: Mutex<Option<Models>> = Mutex::new(None);
+/// How old the list may be to say that a model is not there.
+const MODELS_FRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+enum Model {
+    Index(u32),
+    /// Not in this game, or not in the pool now.
+    Missing,
+    /// The list is being read (off the main thread): ask again.
+    Wait,
+}
+
+fn model(image: usize, hash: u32) -> Model {
+    let mut g = MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Models::default);
+    if let Some(i) = m.known.get(&hash) {
+        if crate::remote::model_at(image, *i) == Some(hash) {
+            return Model::Index(*i);
+        }
+        m.known.remove(&hash);
     }
-    if !MODELS_ASKED.swap(true, Ordering::Relaxed) {
-        let _ = std::thread::Builder::new()
-            .name("americanm-vehicle-models".into())
-            .spawn(move || {
-                let all: std::collections::HashMap<u32, u32> = crate::remote::model_census(image)
-                    .into_iter()
-                    .filter(|(_, t, _)| *t == crate::remote::MODEL_TYPE_VEHICLE)
-                    .map(|(h, _, i)| (h, i))
-                    .collect();
-                note(format!("{} vehicle models known", all.len()));
-                let _ = MODELS.set(all);
-            });
+    if m.reading {
+        return Model::Wait;
     }
-    None
+    if m.read.is_some_and(|t| t.elapsed() < MODELS_FRESH) {
+        return Model::Missing;
+    }
+    m.reading = std::thread::Builder::new()
+        .name("americanm-vehicle-models".into())
+        .spawn(move || {
+            let known: std::collections::HashMap<u32, u32> = crate::remote::model_census(image)
+                .into_iter()
+                .filter(|(_, t, _)| *t == crate::remote::MODEL_TYPE_VEHICLE)
+                .map(|(h, _, i)| (h, i))
+                .collect();
+            if let Some(m) = MODELS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                m.known = known;
+                m.read = Some(std::time::Instant::now());
+                m.reading = false;
+            }
+        })
+        .is_ok();
+    Model::Wait
+}
+
+/// The model most cars around have: for one this game does not have.
+fn common_model() -> Option<u32> {
+    let mut counts = std::collections::HashMap::new();
+    for (v, _) in live(IMAGE.load(Ordering::Acquire)) {
+        if let Some(c) = car::read(&am_memscan::SelfProcess, v) {
+            *counts.entry(c.model).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().max_by_key(|(_, c)| *c).map(|(m, _)| m)
 }
 
 /// A session starts (`Some`: the server's entities and the local player's
@@ -573,6 +517,8 @@ pub fn summary() -> String {
 /// How near (m) another player's car has to be to be made here.
 const NEAR: f32 = 250.0;
 const MAX_TRIES: u32 = 3;
+/// How long the title may take to load and make a car.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Where unused cars are kept.
 const AWAY: [f32; 3] = [0.0, 0.0, -500.0];
 
@@ -597,7 +543,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         }
         None => Vec::new(),
     };
-    if wanted.is_empty() && n.shown.is_empty() {
+    if wanted.is_empty() && n.shown.is_empty() && n.waiting.is_empty() && n.orphans.is_empty() {
         return;
     }
     let now = std::time::Instant::now();
@@ -619,10 +565,29 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
             note(format!("car {id} gone"));
         }
     }
+    let orphans = &mut n.orphans;
+    n.waiting.retain(|id, (ask, _)| {
+        let keep = wanted.iter().any(|(w, _, _, _)| w == id);
+        if !keep {
+            orphans.push(*ask);
+        }
+        keep
+    });
+    let spare = &mut n.spare;
+    n.orphans.retain(|ask| match made(*ask) {
+        Some((v, h)) => {
+            if v != 0 {
+                teleport(v, AWAY);
+                spare.push((v, h));
+            }
+            false
+        }
+        None => true,
+    });
     n.spare.retain(|(v, h)| alive(*v, *h));
     let status = n
         .last_status
-        .is_none_or(|t| now.duration_since(t).as_secs() >= 5);
+        .is_none_or(|t| now.duration_since(t).as_secs() >= 30);
     if status {
         n.last_status = Some(now);
     }
@@ -656,68 +621,71 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
             None => {
                 let near = here.is_some_and(|h| car::dist(h, state.pos) < NEAR);
                 let tries = n.tries.entry(id).or_insert(0);
-                // Making a car from the copied block still takes the game down
-                // (a read of null+0xc at 0xf3f7ec, in the step that applies
-                // the block's parts): only with AMERICANM_VEHICLE_CREATE=1,
-                // for working on it.
-                let off = std::env::var_os("AMERICANM_VEHICLE_CREATE").is_none_or(|v| v != "1");
-                if off || !settled || !near || *tries >= MAX_TRIES || !have_template() {
+                let got = match n.waiting.get(&id).copied() {
+                    // Asked for: there yet?
+                    Some((ask, since)) => match made(ask) {
+                        Some(v) => {
+                            n.waiting.remove(&id);
+                            v
+                        }
+                        None => {
+                            if now.duration_since(since) > WAIT {
+                                n.waiting.remove(&id);
+                                n.orphans.push(ask);
+                                note(format!("car {id}: the game did not make it"));
+                            }
+                            continue;
+                        }
+                    },
+                    None => {
+                        if !settled || !near || *tries >= MAX_TRIES {
+                            continue;
+                        }
+                        // A spare car of that model is used again.
+                        match n
+                            .spare
+                            .iter()
+                            .position(|(v, _)| car::read(mem, *v).is_some_and(|c| c.model == model))
+                        {
+                            Some(i) => n.spare.remove(i),
+                            None => {
+                                let index = match self::model(image, model) {
+                                    Model::Index(i) => i,
+                                    Model::Wait => continue,
+                                    Model::Missing => {
+                                        let other = common_model().map(|m| self::model(image, m));
+                                        let Some(Model::Index(i)) = other else {
+                                            continue;
+                                        };
+                                        note(format!(
+                                            "car {id}: no model {model:08x} here; shown as another"
+                                        ));
+                                        i
+                                    }
+                                };
+                                *tries += 1;
+                                // SAFETY: main thread, world settled.
+                                match unsafe { request(image, index, state.pos, rows) } {
+                                    Some(ask) => {
+                                        n.waiting.insert(id, (ask, now));
+                                    }
+                                    None => note(format!("car {id}: refused by the game")),
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let (record, handle) = got;
+                if record == 0 {
+                    note(format!("car {id}: not made"));
                     continue;
                 }
-                // Only a model some car in the world has now is surely loaded;
-                // else the most common one (until models can be requested).
-                let cars = live(image);
-                let models: Vec<u32> = cars
-                    .iter()
-                    .filter_map(|(v, _)| car::read(mem, *v).map(|c| c.model))
-                    .collect();
-                let pick = if models.contains(&model) {
-                    model
-                } else {
-                    let mut counts = std::collections::HashMap::new();
-                    for m in &models {
-                        *counts.entry(*m).or_insert(0) += 1;
-                    }
-                    match counts.into_iter().max_by_key(|(_, c)| *c) {
-                        Some((m, _)) => m,
-                        None => continue,
-                    }
-                };
-                let Some(index) = model_index(image, pick) else {
-                    continue;
-                };
-                *tries += 1;
-                // A spare car of that model is used again.
-                let reuse = n
-                    .spare
-                    .iter()
-                    .position(|(v, _)| car::read(mem, *v).is_some_and(|c| c.model == pick));
-                let (record, handle) = match reuse {
-                    Some(i) => n.spare.remove(i),
-                    None => {
-                        // SAFETY: main thread, world settled, a loaded model.
-                        let v = unsafe { create(image, Some(index), state.pos, rows, true) };
-                        (v, read::<u32>(v + HANDLE).unwrap_or(0))
-                    }
-                };
-                note(format!(
-                    "car {id}: model {model:08x}{} -> {}",
-                    if pick == model {
-                        String::new()
-                    } else {
-                        format!(" (not loaded here; shown as {pick:08x})")
-                    },
-                    if record == 0 {
-                        "not made".to_string()
-                    } else {
-                        format!("{record:#x}")
-                    }
-                ));
-                if record != 0 && mine {
-                    teleport(record, state.pos);
+                note(format!("car {id}: model {model:08x} -> {record:#x}"));
+                teleport(record, state.pos);
+                if mine {
                     n.own.adopt((record, handle), id);
-                } else if record != 0 {
-                    teleport(record, state.pos);
+                } else {
                     n.shown.insert(
                         id,
                         Shown {
