@@ -236,6 +236,13 @@ pub fn buf_words(i: usize, n: usize) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// Sets word `w` of buffer `i` (before a call reads it).
+pub fn set_buf_word(i: usize, w: usize, v: u64) {
+    if let Ok(mut b) = BUFS.lock() {
+        b[i.min(3)][w.min(511)] = v;
+    }
+}
+
 /// Parses `rva:arg,arg;rva:...`: hex RVA; arguments are hex (`0x..`),
 /// decimal integers, floats (`1.5f`), or `x`, `y`, `z` with an optional
 /// `+n`/`-n` (the player's position), `xy+dx+dy` (x and y packed into one
