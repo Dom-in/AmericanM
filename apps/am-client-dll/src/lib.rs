@@ -47,6 +47,8 @@ pub mod input;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod interp;
 #[cfg(windows)]
+mod language;
+#[cfg(windows)]
 mod loading;
 #[cfg(windows)]
 mod map;
@@ -549,6 +551,9 @@ pub fn run() {
                                     }
                                     for n in frontend::take_notes() {
                                         notes_log.line(&format!("main menu: {n}"));
+                                    }
+                                    for n in language::take_notes() {
+                                        notes_log.line(&format!("language: {n}"));
                                     }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub mod fsx;
+pub mod language;
 pub mod loading;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -153,6 +154,10 @@ pub struct Config {
     /// A larp build the user runs themselves (e.g. a source build) instead
     /// of a managed install: `larp.exe` and the layer it belongs to.
     pub custom_layer_exe: Option<PathBuf>,
+    /// The game's language for AmericanM sessions: a code such as `en` or
+    /// `system`, put into the game's own language setting (see
+    /// [`language`]). Unset: the game's setting is left as it is.
+    pub language: Option<String>,
 }
 
 impl Config {
