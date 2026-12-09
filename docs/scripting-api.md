@@ -18,6 +18,9 @@ scripts = ["server.lua"]   # run on the server
 scripts = ["client.lua"]   # run in every player's game
 files = ["html/index.html", "html/style.css", "html/hud.js"]
 ui_page = "html/index.html"  # an HTML page drawn over the game
+
+[metadata]                 # data for other resources (GetResourceMetadata)
+spawnpoint = ["-1820.5, -2004.5, 4.9"]   # a key holds a string or a list
 ```
 
 The server sends client scripts and files to players when they join, and
@@ -162,6 +165,9 @@ rounds in a row.
 | `GetPlayerName(id)` | |
 | `GetPlayerIdentifier(id)` | `key:<16 hex>`, the same for a player across sessions |
 | `GetPlayerPosition(id)` | x, y, z the player's game last reported, or nils |
+| `GetNumResources()`, `GetResourceByFindIndex(i)` | Every resource the server knows (`i` from 0) |
+| `GetResourceState(name)` | `"started"`, `"stopped"` or `"missing"` |
+| `GetNumResourceMetadata(name, key)`, `GetResourceMetadata(name, key, i)` | A resource's `[metadata]` values (`i` from 0), as FiveM's map resources use them |
 
 ### Entities and routing buckets
 
@@ -237,9 +243,10 @@ CreateThread(function()
 end)
 ```
 
-The repository ships two small resources to start from, written for
+The repository ships small resources to start from, written for
 AmericanM: `examples/resources/spawn` sends each player to one of the
-points in the `spawn_points` ConVar (`"x,y,z; x,y,z"`, in turn) when
+points in the `spawn_points` ConVar (`"x,y,z; x,y,z"`) and in started map
+resources' `spawnpoint` metadata (`examples/resources/map-start`), in turn, when
 they join, and on `TriggerEvent("spawn:respawn", player)` or the
 restricted `respawn` command; `examples/resources/baseevents` sends
 `baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat)

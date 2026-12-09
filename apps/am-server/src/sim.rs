@@ -94,6 +94,65 @@ pub struct Sim {
     hub: SharedHub,
     /// The entities scripts were last told about (entityCreated/Removed).
     entity_ids: BTreeSet<am_protocol::EntityId>,
+    /// The resources as scripts see them (GetResourceState, metadata).
+    resource_index: ResourceIndex,
+}
+
+/// Every known resource's metadata and which are started, shared with the
+/// scripts (FiveM's resource functions).
+#[derive(Clone, Default)]
+struct ResourceIndex(Arc<std::sync::RwLock<IndexData>>);
+
+#[derive(Default)]
+struct IndexData {
+    metadata: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    started: BTreeSet<String>,
+}
+
+impl ResourceIndex {
+    fn known(&self, available: &BTreeMap<String, Resource>) {
+        let mut d = self.0.write().unwrap();
+        d.metadata = available
+            .iter()
+            .map(|(name, r)| {
+                let meta = r
+                    .manifest
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.values().to_vec()))
+                    .collect();
+                (name.clone(), meta)
+            })
+            .collect();
+    }
+
+    fn set_started(&self, name: &str, started: bool) {
+        let mut d = self.0.write().unwrap();
+        if started {
+            d.started.insert(name.to_owned());
+        } else {
+            d.started.remove(name);
+        }
+    }
+}
+
+impl am_script_lua::ResourceHost for ResourceIndex {
+    fn names(&self) -> Vec<String> {
+        self.0.read().unwrap().metadata.keys().cloned().collect()
+    }
+    fn started(&self, name: &str) -> Option<bool> {
+        let d = self.0.read().unwrap();
+        let started = d.started.contains(name);
+        (started || d.metadata.contains_key(name)).then_some(started)
+    }
+    fn metadata(&self, name: &str, key: &str) -> Vec<String> {
+        let d = self.0.read().unwrap();
+        d.metadata
+            .get(name)
+            .and_then(|m| m.get(key))
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// A command name (lowercase, without a leading `/`) and its arguments.
@@ -180,6 +239,7 @@ impl Sim {
             store,
             hub: SharedHub::default(),
             entity_ids: BTreeSet::new(),
+            resource_index: ResourceIndex::default(),
         })
     }
 
@@ -938,6 +998,7 @@ impl Sim {
         }
         info!(count = found.len(), dir = %root.display(), "resources found");
         self.available = found;
+        self.resource_index.known(&self.available);
     }
 
     fn start_resource(&mut self, name: &str) -> Result<(), String> {
@@ -952,6 +1013,16 @@ impl Sim {
     }
 
     fn start_one(&mut self, name: &str) -> Result<(), String> {
+        // Started for the scripts from the moment they run.
+        self.resource_index.set_started(name, true);
+        let r = self.start_scripts(name);
+        if r.is_err() {
+            self.resource_index.set_started(name, false);
+        }
+        r
+    }
+
+    fn start_scripts(&mut self, name: &str) -> Result<(), String> {
         let res = self
             .available
             .get(name)
@@ -959,6 +1030,8 @@ impl Sim {
             .clone();
         let lua = LuaResource::with_store(name, self.store.clone()).map_err(|e| e.to_string())?;
         lua.install_entities(Arc::new(Host(self.hub.clone())))
+            .map_err(|e| e.to_string())?;
+        lua.install_resources(Arc::new(self.resource_index.clone()))
             .map_err(|e| e.to_string())?;
         lua.open_kvp(
             self.dir
@@ -1041,6 +1114,7 @@ impl Sim {
             warn!(resource = name, "KVP not saved: {e}");
         }
         self.order.retain(|n| n != name);
+        self.resource_index.set_started(name, false);
         self.rebuild_files();
         self.broadcast(&ServerMsg::ResourceStopped { name: name.into() }, None);
         info!(resource = name, "stopped");

@@ -14,6 +14,8 @@
 //! files = ["ui/index.html"]
 //! [shared]
 //! scripts = ["shared.lua"]
+//! [metadata]
+//! spawnpoint = ["-1830.5, -2004.5, 4.9", "-1840, -2004.5, 4.9"]
 //! ```
 //!
 //! Unlike FiveM's `fxmanifest.lua`, the manifest is data, not code: a
@@ -81,6 +83,27 @@ pub struct Manifest {
     pub client: Side,
     #[serde(default)]
     pub shared: Side,
+    /// Free-form data for other resources (FiveM's metadata entries, read
+    /// with `GetResourceMetadata`): a key holds one string or a list.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, Metadata>,
+}
+
+/// One metadata key's values.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Metadata {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Metadata {
+    pub fn values(&self) -> &[String] {
+        match self {
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Many(v) => v,
+        }
+    }
 }
 
 fn default_version() -> String {
@@ -372,6 +395,27 @@ mod tests {
         let paths: Vec<_> = cv.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["sh.lua", "c.lua", "ui/i.html"]);
         assert_eq!(cv.files[0].blake3, *blake3::hash(b"-- sh.lua").as_bytes());
+    }
+
+    #[test]
+    fn metadata_holds_one_string_or_a_list() {
+        let m: Manifest = toml::from_str(
+            "[metadata]
+map = \"leonida\"
+spawnpoint = [\"1,2,3\", \"4,5,6\"]
+",
+        )
+        .unwrap();
+        assert_eq!(m.metadata["map"].values(), ["leonida"]);
+        assert_eq!(m.metadata["spawnpoint"].values(), ["1,2,3", "4,5,6"]);
+        assert!(
+            toml::from_str::<Manifest>(
+                "[metadata]
+n = 3
+"
+            )
+            .is_err()
+        );
     }
 
     #[test]
