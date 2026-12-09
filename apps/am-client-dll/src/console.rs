@@ -122,8 +122,13 @@ pub fn parse(line: &str) -> Command {
     }
 }
 
-pub const HELP: &str = "connect <address>  join a server\ndisconnect         leave the server\nquit               close the game\nclear              empty this console\nanything else      a command of a client resource (RegisterCommand),
-                   or else the server's (/command in chat)";
+pub const HELP: &str = "connect <address>  join a server\n\
+                        disconnect         leave the server\n\
+                        quit               close the game\n\
+                        clear              empty this console\n\
+                        resources          the client resources running\n\
+                        anything else      a client resource's command (RegisterCommand),\n                   \
+                        or else the server's (/command in chat)";
 
 fn line_json((kind, text): &(Kind, String)) -> String {
     let k = match kind {

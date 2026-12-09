@@ -191,11 +191,27 @@ impl Host {
         fx
     }
 
+    /// The running client resources, one a line: threads and memory.
+    pub fn describe(&self) -> String {
+        let mut text = format!("{} client resource(s) running", self.running.len());
+        for (name, s) in &self.running {
+            text.push_str(&format!(
+                "\n  {name}: {} thread(s), {} KB",
+                s.threads(),
+                s.memory_used().div_ceil(1024)
+            ));
+        }
+        text
+    }
+
     /// A console line for the client resource that registered its command
     /// (the first started); `None` when none did (it is the server's).
     pub fn command(&mut self, line: &str) -> Option<Vec<Effect>> {
         let mut words = line.split_whitespace();
         let name = words.next()?;
+        if name.eq_ignore_ascii_case("resources") {
+            return Some(vec![Effect::Log(self.describe())]);
+        }
         let args: Vec<String> = words.map(str::to_owned).collect();
         let (res, s) = self.running.iter_mut().find(|(_, s)| s.has_command(name))?;
         Some(map(res, s.command(name, &args, line)).collect())
@@ -398,6 +414,14 @@ mod tests {
             Some(vec![Effect::Log("[tools] here\tnow".into())])
         );
         assert_eq!(host.command("kick 3"), None);
+        let list = host.command("resources");
+        let Some([Effect::Log(list)]) = list.as_deref() else {
+            panic!("{list:?}")
+        };
+        assert!(
+            list.starts_with("1 client resource(s) running\n  tools: 0 thread(s), "),
+            "{list}"
+        );
         assert_eq!(host.command("   "), None);
     }
 
