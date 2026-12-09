@@ -1006,10 +1006,16 @@ fn session(
         // Client scripts run on their own thread; what they send to the
         // server comes back through `outbox`.
         let (to_scripts, inbox) = std::sync::mpsc::channel::<ToScripts>();
+        if let Ok(mut t) = TO_SCRIPTS.lock() {
+            *t = Some(to_scripts.clone());
+        }
         let (outbox, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
         for r in &s.resources {
             let _ = to_scripts.send(ToScripts::Start(r.clone()));
         }
+        // Names for chat lines: who was here on joining, then who joins.
+        let mut names: std::collections::HashMap<am_protocol::PlayerId, String> =
+            s.players.iter().map(|p| (p.id, p.name.clone())).collect();
         let ctl = s.control_sender();
         tokio::spawn(async move {
             while let Some(m) = outgoing.recv().await {
@@ -1124,7 +1130,20 @@ fn session(
                         _ => log.line(&format!("state {bag}.{key}: bad value")),
                     }
                 }
+                ServerMsg::PlayerJoined(p) => {
+                    log.line(&format!("player {} joined: {}", p.id, p.name));
+                    names.insert(p.id, p.name);
+                }
+                ServerMsg::Chat { from, text } => {
+                    let author = from.and_then(|id| names.get(&id).cloned()).unwrap_or_default();
+                    log.line(&format!("chat {author}: {text}"));
+                    let _ = to_scripts.send(ToScripts::Local {
+                        name: "chatMessage".into(),
+                        args: chat_event_args(author, text),
+                    });
+                }
                 ServerMsg::PlayerLeft { id, reason } => {
+                    names.remove(&id);
                     log.line(&format!("player {id} left: {reason}"));
                     let _ = to_scripts.send(ToScripts::PlayerLeft(id));
                 }
@@ -1196,10 +1215,23 @@ pub enum SessionEnd {
     Failed(String),
 }
 
+/// A chat line as FiveM's client `chatMessage(author, color, text)`: the
+/// author is empty for the server's own lines.
+fn chat_event_args(author: String, text: String) -> Vec<am_protocol::Value> {
+    use am_protocol::Value;
+    let white = Value::List(vec![Value::Int(255); 3]);
+    vec![Value::Str(author), white, Value::Str(text)]
+}
+
 enum ToScripts {
     Start(am_protocol::ClientResource),
     Stop(String),
     Event {
+        name: String,
+        args: Vec<am_protocol::Value>,
+    },
+    /// An event from this client, not the server (no `RegisterNetEvent`).
+    Local {
         name: String,
         args: Vec<am_protocol::Value>,
     },
@@ -1212,6 +1244,35 @@ enum ToScripts {
     PlayerLeft(am_protocol::PlayerId),
     /// A console line: a client resource's command, or else the server's.
     Command(String),
+    /// A resource's page called back (`RegisterNUICallback`).
+    Nui {
+        resource: String,
+        name: String,
+        data: String,
+        id: u64,
+    },
+}
+
+/// The running session's way to its client scripts, for the overlay's
+/// page calls (none between sessions).
+static TO_SCRIPTS: Mutex<Option<std::sync::mpsc::Sender<ToScripts>>> = Mutex::new(None);
+
+/// A call from `resource`'s page to its scripts; false when no session
+/// runs them.
+pub(crate) fn page_call(resource: &str, name: String, data: String, id: u64) -> bool {
+    TO_SCRIPTS
+        .lock()
+        .ok()
+        .and_then(|t| t.clone())
+        .is_some_and(|t| {
+            t.send(ToScripts::Nui {
+                resource: resource.to_owned(),
+                name,
+                data,
+                id,
+            })
+            .is_ok()
+        })
 }
 
 /// Client `TriggerEvent`s carried to the next tick, at most.
@@ -1264,11 +1325,18 @@ fn script_loop(
                 Ok(ToScripts::Start(r)) => fx.extend(host.start(&r)),
                 Ok(ToScripts::Stop(name)) => fx.extend(host.stop(&name)),
                 Ok(ToScripts::Event { name, args }) => fx.extend(host.event(&name, &args)),
+                Ok(ToScripts::Local { name, args }) => fx.extend(host.local_event(&name, &args)),
                 Ok(ToScripts::Convars(list)) => host.convars(&list),
                 Ok(ToScripts::State { bag, key, value }) => {
                     fx.extend(host.state(&bag, &key, value))
                 }
                 Ok(ToScripts::PlayerLeft(id)) => host.player_left(id),
+                Ok(ToScripts::Nui {
+                    resource,
+                    name,
+                    data,
+                    id,
+                }) => fx.extend(host.nui_callback(&resource, &name, &data, id)),
                 Ok(ToScripts::Command(line)) => match host.command(&line) {
                     Some(f) => fx.extend(f),
                     None => {
@@ -1350,6 +1418,32 @@ impl Overlay {
             }
             Effect::ControlsReset { resource } => {
                 input::resource_stopped(resource);
+                frontend::set_script_focus(resource, false);
+                if let Ok(mut k) = frontend::KEY_MAPS.lock() {
+                    k.remove_resource(resource);
+                }
+                return;
+            }
+            Effect::Command(line) => {
+                // Run as a typed line on the next tick: a client resource's
+                // command, or else the server's.
+                if let Ok(mut q) = frontend::SERVER_COMMANDS.lock() {
+                    q.push(line.clone());
+                }
+                return;
+            }
+            Effect::KeyMapping {
+                resource,
+                command,
+                key,
+            } => {
+                let ok = frontend::KEY_MAPS
+                    .lock()
+                    .map(|mut k| k.add(resource, command, key))
+                    .unwrap_or(false);
+                if !ok {
+                    log.line(&format!("{resource}: no key {key:?} for {command}"));
+                }
                 return;
             }
             #[cfg(windows)]
@@ -1359,6 +1453,17 @@ impl Overlay {
             }
             Effect::LoadingShutdown => {
                 loading::shutdown();
+                return;
+            }
+            Effect::Focus { resource, on } => {
+                frontend::set_script_focus(resource, *on);
+                return;
+            }
+            Effect::NuiReply { resource, id, json } => {
+                ui::send(Command::Message {
+                    resource: resource.clone(),
+                    json: format!("{{\"__nuiReply\":{id},\"data\":{json}}}"),
+                });
                 return;
             }
             Effect::LoadingMessage(json) => {

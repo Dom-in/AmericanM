@@ -148,3 +148,71 @@ mod tests {
         assert_eq!(mime("x"), "application/octet-stream");
     }
 }
+
+/// The script every page gets before its own: FiveM's page API.
+/// `GetParentResourceName()` names the page's resource, and
+/// `fetch("https://<resource>/<name>", { method: "POST", body })` becomes a
+/// call to that resource's `RegisterNUICallback(name, …)`, answered with
+/// what the script passes to `cb`. Other fetches are left alone.
+pub fn page_shim(resource: &str) -> String {
+    let res = serde_json_str(resource);
+    format!(
+        r#"(() => {{
+  const RES = {res};
+  window.GetParentResourceName = () => RES;
+  const waiting = new Map();
+  let next = 0;
+  window.addEventListener("message", (e) => {{
+    const d = e.data;
+    if (d && typeof d === "object" && "__nuiReply" in d) {{
+      const done = waiting.get(d.__nuiReply);
+      if (done) {{ waiting.delete(d.__nuiReply); done(d.data); }}
+      e.stopImmediatePropagation();
+    }}
+  }}, true);
+  const plain = window.fetch.bind(window);
+  window.fetch = (url, opts) => {{
+    const m = /^https?:\/\/([^/]+)\/([^?#]+)/.exec(String(url && url.url || url));
+    if (!m || m[1] !== RES || !window.ipc) return plain(url, opts);
+    const id = ++next;
+    let data = null;
+    const body = opts && opts.body;
+    if (typeof body === "string") {{ try {{ data = JSON.parse(body); }} catch (_) {{ data = body; }} }}
+    window.ipc.postMessage(JSON.stringify({{ __nui: decodeURIComponent(m[2]), id, data }}));
+    return new Promise((resolve) => waiting.set(id, (v) => resolve(new Response(
+      JSON.stringify(v === undefined ? null : v),
+      {{ headers: {{ "Content-Type": "application/json" }} }}))));
+  }};
+}})();"#
+    )
+}
+
+/// `s` as a JavaScript string literal.
+fn serde_json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' || c == '<' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod shim_tests {
+    use super::*;
+
+    #[test]
+    fn the_shim_names_its_resource_safely() {
+        let s = page_shim("chat");
+        assert!(s.contains(r#"const RES = "chat";"#));
+        let escaped = page_shim("a\"</script>");
+        assert!(escaped.contains("\"a\\\"\\u003c/script>\""), "{escaped}");
+    }
+}

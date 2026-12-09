@@ -56,6 +56,25 @@ pub enum Effect {
     LoadingMessage(String),
     /// A script let the loading page close (`ShutdownLoadingScreenNui`).
     LoadingShutdown,
+    /// A resource's page takes the keyboard and mouse, or gives them back.
+    Focus {
+        resource: String,
+        on: bool,
+    },
+    /// The answer to a page's call.
+    NuiReply {
+        resource: String,
+        id: u64,
+        json: String,
+    },
+    /// A console line from a script (`ExecuteCommand`).
+    Command(String),
+    /// A key that runs a resource's command (`RegisterKeyMapping`).
+    KeyMapping {
+        resource: String,
+        command: String,
+        key: String,
+    },
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -221,6 +240,19 @@ impl Host {
         Some(map(res, s.command(name, &args, line)).collect())
     }
 
+    /// A call from `resource`'s page (`fetch("https://<resource>/<name>")`);
+    /// a page of a resource not running is answered with null.
+    pub fn nui_callback(&mut self, resource: &str, name: &str, data: &str, id: u64) -> Vec<Effect> {
+        match self.running.iter_mut().find(|(r, _)| r == resource) {
+            Some((res, s)) => map(res, s.nui_callback(name, data, id)).collect(),
+            None => vec![Effect::NuiReply {
+                resource: resource.to_owned(),
+                id,
+                json: "null".into(),
+            }],
+        }
+    }
+
     /// An event from a client script (`TriggerEvent`), for every resource.
     pub fn local_event(&mut self, name: &str, args: &[Value]) -> Vec<Effect> {
         let mut fx = Vec::new();
@@ -298,6 +330,21 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
         Output::LocalEvent { name, args } => Effect::LocalEvent { name, args },
         Output::LoadingMessage(json) => Effect::LoadingMessage(json),
         Output::LoadingShutdown => Effect::LoadingShutdown,
+        Output::Focus(on) => Effect::Focus {
+            resource: resource.to_owned(),
+            on,
+        },
+        Output::NuiReply { id, json } => Effect::NuiReply {
+            resource: resource.to_owned(),
+            id,
+            json,
+        },
+        Output::Command(line) => Effect::Command(line),
+        Output::KeyMapping { command, key } => Effect::KeyMapping {
+            resource: resource.to_owned(),
+            command,
+            key,
+        },
     })
 }
 

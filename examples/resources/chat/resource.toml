@@ -1,0 +1,11 @@
+version = "1.0.0"
+description = "Text chat: T to type, /commands, lines from the server and other resources"
+author = "AmericanM"
+
+[client]
+scripts = ["client.lua"]
+files = ["html/index.html"]
+ui_page = "html/index.html"
+
+[server]
+scripts = ["server.lua"]

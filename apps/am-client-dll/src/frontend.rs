@@ -553,9 +553,13 @@ pub fn in_front() -> bool {
 }
 
 fn f8_down() -> bool {
+    key_down(0x77)
+}
+
+fn key_down(vk: u8) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // SAFETY: reads key state only.
-    unsafe { GetAsyncKeyState(0x77) < 0 }
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
 
 /// The menu and console pages, kept in step with their state, and the
@@ -581,7 +585,7 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
     let mut console_open = false;
     let mut console_page = false;
     let mut f8_held = false;
-    let mut focus: Option<Option<&'static str>> = None;
+    let mut focus: Option<Option<String>> = None;
     let mut last_menu = Instant::now();
     loop {
         let t = Instant::now();
@@ -652,21 +656,114 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
             });
         }
         // Who has the keyboard and mouse: the console, the menu or the game.
+        // A resource's page that asked for them (`SetNuiFocus`) comes last.
         let want = if console_open {
-            Some(crate::console::RESOURCE)
+            Some(crate::console::RESOURCE.to_owned())
         } else if menu_open {
-            Some(RESOURCE)
+            Some(RESOURCE.to_owned())
         } else {
-            None
+            SCRIPT_FOCUS.lock().ok().and_then(|f| f.clone())
         };
-        if focus != Some(want) {
-            focus = Some(want);
+        // Resources' keys, while the game has the keyboard.
+        let playing =
+            want.is_none() && in_front() && CONNECTED.load(std::sync::atomic::Ordering::Relaxed);
+        let lines = KEY_MAPS
+            .lock()
+            .map(|mut k| k.step(playing, key_down))
+            .unwrap_or_default();
+        if !lines.is_empty()
+            && let Ok(mut q) = SERVER_COMMANDS.lock()
+        {
+            q.extend(lines);
+        }
+        if focus.as_ref() != Some(&want) {
             crate::input::set_page_has_keys(want.is_some());
             crate::ui::send(C::Focus {
-                resource: want.map(str::to_owned),
+                resource: want.clone(),
             });
+            focus = Some(want);
         }
         std::thread::sleep(Duration::from_millis(33).saturating_sub(t.elapsed()));
+    }
+}
+
+/// The resource page that asked for the keyboard and mouse.
+static SCRIPT_FOCUS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keys that run resources' commands (`RegisterKeyMapping`).
+#[derive(Default)]
+pub struct KeyMaps {
+    maps: Vec<KeyMap>,
+}
+
+struct KeyMap {
+    resource: String,
+    command: String,
+    vk: u8,
+    held: bool,
+}
+
+/// At most this many mappings, for all resources together.
+const KEY_MAPS_MAX: usize = 256;
+
+impl KeyMaps {
+    /// Maps `key` (a `keybinds.txt` key name, such as `T` or `F5`) to
+    /// `command`; a command mapped again moves to the new key. False for
+    /// an unknown key.
+    pub fn add(&mut self, resource: &str, command: &str, key: &str) -> bool {
+        let Some(vk) = crate::input::key_code(key) else {
+            return false;
+        };
+        self.maps.retain(|m| m.command != command);
+        if self.maps.len() >= KEY_MAPS_MAX {
+            return false;
+        }
+        self.maps.push(KeyMap {
+            resource: resource.to_owned(),
+            command: command.to_owned(),
+            vk,
+            held: false,
+        });
+        true
+    }
+
+    pub fn remove_resource(&mut self, resource: &str) {
+        self.maps.retain(|m| m.resource != resource);
+    }
+
+    /// The command lines the keys run now: a key going down runs its
+    /// command, and a `+name` command runs `-name` when its key comes up.
+    /// Keys are read only while `playing` (no page or menu has them); a
+    /// held key is let go when that ends.
+    pub fn step(&mut self, playing: bool, down: impl Fn(u8) -> bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        for m in &mut self.maps {
+            let now = playing && down(m.vk);
+            if now && !m.held {
+                lines.push(m.command.clone());
+            } else if !now
+                && m.held
+                && let Some(rest) = m.command.strip_prefix('+')
+            {
+                lines.push(format!("-{rest}"));
+            }
+            m.held = now;
+        }
+        lines
+    }
+}
+
+pub static KEY_MAPS: Mutex<KeyMaps> = Mutex::new(KeyMaps { maps: Vec::new() });
+
+/// `SetNuiFocus` of `resource`: on takes them for its page; off gives them
+/// back if that page has them.
+pub fn set_script_focus(resource: &str, on: bool) {
+    if let Ok(mut f) = SCRIPT_FOCUS.lock() {
+        if on {
+            *f = Some(resource.to_owned());
+        } else if f.as_deref() == Some(resource) {
+            *f = None;
+        }
     }
 }
 
@@ -722,6 +819,27 @@ pub fn menu_file(path: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_keys_run_commands_on_press_and_plus_commands_on_release() {
+        let mut k = KeyMaps::default();
+        assert!(k.add("chat", "openchat", "t"));
+        assert!(k.add("radio", "+talk", "N"));
+        assert!(!k.add("x", "y", "NotAKey"));
+        let t = |v: u8| v == b'T';
+        let n = |v: u8| v == b'N';
+        assert_eq!(k.step(true, t), ["openchat"]);
+        assert!(k.step(true, t).is_empty(), "held: once");
+        assert_eq!(k.step(true, n), ["+talk"]);
+        assert_eq!(k.step(true, |_| false), ["-talk"]);
+        // Typing into a page does not run them.
+        assert!(k.step(false, t).is_empty());
+        // A command mapped again moves; a stopped resource's keys go.
+        assert!(k.add("chat", "openchat", "Y"));
+        assert!(k.step(true, t).is_empty());
+        k.remove_resource("chat");
+        assert!(k.step(true, |v| v == b'Y').is_empty());
+    }
 
     #[test]
     fn backgrounds_are_listed_and_served_only_from_their_folder() {

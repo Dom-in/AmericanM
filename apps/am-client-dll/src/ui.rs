@@ -58,13 +58,21 @@ pub fn start(data_dir: std::path::PathBuf) -> Result<(), String> {
             let f = RESOURCE_FILES.read().ok()?.clone()?;
             f(res, path)
         });
-        // What pages post: the menu and console are ours; a resource's go
-        // nowhere yet (NUI callbacks for scripts come later).
+        // What pages post: the menu and console are ours; a resource's are
+        // calls to its scripts (`RegisterNUICallback`).
         let inbox: am_nui::Inbox = Arc::new(|res, text| {
             if res == crate::frontend::RESOURCE {
                 crate::frontend::with(|f| f.page_message(&text));
             } else if res == crate::console::RESOURCE {
                 crate::console::from_page(&text);
+            } else if let Some((name, data, id)) = page_call(&text)
+                && !crate::page_call(res, name, data, id)
+            {
+                // No scripts to answer: the page's call must not hang.
+                send(Command::Message {
+                    resource: res.to_owned(),
+                    json: format!("{{\"__nuiReply\":{id},\"data\":null}}"),
+                });
             }
         });
         Mutex::new(am_nui::start(data_dir, serve, Arc::new(crate::game_window), inbox).ok())
@@ -86,5 +94,44 @@ pub fn send(c: Command) -> bool {
             false
         }
         None => false,
+    }
+}
+
+/// Longest call a page may post (callback name, data and all).
+const PAGE_CALL_MAX: usize = 64 * 1024;
+
+/// A page's call to its scripts, as the page shim posts it:
+/// `{"__nui": name, "id": n, "data": …}` → (name, data as JSON, id).
+fn page_call(text: &str) -> Option<(String, String, u64)> {
+    if text.len() > PAGE_CALL_MAX {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let name = v.get("__nui")?.as_str()?;
+    if name.is_empty() || name.len() > 64 {
+        return None;
+    }
+    let id = v.get("id")?.as_u64()?;
+    let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
+    Some((name.to_owned(), data.to_string(), id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_calls_are_read_and_junk_ignored() {
+        assert_eq!(
+            page_call(r#"{"__nui":"send","id":3,"data":{"text":"hi"}}"#),
+            Some(("send".into(), r#"{"text":"hi"}"#.into(), 3))
+        );
+        assert_eq!(
+            page_call(r#"{"__nui":"close","id":4}"#),
+            Some(("close".into(), "null".into(), 4))
+        );
+        assert_eq!(page_call("hello"), None);
+        assert_eq!(page_call(r#"{"__nui":"","id":1}"#), None);
+        assert_eq!(page_call(r#"{"__nui":"x","id":-1}"#), None);
     }
 }

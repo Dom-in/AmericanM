@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>chat</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: transparent;   /* the page draws over the game */
+      overflow: hidden;
+      font: 15px/1.35 "Segoe UI", sans-serif;
+    }
+    #chat {
+      position: absolute;
+      left: 2.5vh;
+      top: 2.5vh;
+      width: min(38vw, 560px);
+      color: #fff;
+      text-shadow: 0 1px 2px #000, 0 0 4px rgba(0, 0, 0, 0.7);
+    }
+    #lines {
+      max-height: 32vh;
+      overflow-y: auto;
+      scrollbar-width: none;
+      padding: 4px 8px;
+      border-radius: 4px;
+      transition: background 120ms ease, opacity 400ms ease;
+    }
+    #lines.faded { opacity: 0; }
+    #chat.open #lines { background: rgba(0, 0, 0, 0.35); opacity: 1; }
+    .line { overflow-wrap: anywhere; }
+    .author { font-weight: 600; margin-right: 0.4em; }
+    .author::after { content: ":"; }
+    #input {
+      display: none;
+      box-sizing: border-box;
+      width: 100%;
+      margin-top: 6px;
+      padding: 7px 9px;
+      color: #fff;
+      font: inherit;
+      background: rgba(0, 0, 0, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      border-radius: 4px;
+      outline: none;
+    }
+    #chat.open #input { display: block; }
+  </style>
+</head>
+<body>
+  <div id="chat">
+    <div id="lines" class="faded" aria-live="polite"></div>
+    <input id="input" maxlength="200" autocomplete="off" spellcheck="false">
+  </div>
+  <script>
+    const chat = document.getElementById("chat");
+    const lines = document.getElementById("lines");
+    const input = document.getElementById("input");
+    const KEEP = 100;          // lines kept
+    const SHOWN_MS = 10000;    // how long new lines stay up while closed
+    const history = [];
+    let back = -1;
+    let fade = null;
+
+    const call = (name, data) =>
+      fetch(`https://${GetParentResourceName()}/${name}`, {
+        method: "POST",
+        body: JSON.stringify(data || {}),
+      });
+
+    function wake() {
+      lines.classList.remove("faded");
+      clearTimeout(fade);
+      if (!chat.classList.contains("open")) {
+        fade = setTimeout(() => lines.classList.add("faded"), SHOWN_MS);
+      }
+    }
+
+    function addLine(author, text) {
+      const row = document.createElement("div");
+      row.className = "line";
+      if (author) {
+        const a = document.createElement("span");
+        a.className = "author";
+        a.textContent = author;
+        row.appendChild(a);
+      }
+      row.appendChild(document.createTextNode(text));
+      lines.appendChild(row);
+      while (lines.children.length > KEEP) lines.firstChild.remove();
+      lines.scrollTop = lines.scrollHeight;
+      wake();
+    }
+
+    function setOpen(on) {
+      chat.classList.toggle("open", on);
+      if (on) {
+        input.value = "";
+        back = -1;
+        setTimeout(() => input.focus(), 0);
+      } else {
+        input.blur();
+      }
+      wake();
+    }
+
+    window.addEventListener("message", (e) => {
+      const m = e.data || {};
+      if (m.type === "line") addLine(m.author, m.text);
+      else if (m.type === "open") setOpen(true);
+      else if (m.type === "close") setOpen(false);
+    });
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const text = input.value.trim();
+        if (text) history.unshift(text);
+        history.length = Math.min(history.length, 50);
+        setOpen(false);
+        call("send", { text });
+      } else if (e.key === "Escape") {
+        setOpen(false);
+        call("close");
+      } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        back = Math.max(-1, Math.min(history.length - 1, back + (e.key === "ArrowUp" ? 1 : -1)));
+        input.value = back < 0 ? "" : history[back];
+        e.preventDefault();
+      }
+    });
+  </script>
+</body>
+</html>
