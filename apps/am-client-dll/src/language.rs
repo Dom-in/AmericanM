@@ -129,6 +129,28 @@ pub fn init() {
     }
 }
 
+/// The game's settings block, or `None` before its settings manager is up.
+///
+/// # Safety
+/// `image` is build b99f876b's image; main thread.
+pub(crate) unsafe fn settings_block(image: usize) -> Option<usize> {
+    // SAFETY: the caller's promise; the manager owns its object.
+    unsafe {
+        let manager = ((image + SETTINGS_MANAGER) as *const usize).read_volatile();
+        if manager == 0 {
+            return None;
+        }
+        let object = ((manager + SETTINGS_OBJECT) as *const usize).read_volatile();
+        if object == 0 {
+            return None;
+        }
+        let vtable = (object as *const usize).read_volatile();
+        let get: extern "C" fn(usize) -> usize =
+            std::mem::transmute(((vtable + SETTINGS_FN) as *const usize).read_volatile());
+        Some(get(object)).filter(|&s| s != 0)
+    }
+}
+
 /// Runs on the main thread from the boot tick.
 ///
 /// # Safety
@@ -154,21 +176,9 @@ pub unsafe fn tick(image: usize, session_state: u32, world_ready: bool) {
         if ptr(TEXT_SYSTEM) == 0 {
             return;
         }
-        let manager = ptr(SETTINGS_MANAGER);
-        if manager == 0 {
+        let Some(settings) = settings_block(image) else {
             return;
-        }
-        let object = ((manager + SETTINGS_OBJECT) as *const usize).read_volatile();
-        if object == 0 {
-            return;
-        }
-        let vtable = (object as *const usize).read_volatile();
-        let get: extern "C" fn(usize) -> usize =
-            std::mem::transmute(((vtable + SETTINGS_FN) as *const usize).read_volatile());
-        let settings = get(object);
-        if settings == 0 {
-            return;
-        }
+        };
         let field = (settings + LANGUAGE_FIELD) as *mut u32;
         if !REPORTED.swap(true, Ordering::Relaxed) {
             note(format!(

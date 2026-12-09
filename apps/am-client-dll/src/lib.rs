@@ -59,6 +59,8 @@ mod map;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod map_mouse;
 #[cfg(windows)]
+mod minimap;
+#[cfg(windows)]
 mod natives;
 #[cfg(windows)]
 mod pausemouse;
@@ -702,6 +704,9 @@ pub fn run() {
                                     }
                                     for n in language::take_notes() {
                                         notes_log.line(&format!("language: {n}"));
+                                    }
+                                    if let Some(n) = minimap::take_note() {
+                                        notes_log.line(&format!("minimap: {n}"));
                                     }
                                     for n in input::take_notes() {
                                         notes_log.line(&format!("map mouse: {n}"));

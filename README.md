@@ -78,3 +78,7 @@ to go back. The keys work as before.
 
 The game's story popups (phone messages, "map updated", hints) are off
 (`AMERICANM_GAME_POPUPS=1` keeps them).
+
+The minimap is always on: the game's own setting for it starts at dynamic, which
+hides it most of the time, so AmericanM sets it to on. Turned off in the game's
+settings it stays off (`AMERICANM_MINIMAP_AS_GAME=1` leaves the setting alone).
