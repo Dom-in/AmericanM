@@ -7,7 +7,8 @@
 //! entry is a panel with an id of its own in that data, the same in every
 //! run, and the game's own "shown" bytes; with those cleared before the
 //! list is laid out, the game leaves the entry out: no gap, not
-//! selectable. The map's category bar and its tabs are such panels too. The photo studio button is a record of the menu's input
+//! selectable. The map's category bar and its tabs are such panels too, and
+//! so is the death screen's word (off unless a script turns it on). The photo studio button is a record of the menu's input
 //! prompts (action, label, input); emptied before the menu takes it over,
 //! neither the prompt nor its button is there.
 //!
@@ -16,6 +17,7 @@
 //! object and goes on into the game's function with every argument as it
 //! was.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::System::Memory::{
@@ -42,6 +44,27 @@ const DROP: [u64; 4] = [
 /// Taken off the map screen: the bar of place categories with their lists,
 /// and the tabs (the journal and the progress are the story's).
 const MAP_DROP: [u64; 2] = [0x2a1b_76ec_8646_b488, 0xfea1_fa60_8646_b488];
+
+/// The game's death screen (its big word over the picture): the screen's
+/// frame and the band the word sits in. Off unless a script wants it.
+const DEATH_DROP: [u64; 2] = [0xee6e_a1a4_f54e_1c4a, 0x6875_344a_f54e_1c4a];
+
+/// The resources that turned the death screen on.
+static DEATH_WANTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static DEATH_SHOWN: AtomicBool = AtomicBool::new(false);
+/// The death screen's panels hidden, with what their "shown" bytes were.
+static DEATH_HIDDEN: Mutex<Vec<(usize, u16)>> = Mutex::new(Vec::new());
+
+/// `resource` wants the game's death screen (`on`) or no longer (also when
+/// it stops). It shows while any resource wants it.
+pub fn want_death_screen(resource: &str, on: bool) {
+    let mut w = DEATH_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|r| r != resource);
+    if on {
+        w.push(resource.to_owned());
+    }
+    DEATH_SHOWN.store(!w.is_empty(), Ordering::Relaxed);
+}
 
 /// The input prompt class: vtable (rva) and its slots.
 const PROMPT_VT: (usize, usize) = (0x61b_ea00, 28);
@@ -81,8 +104,22 @@ extern "system" fn on_panel(slot: u32, this: usize) {
     // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
     unsafe {
         let id = ((this + PANEL_ID) as *const u64).read();
+        let shown = (this + PANEL_SHOWN) as *mut u16;
         if (DROP.contains(&id) && trimmed()) || (MAP_DROP.contains(&id) && map_only()) {
-            ((this + PANEL_SHOWN) as *mut u16).write(0);
+            shown.write(0);
+        } else if DEATH_DROP.contains(&id) {
+            // The death screen is built while the game loads, before any
+            // script runs: what was hidden is put back when one wants it.
+            let mut hidden = DEATH_HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+            if DEATH_SHOWN.load(Ordering::Relaxed) {
+                if let Some(i) = hidden.iter().position(|&(p, _)| p == this) {
+                    shown.write(hidden.swap_remove(i).1);
+                }
+            } else if shown.read() != 0 {
+                hidden.retain(|&(p, _)| p != this);
+                hidden.push((this, shown.read()));
+                shown.write(0);
+            }
         }
     }
 }
@@ -218,6 +255,31 @@ mod tests {
             on_panel(3, at);
             assert_eq!(shown(&panel), want);
         }
+    }
+
+    #[test]
+    fn the_death_screen_shows_while_a_resource_wants_it() {
+        let mut panel = vec![0u64; 0x1d0 / 8];
+        let at = panel.as_mut_ptr() as usize;
+        let shown = |panel: &mut Vec<u64>| {
+            panel[PANEL_ID / 8] = DEATH_DROP[0];
+            panel[PANEL_SHOWN / 8] = 0x6400_0101_0100_0000;
+            on_panel(3, at);
+            panel[PANEL_SHOWN / 8] >> 32 & 0xffff != 0
+        };
+        assert!(!shown(&mut panel));
+        // Built hidden, then a script wants it: the same panel comes back.
+        want_death_screen("a", true);
+        on_panel(3, at);
+        assert_eq!(panel[PANEL_SHOWN / 8] >> 32 & 0xffff, 0x0101);
+        want_death_screen("a", false);
+        assert!(!shown(&mut panel));
+        want_death_screen("a", true);
+        want_death_screen("b", true);
+        want_death_screen("a", false);
+        assert!(shown(&mut panel));
+        want_death_screen("b", false);
+        assert!(!shown(&mut panel));
     }
 
     #[test]
