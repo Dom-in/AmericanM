@@ -165,6 +165,12 @@ enum LayerCmd {
 enum ServersCmd {
     /// Favourites and recent servers, queried now.
     List,
+    /// Servers on the public master list, queried now.
+    Public {
+        /// Master list (`host` or `host:port`); saved as the default.
+        #[arg(long)]
+        master: Option<String>,
+    },
     Query {
         address: String,
     },
@@ -593,6 +599,9 @@ fn launch(
         if let Some(l) = &ctx.cfg.language {
             session.push((am_shared::language::ENV.to_owned(), l.clone()));
         }
+        if let Some(m) = &ctx.cfg.master {
+            session.push(("AMERICANM_MASTER".to_owned(), am_net::master::with_port(m)));
+        }
         if probe {
             session.push(("AMERICANM_PROBE".to_owned(), "1".to_owned()));
         }
@@ -716,6 +725,21 @@ fn servers(ctx: &mut Ctx, what: ServersCmd) -> Result<()> {
             ctx.save()?;
         }
         ServersCmd::Query { address } => list_servers(ctx, &[address])?,
+        ServersCmd::Public { master } => {
+            if let Some(m) = master {
+                ctx.cfg.master = Some(m);
+                ctx.save()?;
+            }
+            let Some(m) = ctx.cfg.master.as_deref().map(am_net::master::with_port) else {
+                anyhow::bail!(
+                    "no master list set: `americanm servers public --master <host[:port]>`"
+                );
+            };
+            let found = runtime()?.block_on(am_net::master::list(&m))?;
+            println!("{} server(s) on {m}", found.len());
+            let addrs: Vec<String> = found.iter().map(ToString::to_string).collect();
+            list_servers(ctx, &addrs)?;
+        }
         ServersCmd::List => {
             let mut all = ctx.cfg.favourites.clone();
             all.extend(

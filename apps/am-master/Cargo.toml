@@ -1,0 +1,23 @@
+[package]
+name = "am-master"
+description = "AmericanM master server list"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "americanm-master"
+path = "src/main.rs"
+
+[dependencies]
+am-net.workspace = true
+am-client-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

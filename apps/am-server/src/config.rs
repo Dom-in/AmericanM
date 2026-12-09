@@ -32,6 +32,10 @@ pub struct ServerConfig {
     /// Answer the menu's search for servers on the local network (UDP
     /// port 30198).
     pub lan: bool,
+    /// Master list to announce this server to (`host` or `host:port`);
+    /// none: not listed publicly. Its players still need the game port
+    /// reachable from the internet.
+    pub master: Option<String>,
     /// Remote console; off unless it has a password.
     pub rcon: RconConfig,
 }
@@ -151,6 +155,7 @@ impl Default for ServerConfig {
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
             lan: true,
+            master: None,
             rcon: RconConfig::default(),
         }
     }
@@ -219,6 +224,8 @@ tick_rate = 20
 stream_radius = 400.0
 # Show up in the menu's LAN list of players on the same network (UDP 30198).
 lan = true
+# Announce the server on a public master list (TCP 30110 unless given).
+# master = "list.example.org"
 
 [world]
 date = "2019-07-21"

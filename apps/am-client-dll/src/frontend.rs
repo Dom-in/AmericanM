@@ -103,6 +103,8 @@ pub struct Front {
     answers: Vec<(String, Option<Answer>)>,
     /// Servers found on the local network at the last search.
     lan: Vec<String>,
+    /// Servers the master list gave (`AMERICANM_MASTER`).
+    public: Vec<String>,
     pub screen: Screen,
     popup: Option<(String, String)>,
     requests: VecDeque<Request>,
@@ -119,6 +121,7 @@ impl Default for Front {
             history: Vec::new(),
             answers: Vec::new(),
             lan: Vec::new(),
+            public: Vec::new(),
             screen: Screen::Hidden,
             popup: None,
             requests: VecDeque::new(),
@@ -213,6 +216,16 @@ impl Front {
         true
     }
 
+    /// Replaces the servers from the master list; true if they changed.
+    pub fn found_public(&mut self, addrs: Vec<String>) -> bool {
+        if self.public == addrs {
+            return false;
+        }
+        self.public = addrs;
+        self.changed = true;
+        true
+    }
+
     /// Every address the menu lists: favorites, history, this PC's, then
     /// the ones found on the local network.
     pub fn addresses(&self) -> Vec<String> {
@@ -223,6 +236,7 @@ impl Front {
             .chain(self.history.iter().map(|e| &e.addr))
             .chain(std::iter::once(&LOCAL.to_owned()))
             .chain(self.lan.iter())
+            .chain(self.public.iter())
             .cloned()
             .collect::<Vec<_>>();
         for a in all {
@@ -371,12 +385,13 @@ impl Front {
                 let seen = self.history.iter().find(|e| e.addr == *addr);
                 let answer = self.answers.iter().find(|(a, _)| a == addr);
                 let mut row = format!(
-                    "{{\"addr\":{},\"favorite\":{},\"last\":{},\"local\":{},\"lan\":{}",
+                    "{{\"addr\":{},\"favorite\":{},\"last\":{},\"local\":{},\"lan\":{},\"public\":{}",
                     json_str(addr),
                     favorite(addr),
                     seen.map_or(0, |e| e.last),
                     addr == LOCAL,
-                    self.lan.contains(addr)
+                    self.lan.contains(addr),
+                    self.public.contains(addr)
                 );
                 match answer {
                     Some((_, Some(a))) => row += &format!(
@@ -486,6 +501,24 @@ pub fn refresh() {
                 let lan: Vec<String> = lan.iter().map(ToString::to_string).collect();
                 if with(|f| f.found_on_lan(lan.clone())) {
                     note(format!("LAN search found: {}", lan.join(", ")));
+                }
+                // Then the public list, if the launcher set one.
+                if let Ok(master) = std::env::var("AMERICANM_MASTER") {
+                    let got = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        am_net::master::list(&master),
+                    )
+                    .await;
+                    match got {
+                        Ok(Ok(list)) => {
+                            let list: Vec<String> = list.iter().map(ToString::to_string).collect();
+                            if with(|f| f.found_public(list.clone())) {
+                                note(format!("master list {master}: {} server(s)", list.len()));
+                            }
+                        }
+                        Ok(Err(e)) => note(format!("master list {master}: {e}")),
+                        Err(_) => note(format!("master list {master}: no answer")),
+                    }
                 }
                 let addrs = with(|f| f.addresses());
                 let mut tasks = Vec::new();
@@ -926,6 +959,22 @@ mod tests {
         f.changed = false;
         f.found_on_lan(vec!["192.168.1.20:30199".into(), LOCAL.into()]);
         assert!(!f.changed);
+    }
+
+    #[test]
+    fn public_servers_are_listed_once_and_marked() {
+        let mut f = Front {
+            changed: false,
+            ..Default::default()
+        };
+        assert!(f.found_public(vec!["203.0.113.5:30120".into(), LOCAL.into()]));
+        assert_eq!(f.addresses(), [LOCAL, "203.0.113.5:30120"]);
+        let m = f.message("1");
+        assert!(
+            m.contains(r#""addr":"203.0.113.5:30120","favorite":false,"last":0,"local":false,"lan":false,"public":true"#),
+            "{m}"
+        );
+        assert!(!f.found_public(vec!["203.0.113.5:30120".into(), LOCAL.into()]));
     }
 
     #[test]
