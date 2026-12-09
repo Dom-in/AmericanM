@@ -36,7 +36,9 @@ fn records_in(at: usize, raw: &[u8], vtbl: u64) -> impl Iterator<Item = usize> +
     let skip = (16 - at % 16) % 16;
     raw.get(skip..)
         .unwrap_or(&[])
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .enumerate()
         .filter(move |(_, c)| u64::from_le_bytes(c[..8].try_into().unwrap()) == vtbl)
         .map(move |(i, _)| at + skip + i * 16)
