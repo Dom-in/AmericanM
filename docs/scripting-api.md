@@ -225,6 +225,7 @@ after the call.
 | `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
 | `DoesEntityExist(id)`, `GetEntityCoords(id)`, `GetEntityHeading(id)`, `GetEntityModel(id)`, `GetEntityType(id)`, `NetworkGetEntityOwner(id)` | As on the server, from this client's copy: positions are what the owner last sent. Clients cannot create, delete or move entities, or change buckets |
+| `PlayerPedId()`, `GetPlayerPed(-1)`, `PlayerId()` | FiveM's names for this player's character and this player (`GetPlayerServerId(PlayerId())` works). The entity functions take the ped too: `GetEntityCoords`, `GetEntityHeading` (degrees, 0 north, counter-clockwise), `GetEntitySpeed`, `GetEntityType` (1), `DoesEntityExist`, `IsPedInAnyVehicle(ped, false)` and `SetEntityCoords(ped, x, y, z)` (as `SetPlayerCoords`; other entities cannot be moved from a client) |
 
 ```lua
 -- client.lua: a speedometer
