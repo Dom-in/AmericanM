@@ -740,7 +740,7 @@ pub fn run() {
                                                     std::thread::sleep(Duration::from_millis(500));
                                                 }
                                                 std::thread::sleep(Duration::from_secs(3));
-                                                l.line(&map::open_all(base));
+                                                map::keep_open(base, |s| l.line(&s));
                                             });
                                         // No game icons on it either: only
                                         // the player and the waypoint.

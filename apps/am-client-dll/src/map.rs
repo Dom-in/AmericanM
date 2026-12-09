@@ -92,37 +92,69 @@ fn read_u32(mem: &impl Memory, at: usize) -> Option<u32> {
     mem.read(at, &mut b).then(|| u32::from_le_bytes(b))
 }
 
-/// Opens the whole map: every zone revealed on every fog layer and the
-/// chapter border off. Call once the world is up. Returns a line for the
-/// log.
-pub fn open_all(base: usize) -> String {
+/// The (zone, layer) pairs not revealed yet.
+fn new_pairs(
+    done: &std::collections::HashSet<(u32, u32)>,
+    layers: &[u32],
+    zones: &[u32],
+) -> Vec<(u32, u32)> {
+    layers
+        .iter()
+        .flat_map(|&l| zones.iter().map(move |&z| (z, l)))
+        .filter(|p| !done.contains(p))
+        .collect()
+}
+
+/// Keeps the whole map open: every zone revealed on every fog layer and
+/// the chapter border off. Call once the world is up; it never returns.
+///
+/// The zone table fills as the game loads the map's zones: with no story
+/// progress only the start area's zones are there at first (about 150 of
+/// several thousand), so revealing once leaves most of the map under fog.
+/// This looks again every two seconds and reveals what came in since.
+pub fn keep_open(base: usize, mut log: impl FnMut(String)) {
     if crate::natives::hash_at(REVEAL) != Some(REVEAL_HASH)
         || crate::natives::hash_at(LAYER_ON) != Some(LAYER_ON_HASH)
     {
-        return "map stays as the game has it (natives not as expected)".into();
+        log("map stays as the game has it (natives not as expected)".into());
+        return;
     }
     let mem = am_memscan::SelfProcess;
-    let layers = layer_keys(&mem, base);
-    let zones = zone_keys(&mem, base);
-    if layers.is_empty() || zones.is_empty() {
-        return format!(
-            "map stays as the game has it ({} layers, {} zones)",
-            layers.len(),
-            zones.len()
-        );
+    let mut done = std::collections::HashSet::new();
+    let mut said_empty = false;
+    loop {
+        let layers = layer_keys(&mem, base);
+        let zones = zone_keys(&mem, base);
+        if layers.is_empty() || zones.is_empty() {
+            if !said_empty {
+                log(format!(
+                    "map: waiting for its zones ({} layers, {} zones)",
+                    layers.len(),
+                    zones.len()
+                ));
+                said_empty = true;
+            }
+        } else {
+            let pairs = new_pairs(&done, &layers, &zones);
+            if !pairs.is_empty() {
+                let calls: Vec<Vec<u64>> = pairs
+                    .iter()
+                    .map(|&(z, l)| vec![u64::from(z), u64::from(l)])
+                    .collect();
+                let revealed = crate::natives::call_each(REVEAL, &calls);
+                let border = crate::natives::call(LAYER_ON, &[0, 0]).is_some();
+                done.extend(pairs);
+                log(format!(
+                    "map opened: {revealed}/{} new zone reveals ({} zones on {} layers so far), chapter border {}",
+                    calls.len(),
+                    zones.len(),
+                    layers.len(),
+                    if border { "off" } else { "unchanged" }
+                ));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    let calls: Vec<Vec<u64>> = layers
-        .iter()
-        .flat_map(|&l| zones.iter().map(move |&z| vec![u64::from(z), u64::from(l)]))
-        .collect();
-    let revealed = crate::natives::call_each(REVEAL, &calls);
-    let border = crate::natives::call(LAYER_ON, &[0, 0]).is_some();
-    format!(
-        "map opened: {revealed}/{} zone reveals on {} layers, chapter border {}",
-        calls.len(),
-        layers.len(),
-        if border { "off" } else { "unchanged" }
-    )
 }
 
 #[cfg(test)]
@@ -136,5 +168,22 @@ mod tests {
         raw[48..52].copy_from_slice(&0xdead_beefu32.to_le_bytes());
         raw[52..56].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(zone_keys_in(&raw), vec![0x1234, 0xdead_beef]);
+    }
+
+    #[test]
+    fn only_zones_not_yet_revealed_are_asked_for() {
+        let mut done = std::collections::HashSet::new();
+        let first = new_pairs(&done, &[1, 2], &[10]);
+        assert_eq!(first, vec![(10, 1), (10, 2)]);
+        done.extend(first);
+        // A zone came in: only it, on both layers.
+        assert_eq!(new_pairs(&done, &[1, 2], &[10, 11]), vec![(11, 1), (11, 2)]);
+        // A new layer: every zone on it.
+        done.extend([(11, 1), (11, 2)]);
+        assert_eq!(
+            new_pairs(&done, &[1, 2, 3], &[10, 11]),
+            vec![(10, 3), (11, 3)]
+        );
+        assert!(new_pairs(&done, &[1, 2], &[10, 11]).is_empty());
     }
 }
