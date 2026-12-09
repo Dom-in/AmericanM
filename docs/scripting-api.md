@@ -356,11 +356,10 @@ registers it as an entity they own (model, position, rotation, velocity;
 at most 8 per player, deleted when they leave) and sends its state 20
 times a second; server scripts see it with `entityCreated`,
 `GetAllVehicles` and the functions above, and client scripts through
-their entity copy. Showing those cars in other players' games is not
-done yet: making a car in the game still crashes it, so it is off
-unless `AMERICANM_VEHICLE_CREATE=1` (for development). `americanm bot
-<server> --around x,y,z --car adder` emulates a second player driving a
-car.
+their entity copy. Other players' games show the car, model and all, and
+move it along; a model their game doesn't have is shown as a common car.
+`americanm bot <server> --around x,y,z --car adder` emulates a second
+player driving a car.
 
 ## Client functions
 

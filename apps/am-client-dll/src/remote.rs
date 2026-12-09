@@ -221,6 +221,16 @@ pub fn model_census(image: usize) -> Vec<(u32, u8, u32)> {
         .collect()
 }
 
+/// The name hash of the model in slot `index` of the pool, if it is in use.
+pub fn model_at(image: usize, index: u32) -> Option<u32> {
+    let pool = read::<usize>(image + MODEL_POOL).filter(|p| *p != 0)?;
+    let bits = read::<usize>(image + MODEL_SLOT_BITS).filter(|p| *p != 0)?;
+    let size = read::<u32>(image + MODEL_SLOT_SIZE)?;
+    let used = read::<u8>(bits + (index / 8) as usize)? >> (index % 8) & 1 == 1;
+    let info = read::<usize>(pool + index as usize * size as usize)?;
+    used.then(|| read::<u32>(info + MODEL_NAME)).flatten()
+}
+
 /// The model for other players' characters: the one named
 /// `REMOTE_MODEL_NAME`, else the local player's own (the pool slot holding
 /// one of the pointers at the start of the character at `ped`).
