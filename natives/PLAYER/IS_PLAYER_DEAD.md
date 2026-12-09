@@ -10,7 +10,7 @@ apiset: client
 local dead = IsPlayerDead(PlayerId())
 ```
 
-Whether this player is dead: true from the moment their character dies until
+Whether this player is dead: true from a second after their character dies until
 the game brings it back. Only this player is known; any other player answers
 false.
 

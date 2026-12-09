@@ -66,7 +66,7 @@ pub struct GameView {
     /// Metres a second, from successive positions.
     pub speed: f32,
     pub seat: Option<Seat>,
-    /// The local player's character is dead: from the moment it dies until
+    /// The local player's character is dead: from a second after it dies until
     /// the game brings it back.
     pub dead: bool,
     /// Pause menu, front end or another full-screen menu is up.
