@@ -858,6 +858,21 @@ pub trait EntityHost: Send + Sync {
     fn set_entity_bucket(&self, id: EntityId, bucket: u32) -> bool;
     fn player_bucket(&self, player: PlayerId) -> Option<u32>;
     fn set_player_bucket(&self, player: PlayerId, bucket: u32) -> bool;
+    /// An entity's orphan mode, in FiveM's numbers: 0 deleted when nobody
+    /// can own it, 1 deleted when its owner leaves, 2 kept. Only writable
+    /// hosts (the server) know it.
+    fn orphan_mode(&self, _id: EntityId) -> Option<u8> {
+        None
+    }
+    /// Sets the mode (0..=2); false when there is no such entity.
+    fn set_orphan_mode(&self, _id: EntityId, _mode: u8) -> bool {
+        false
+    }
+    /// An entity's own scope and ownership range in metres (`None`: the
+    /// default); false when there is no such entity.
+    fn set_culling_radius(&self, _id: EntityId, _radius: Option<f32>) -> bool {
+        false
+    }
     /// Whether scripts may create, delete and move entities here (the
     /// server); a client only reads its copy.
     fn writable(&self) -> bool {
@@ -994,9 +1009,10 @@ impl LuaResource {
 /// `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`,
 /// `GetEntityModel`, `GetEntityType`, `NetworkGetEntityOwner`,
 /// `GetAllVehicles`, `GetAllPeds`, `GetAllObjects`,
-/// `Set/GetEntityRoutingBucket`, `Set/GetPlayerRoutingBucket`.
-/// A read-only host (a client's copy) gets no create, delete or bucket
-/// setters.
+/// `Set/GetEntityRoutingBucket`, `Set/GetPlayerRoutingBucket`,
+/// `Set/GetEntityOrphanMode`, `SetEntityDistanceCullingRadius`.
+/// A read-only host (a client's copy) gets no create, delete, bucket,
+/// orphan mode or radius functions.
 pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<()> {
     {
         let g = lua.globals();
@@ -1140,11 +1156,41 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
             "GetPlayerRoutingBucket",
             lua.create_function(move |_, p: PlayerId| Ok(h.player_bucket(p)))?,
         )?;
-        let writable = host.writable();
-        let h = host;
+        let h = host.clone();
         g.set(
             "SetPlayerRoutingBucket",
             lua.create_function(move |_, (p, b): (PlayerId, u32)| Ok(h.set_player_bucket(p, b)))?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "GetEntityOrphanMode",
+            lua.create_function(
+                move |_, id: i64| Ok(entity_id(id).and_then(|i| h.orphan_mode(i))),
+            )?,
+        )?;
+        let h = host.clone();
+        g.set(
+            "SetEntityOrphanMode",
+            lua.create_function(move |_, (id, mode): (i64, i64)| {
+                let mode = u8::try_from(mode).ok().filter(|m| *m <= 2).ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!("bad orphan mode {mode} (0, 1 or 2)"))
+                })?;
+                Ok(entity_id(id).is_some_and(|i| h.set_orphan_mode(i, mode)))
+            })?,
+        )?;
+        let writable = host.writable();
+        let h = host;
+        g.set(
+            "SetEntityDistanceCullingRadius",
+            lua.create_function(move |_, (id, radius): (i64, f32)| {
+                if !radius.is_finite() || radius < 0.0 {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "bad radius {radius} (metres, 0 for the default)"
+                    )));
+                }
+                let radius = (radius > 0.0).then_some(radius);
+                Ok(entity_id(id).is_some_and(|i| h.set_culling_radius(i, radius)))
+            })?,
         )?;
         if !writable {
             for name in [
@@ -1154,6 +1200,9 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
                 "DeleteEntity",
                 "SetEntityRoutingBucket",
                 "SetPlayerRoutingBucket",
+                "GetEntityOrphanMode",
+                "SetEntityOrphanMode",
+                "SetEntityDistanceCullingRadius",
             ] {
                 g.set(name, mlua::Value::Nil)?;
             }
@@ -1342,7 +1391,7 @@ mod tests {
                 "client.lua",
                 r#"local x, y, z = GetEntityCoords(GetAllVehicles()[1])
                 print(x, z, GetEntityModel(4), NetworkGetEntityOwner(4), GetEntityType(4))
-                print(CreateVehicle == nil, DeleteEntity == nil, SetPlayerRoutingBucket == nil)"#,
+                print(CreateVehicle == nil, DeleteEntity == nil, SetPlayerRoutingBucket == nil, SetEntityOrphanMode == nil, GetEntityOrphanMode == nil, SetEntityDistanceCullingRadius == nil)"#,
             )
             .unwrap();
         let lines: Vec<&str> = actions
@@ -1352,7 +1401,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(lines, ["1.0\t3.0\t99\t2\t2", "true\ttrue\ttrue"]);
+        assert_eq!(
+            lines,
+            ["1.0\t3.0\t99\t2\t2", "true\ttrue\ttrue\ttrue\ttrue\ttrue"]
+        );
     }
 
     struct TwoResources;
