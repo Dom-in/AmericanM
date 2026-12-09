@@ -22,6 +22,7 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select")
+const UI_MAP: u32 = 0x8646_b488; // joaat("map"): the pause map's UI app
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -111,6 +112,14 @@ pub fn paused(mem: &dyn Memory, base: usize) -> bool {
     r.ptr(base + UI_MODAL_MGR)
         .and_then(|m| r.u32(m + 0x14))
         .is_some_and(|v| v != 0)
+}
+
+/// The pause map is up: its UI app (in the same table as the pause menu)
+/// is running. Opened with VIEW it stays so on the screen's other tabs.
+pub fn map_open(mem: &dyn Memory, base: usize) -> bool {
+    let r = R(mem);
+    hud_table(&r, base)
+        .is_some_and(|(entries, count)| hud_comp_visible(&r, base, entries, count, UI_MAP))
 }
 
 fn hud_table(r: &R, base: usize) -> Option<(usize, usize)> {

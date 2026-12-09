@@ -13,10 +13,13 @@
 //! docs/controls.md); the game's phone is off until a script turns it on; `keybinds.txt` in `AMERICANM_HOME` overrides them
 //! (`action = KEY, KEY`; see [`ACTIONS`] for the names). The mouse stays
 //! with larp (it turns the camera directly); larp's own keys are switched
-//! off by the launcher so that the keys are ours alone.
+//! off by the launcher so that the keys are ours alone. On the pause map,
+//! where larp lets the mouse go, the mouse is ours too: its cursor, buttons
+//! and wheel become the map's stick, triggers and buttons
+//! ([`crate::map_mouse`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
@@ -524,6 +527,10 @@ pub fn track(base: usize) {
             }
         };
         set_context(ctx);
+        MAP_OPEN.store(game_state::map_open(&mem, base), Ordering::Relaxed);
+        if !WHEEL_HOOKED.load(Ordering::Relaxed) {
+            hook_wheel();
+        }
         GAME_HAS_KEYS.store(
             crate::frontend::in_front() && !PAGE_HAS_KEYS.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -751,7 +758,9 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     state.buttons |= sim_pad;
     LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
     let now = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    if let Ok(mut idle) = IDLE.lock()
+    // Not in menus: on the pause map the right stick turns the map.
+    if ctx != Context::Menu
+        && let Ok(mut idle) = IDLE.lock()
         && let Some(rx) = idle.step(state, now)
     {
         state.axes[4] = rx;
@@ -759,7 +768,211 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     if let Ok(mut p) = PRESSED.lock() {
         *p = f.pressed;
     }
+    map_mouse_step(state, keys_on);
     ok
+}
+
+// --- The mouse on the pause map (see `crate::map_mouse`) ------------------
+
+static MAP_OPEN: AtomicBool = AtomicBool::new(false);
+static WHEEL_HOOKED: AtomicBool = AtomicBool::new(false);
+/// Wheel movement (WHEEL_DELTA units, away from the player positive) not yet
+/// read.
+static WHEEL: AtomicI32 = AtomicI32::new(0);
+
+struct MapMouseState {
+    logic: crate::map_mouse::MapMouse,
+    last: Option<Instant>,
+    /// The scripted mouse (`AMERICANM_MAP_MOUSE_TEST`) and when the map
+    /// opened.
+    test: Option<(crate::map_mouse::Script, Option<Instant>)>,
+    events: Vec<crate::map_mouse::Event>,
+    was_open: bool,
+}
+
+static MAP_MOUSE: Mutex<Option<MapMouseState>> = Mutex::new(None);
+static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What the map mouse did since the last call, for the log.
+pub fn take_notes() -> Vec<String> {
+    NOTES
+        .lock()
+        .map(|mut n| std::mem::take(&mut *n))
+        .unwrap_or_default()
+}
+
+fn note(s: String) {
+    if let Ok(mut n) = NOTES.lock() {
+        n.push(s);
+    }
+}
+
+/// Reads `AMERICANM_MAP_MOUSE_TEST` (a file of scripted mouse steps).
+fn map_mouse_init() -> MapMouseState {
+    let test = std::env::var_os("AMERICANM_MAP_MOUSE_TEST").and_then(|p| {
+        let text = std::fs::read_to_string(&p).ok()?;
+        match crate::map_mouse::Script::parse(&text) {
+            Ok(s) => {
+                note("scripted mouse on (AMERICANM_MAP_MOUSE_TEST)".into());
+                Some((s, None))
+            }
+            Err(e) => {
+                note(format!("AMERICANM_MAP_MOUSE_TEST: {e}"));
+                None
+            }
+        }
+    });
+    MapMouseState {
+        logic: crate::map_mouse::MapMouse::default(),
+        last: None,
+        test,
+        events: Vec::new(),
+        was_open: false,
+    }
+}
+
+/// The mouse now: cursor in client heights, buttons, wheel notches.
+fn real_mouse() -> Option<(crate::map_mouse::Sample, f32)> {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    let hwnd = HWND(crate::game_window()? as *mut _);
+    let mut p = POINT::default();
+    let mut r = RECT::default();
+    // SAFETY: queries on the game's window.
+    unsafe {
+        GetCursorPos(&mut p).ok()?;
+        if !ScreenToClient(hwnd, &mut p).as_bool() {
+            return None;
+        }
+        GetClientRect(hwnd, &mut r).ok()?;
+    }
+    let h = (r.bottom - r.top).max(1) as f32;
+    let w = (r.right - r.left).max(1) as f32;
+    // Whole notches; a fine-scrolling wheel's rest stays for later.
+    let raw = WHEEL.load(Ordering::Relaxed);
+    let notches = raw / 120;
+    WHEEL.fetch_sub(notches * 120, Ordering::Relaxed);
+    Some((
+        crate::map_mouse::Sample {
+            x: p.x as f32 / h,
+            y: p.y as f32 / h,
+            left: key_down(0x01),
+            right: key_down(0x02),
+            middle: key_down(0x04),
+            wheel: notches,
+        },
+        w / h,
+    ))
+}
+
+fn map_mouse_step(state: &mut PadState, keys_on: bool) {
+    use crate::map_mouse::Event;
+    let Ok(mut g) = MAP_MOUSE.lock() else { return };
+    let m = g.get_or_insert_with(map_mouse_init);
+    let now = Instant::now();
+    let dt = m.last.map_or(0.0, |l| now.duration_since(l).as_secs_f32());
+    m.last = Some(now);
+    let open = MAP_OPEN.load(Ordering::Relaxed);
+    let (sample, aspect) = if let Some((script, since)) = m.test.as_mut() {
+        if !open {
+            if since.take().is_some() {
+                script.rewind();
+            }
+            (Default::default(), 16.0 / 9.0)
+        } else {
+            let t0 = *since.get_or_insert(now);
+            let ms = now.duration_since(t0).as_millis() as u64;
+            (script.sample(ms), 16.0 / 9.0)
+        }
+    } else if open && keys_on {
+        match real_mouse() {
+            Some(s) => s,
+            None => return,
+        }
+    } else {
+        // Wheel turns while the map is shut are not for it.
+        WHEEL.store(0, Ordering::Relaxed);
+        (Default::default(), 16.0 / 9.0)
+    };
+    let open = open && (keys_on || m.test.is_some());
+    if open != m.was_open {
+        m.was_open = open;
+        note(format!("map {}", if open { "open" } else { "shut" }));
+    }
+    let mut events = std::mem::take(&mut m.events);
+    let out = m
+        .logic
+        .step(open, sample, dt, (aspect / 2.0, 0.5), &mut events);
+    for e in events.drain(..) {
+        note(match e {
+            Event::DragStart => format!("drag from {:.3} {:.3}", sample.x, sample.y),
+            Event::DragEnd => format!("drag ended at {:.3} {:.3}", sample.x, sample.y),
+            Event::Click(x, y) => format!("click at {x:.3} {y:.3}: moving it under the reticle"),
+            Event::Waypoint => "waypoint: X pressed".into(),
+            Event::Zoom(n) => format!("wheel {n:+}"),
+            Event::Centre => "middle button: centre on the player".into(),
+        });
+    }
+    m.events = events;
+    let further = |s: &mut f32, v: f32| {
+        if v.abs() > s.abs() {
+            *s = v;
+        }
+    };
+    further(&mut state.axes[LX], out.lx);
+    further(&mut state.axes[LY], out.ly);
+    further(&mut state.axes[LT], out.lt);
+    further(&mut state.axes[RT], out.rt);
+    if out.x {
+        state.buttons |= X;
+    }
+    if out.ls {
+        state.buttons |= LS;
+    }
+}
+
+/// Watches the game window's thread for wheel messages (larp has its raw
+/// mouse input; this only looks at the messages going by).
+fn hook_wheel() {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetWindowThreadProcessId, HC_ACTION, MOUSEHOOKSTRUCTEX, SetWindowsHookExW,
+        WH_MOUSE, WM_MOUSEWHEEL,
+    };
+    unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 && w.0 as u32 == WM_MOUSEWHEEL && l.0 != 0 {
+            // SAFETY: for WM_MOUSEWHEEL the hook gets a MOUSEHOOKSTRUCTEX.
+            let data = unsafe { (*(l.0 as *const MOUSEHOOKSTRUCTEX)).mouseData };
+            let delta = (data >> 16) as u16 as i16;
+            if MAP_OPEN.load(Ordering::Relaxed) {
+                WHEEL.fetch_add(i32::from(delta), Ordering::Relaxed);
+            }
+        }
+        // SAFETY: passes the message on unchanged.
+        unsafe { CallNextHookEx(None, code, w, l) }
+    }
+    let Some(hwnd) = crate::game_window() else {
+        return;
+    };
+    // SAFETY: a query, then a hook on a thread of this process with a
+    // procedure in this module (no module handle needed for that).
+    unsafe {
+        let tid = GetWindowThreadProcessId(HWND(hwnd as *mut _), None);
+        if tid == 0 {
+            return;
+        }
+        match SetWindowsHookExW(WH_MOUSE, Some(on_mouse), None, tid) {
+            Ok(_) => {
+                WHEEL_HOOKED.store(true, Ordering::Relaxed);
+                note(format!("wheel watched on the game window's thread {tid}"));
+            }
+            Err(e) => {
+                WHEEL_HOOKED.store(true, Ordering::Relaxed);
+                note(format!("wheel not watched: {e}"));
+            }
+        }
+    }
 }
 
 /// Wraps the pad update's state read with [`on_pad`].
