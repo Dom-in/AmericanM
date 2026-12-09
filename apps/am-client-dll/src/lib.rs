@@ -704,8 +704,30 @@ pub fn run() {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let watching = !watch.is_empty();
-                        if watching {
+                        let by_arg: std::collections::HashSet<u32> =
+                            std::env::var("AMERICANM_NATIVE_ARGS")
+                                .map(|s| {
+                                    s.split(',')
+                                        .filter_map(|r| {
+                                            let r = r.trim();
+                                            u32::from_str_radix(
+                                                r.strip_prefix("0x").unwrap_or(r),
+                                                16,
+                                            )
+                                            .ok()
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        let watching = !watch.is_empty() || !by_arg.is_empty();
+                        if !by_arg.is_empty() {
+                            log.line(&format!(
+                                "native experiment: calls with {} given arguments",
+                                by_arg.len()
+                            ));
+                            let _ = natives::ARGS.set(by_arg);
+                        }
+                        if !watch.is_empty() {
                             log.line(&format!("native experiment: watching {watch:x?}"));
                             let _ = natives::WATCH.set(watch);
                         }

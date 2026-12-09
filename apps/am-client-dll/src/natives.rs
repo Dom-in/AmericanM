@@ -49,6 +49,22 @@ pub struct Call {
 /// pointer arguments point at (`AMERICANM_NATIVE_WATCH=rva,...`).
 pub static WATCH: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 
+/// Calls recorded when an argument's low 32 bits is one of these
+/// (`AMERICANM_NATIVE_ARGS=hex,...`): which handlers take a given hash.
+pub static ARGS: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+
+/// Whether any argument of the call at `ctx` is in [`ARGS`].
+fn has_arg(ctx: usize, set: &std::collections::HashSet<u32>) -> bool {
+    // SAFETY: the context the interpreter built for this call.
+    unsafe {
+        let argv = (ctx as *const usize).read();
+        let argc = ((ctx + 0x10) as *const i32).read().clamp(0, 16) as usize;
+        argv != 0
+            && (0..argc)
+                .any(|i| set.contains(&(((argv + i * 8) as *const u64).read_unaligned() as u32)))
+    }
+}
+
 /// Arguments, and 0x100 bytes behind each that points at readable memory.
 /// Bytes behind an argument: (argument index, bytes).
 type Deref = (usize, Vec<u8>);
@@ -359,7 +375,8 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
         }
     }
     let rva = handler.wrapping_sub(IMAGE.load(Ordering::Acquire));
-    let watched = WATCH.get().is_some_and(|w| w.contains(&rva));
+    let watched = WATCH.get().is_some_and(|w| w.contains(&rva))
+        || ARGS.get().is_some_and(|s| has_arg(ctx, s));
     let recording = RECORD.load(Ordering::Relaxed)
         && if FIRSTS_ONLY.load(Ordering::Relaxed) {
             first_call(rva)
