@@ -66,6 +66,7 @@ mod probe;
 #[cfg(windows)]
 mod remote;
 pub mod scripts;
+mod text;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
@@ -741,6 +742,16 @@ pub fn run() {
                                                 }
                                                 std::thread::sleep(Duration::from_secs(3));
                                                 map::keep_open(base, |s| l.line(&s));
+                                            });
+                                        // The player's marker says "Player".
+                                        let mut l = log.try_clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("americanm-text".into())
+                                            .spawn(move || {
+                                                while !loading::is_ready() {
+                                                    std::thread::sleep(Duration::from_millis(500));
+                                                }
+                                                text::keep(base, |s| l.line(&s));
                                             });
                                         // No game icons on it either: only
                                         // the player and the waypoint.
