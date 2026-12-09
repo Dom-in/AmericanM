@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod crash;
 pub mod fsx;
 pub mod language;
 pub mod loading;

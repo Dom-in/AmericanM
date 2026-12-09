@@ -32,6 +32,7 @@ pub mod boot;
 pub mod car;
 #[cfg(windows)]
 mod console;
+mod crash;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod death;
 #[cfg(windows)]
@@ -618,6 +619,9 @@ fn boot_step(session: u32, run: u32, started: bool) -> Option<&'static str> {
 pub fn run() {
     let mut log = Log::open();
     log.line(&format!("AmericanM client {} loaded", am_shared::VERSION));
+    if let Some(home) = std::env::var_os("AMERICANM_HOME") {
+        crash::install(PathBuf::from(home).join("logs"));
+    }
     let Some(build) = std::env::var("AMERICANM_GAME_BUILD").ok() else {
         log.line("no AMERICANM_GAME_BUILD from the launcher; stopping");
         return;
@@ -773,6 +777,9 @@ pub fn run() {
                                                 while !loading::is_ready() {
                                                     std::thread::sleep(Duration::from_millis(500));
                                                 }
+                                                // The game set its crash handler by now;
+                                                // ours goes first again.
+                                                crash::filter();
                                                 text::keep(base, |s| l.line(&s));
                                             });
                                         // No game icons on it either: only

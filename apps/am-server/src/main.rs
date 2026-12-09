@@ -47,6 +47,7 @@ fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let cfg_path = args.dir.join("server.toml");
+    am_shared::crash::install_panic_hook("AmericanM server", args.dir.join("logs"));
     if args.init {
         anyhow::ensure!(!cfg_path.exists(), "{} already exists", cfg_path.display());
         std::fs::create_dir_all(args.dir.join("resources/hello"))?;
