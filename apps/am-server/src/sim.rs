@@ -355,6 +355,10 @@ impl Sim {
             }
             Inbound::Left { player, reason } => self.leave(player, &reason),
             Inbound::Console(line) => self.console(&line),
+            Inbound::Rcon { line, reply } => {
+                let ((), lines) = crate::capture::capture(|| self.console(&line));
+                let _ = reply.send(lines);
+            }
             Inbound::Shutdown => self.quit = true,
         }
     }

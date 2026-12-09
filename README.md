@@ -16,7 +16,7 @@ from server resources.
 
 Details: [research](docs/01-research.md) · [feasibility](docs/02-feasibility.md) ·
 [architecture](docs/03-architecture.md) · [roadmap and risks](docs/04-roadmap-and-risks.md) ·
-[scripting API](docs/scripting-api.md)
+[scripting API](docs/scripting-api.md) · [remote console](docs/rcon.md)
 
 ## Build and test
 
@@ -45,6 +45,7 @@ americanm launch --connect 127.0.0.1:30120             # start (sandbox data fol
 
 americanm-server --dir .\myserver --init          # example server.toml and `hello` resource
 americanm-server --dir .\myserver                 # console: help, status, players, kick, ban, restart <res>, perf, quit
+$env:AMERICANM_RCON_PASSWORD = "..." ; americanm rcon 127.0.0.1 status   # remote console; set [rcon] password first
 americanm servers add 127.0.0.1:30120 ; americanm servers list
 americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12   # emulated 2nd player: walks round you, prints your position
