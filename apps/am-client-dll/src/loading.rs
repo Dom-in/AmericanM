@@ -1,5 +1,5 @@
 //! The loading screen: a page over the game from the moment the client
-//! starts until the world is ready, showing what is happening.
+//! starts until the player is placed in the world, showing what is happening.
 //!
 //! Steps come from the launcher (the translation layer's own progress:
 //! pipelines compiling, the graphics device; through the file named in
@@ -14,7 +14,8 @@
 //! window.addEventListener("message", (e) => {
 //!   if (e.data.type !== "americanm:loading") return;
 //!   // e.data.steps: [{ stage, text, t }] (t: seconds since the start)
-//!   // e.data.elapsed: seconds since the start; e.data.done: world ready
+//!   // e.data.elapsed: seconds since the start; e.data.done: the player
+//!   // stands in the world (a resource's spawn point included)
 //! });
 //! ```
 
@@ -47,6 +48,9 @@ static STATE: Mutex<State> = Mutex::new(State {
 const LINGER: Duration = Duration::from_millis(1500);
 /// The longest the loading screen stays up, whatever happens.
 const LONGEST: Duration = Duration::from_secs(600);
+/// How long the page waits for the player to be placed after the world is
+/// ready, at most (the spawn hold ends within a minute).
+const PLACING_LONGEST: Duration = Duration::from_secs(75);
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.lock().ok().map(|mut s| f(&mut s))
@@ -190,6 +194,7 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
     let mut shown: Option<(String, String)> = None;
     let mut last_send = t0;
     let mut ready_at = None;
+    let mut ready_seen: Option<Instant> = None;
     let shown_at = Instant::now();
     log.line("loading screen shown");
     loop {
@@ -221,15 +226,33 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
             log.line(&format!("loading screen page: {}/{}", want.0, want.1));
             shown = Some(want.clone());
         }
-        if changed || last_send.elapsed() >= Duration::from_secs(1) {
+        // Up until the player stands where they spawn (FiveM keeps its
+        // loading screen until then too): the page is told it is done then.
+        if ready && ready_seen.is_none() {
+            ready_seen = Some(Instant::now());
+        }
+        let placed =
+            !crate::boot::placing() || ready_seen.is_some_and(|t| t.elapsed() >= PLACING_LONGEST);
+        let mut done_now = false;
+        if ready && ready_at.is_none() {
+            if placed {
+                ready_at = Some(Instant::now());
+                done_now = true;
+            } else {
+                step("spawn", "Placing you in the world");
+            }
+        }
+        if changed || done_now || last_send.elapsed() >= Duration::from_secs(1) {
             last_send = Instant::now();
             crate::ui::send(Command::Message {
                 resource: want.0.clone(),
-                json: message(&steps, server.as_deref(), t0.elapsed().as_secs_f32(), ready),
+                json: message(
+                    &steps,
+                    server.as_deref(),
+                    t0.elapsed().as_secs_f32(),
+                    ready_at.is_some(),
+                ),
             });
-        }
-        if ready && ready_at.is_none() {
-            ready_at = Some(Instant::now());
         }
         if ready_at.is_some_and(|t| t.elapsed() >= LINGER) || shown_at.elapsed() >= LONGEST {
             crate::ui::send(Command::Close { resource: want.0 });

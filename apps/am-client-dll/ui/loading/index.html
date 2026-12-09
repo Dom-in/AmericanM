@@ -193,7 +193,8 @@
     { id: "pipelines", label: "Compiling graphics pipelines", weight: 30, steps: ["pipelines", "pipelines-done"] },
     { id: "session", label: "Starting the session", weight: 17, steps: ["session"] },
     { id: "server", label: "Server and resources", weight: 10, steps: ["server", "resources"] },
-    { id: "world", label: "Loading the world", weight: 35, steps: ["world", "ready"] },
+    { id: "world", label: "Loading the world", weight: 30, steps: ["world", "ready"] },
+    { id: "spawn", label: "Spawning", weight: 5, steps: ["spawn"] },
   ];
   const $ = (id) => document.getElementById(id);
   const list = $("stages");
