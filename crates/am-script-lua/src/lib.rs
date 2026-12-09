@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 pub mod compat;
 pub mod exports;
+mod http;
 pub mod kvp;
 pub mod sched;
 pub mod store;
@@ -198,6 +199,7 @@ impl LuaResource {
         };
         r.install_api()?;
         compat::install(&r.lua, true)?;
+        http::install(&r.lua)?;
         Ok(r)
     }
 
