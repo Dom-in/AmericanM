@@ -20,9 +20,10 @@ RegisterNetEvent("spawn:at", function(x, y, z)
     CreateThread(function()
         -- Right after loading, the ground there can take a while to come
         -- in; AmericanM holds the player at the spot (behind a black
-        -- screen) until they have stood there for a few seconds.
+        -- screen) until they have stood there for a few seconds, a minute
+        -- at most.
         local since, waited = nil, 0
-        while waited < 90000 do
+        while waited < 70000 do
             Wait(250)
             waited = waited + 250
             if spawning ~= mine then
@@ -39,7 +40,15 @@ RegisterNetEvent("spawn:at", function(x, y, z)
                 since = nil
             end
         end
-        print("spawn: did not reach the spawn point")
+        -- The game kept the player elsewhere (a blocked point, or ground that
+        -- never came in): they are in the world all the same, so the rest
+        -- (loading screen, game modes) goes on from where they stand.
+        local px, py, pz = GetEntityCoords(PlayerPedId())
+        print(("spawn: did not reach %.1f,%.1f,%.1f; spawned where the player stands"):format(x, y, z))
+        if px then
+            TriggerEvent("playerSpawned", { x = px, y = py, z = pz })
+            TriggerServerEvent("spawn:spawned", px, py, pz)
+        end
     end)
 end)
 
