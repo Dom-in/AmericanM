@@ -60,10 +60,6 @@ pub struct Target {
     pub action: Option<(u8, crate::action::Request)>,
 }
 
-/// How long (ms) after an action is played the walk values are left alone
-/// (AMERICANM_ACTION_PLAY containing "walk": not at all).
-const ACTION_REST_MS: u64 = 800;
-
 /// After this long (s) without a state, a character stops walking.
 const STALE: f32 = 1.0;
 
@@ -101,10 +97,8 @@ struct State {
     placed: HashMap<u32, [f32; 3]>,
     /// The walk speed each character was last shown at.
     speeds: HashMap<u32, f32>,
-    /// The last action played per player, and until when its walk rests
-    /// (so the action's own animation is not overwritten).
+    /// The last movement action seen per player.
     played: HashMap<u32, u8>,
-    rest_until: HashMap<u32, std::time::Instant>,
     /// Each player's recent states, played back (`interp`), and the
     /// clock origin their times count from.
     tracks: HashMap<u32, crate::interp::Track>,
@@ -141,7 +135,6 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         placed: HashMap::new(),
         speeds: HashMap::new(),
         played: HashMap::new(),
-        rest_until: HashMap::new(),
         tracks: HashMap::new(),
         clock: std::time::Instant::now(),
         fresh: Vec::new(),
@@ -452,18 +445,6 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     {
                         // SAFETY: as above.
                         unsafe { crate::action::play(ped, &req, to) };
-                        let rest = if std::env::var("AMERICANM_ACTION_PLAY")
-                            .is_ok_and(|m| m.contains("walk"))
-                        {
-                            0
-                        } else {
-                            ACTION_REST_MS
-                        };
-                        s.rest_until
-                            .insert(id, now + std::time::Duration::from_millis(rest));
-                    }
-                    if s.rest_until.get(&id).is_some_and(|u| now < *u) {
-                        continue;
                     }
                     // The game's own walk at the speed it is moved at
                     // (standing once its states stop coming).
@@ -473,17 +454,6 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     s.speeds.insert(id, speed);
                     // SAFETY: as above.
                     unsafe { crate::anim::walk(ped, gait(&settings, id, speed)) };
-                    // AMERICANM_GRAPH_MIRROR=ints|all (testing): a stand-in
-                    // takes the local character's graph values.
-                    if stand_in(id)
-                        && let Ok(m) = std::env::var("AMERICANM_GRAPH_MIRROR")
-                    {
-                        let local = read::<usize>(image + crate::boot::LOCAL_PLAYER).unwrap_or(0);
-                        if local != 0 {
-                            // SAFETY: both live characters, main thread.
-                            unsafe { crate::action::mirror_graph(local, ped, m == "all") };
-                        }
-                    }
                 }
                 // Not before the world around the player has streamed in,
                 // not out of it, and not past the tries.
@@ -561,7 +531,6 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             s.tracks.remove(&id);
             s.tries.remove(&id);
             s.played.remove(&id);
-            s.rest_until.remove(&id);
             if let Some(ped) = s.peds.remove(&id) {
                 teleport(ped, [0.0, 0.0, -500.0]);
                 s.notes.push(format!("player {id} left: character hidden"));

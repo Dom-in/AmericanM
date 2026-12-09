@@ -1,17 +1,27 @@
-//! Movement actions (jumps, vaults, climbs) of the local player's
-//! character, read so they can be sent, and replayed on other players'
-//! characters (build b99f876b).
+//! Movement actions (vaults and climbs) of the local player's character,
+//! read so they can be sent to other players (build b99f876b).
 //!
-//! When the player's character starts such an action, the game fills a
-//! small request in the character's object for about one frame: flags,
+//! When the player's character starts a vault or a climb, the game fills
+//! a small request in the character's object for a frame or two: flags,
 //! conditions, a variant and a stage, plus the point the action aims at
-//! (the ledge top of a climb) and a direction. Between actions they are
-//! all zero. A field next to them keeps the kind of the last action.
+//! (the top of the fence or ledge) and a direction. Between actions they
+//! are all zero. A field next to them keeps the kind of the last action.
+//! A plain jump does not go through this request (checked in game: the
+//! request stays zero and the kind unchanged).
 //!
 //! [`watch`] reads the local request every frame and numbers each new one;
-//! [`play`] writes a received one into another character's object.
-//! AMERICANM_ACTION_LOG=1 logs the request block frame by frame, and the
-//! state of characters an action was played on.
+//! it is sent with the player's state and arrives on the other clients.
+//!
+//! What does not work yet: other players' characters do not act on the
+//! request. Written into a remote character's object it stays there and
+//! the game never takes it (that character has no player task reading
+//! it), so [`play`] only writes it when AMERICANM_ACTION_PLAY is set, for
+//! experiments. Starting the action on a remote character needs the game's
+//! own action start, still to be found.
+//!
+//! AMERICANM_ACTION_LOG=1 logs the request block frame by frame, the local
+//! character's small integer fields and graph values that change, the pad
+//! buttons, and the state of characters a request was written to.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -291,7 +301,7 @@ pub unsafe fn watch(ped: usize, pos: [f32; 3]) {
         // SAFETY: as above.
         unsafe { log_changes(w, ped, obj, frame) };
         let buttons = crate::input::take_buttons();
-        if buttons & !0x0004 != 0 || (pos[2] - w.z).abs() > 0.05 {
+        if buttons != 0 || (pos[2] - w.z).abs() > 0.05 {
             w.z = pos[2];
             w.notes.push(format!(
                 "frame {frame} local z {:.2} pad {buttons:04x}",
@@ -389,32 +399,10 @@ unsafe fn log_changes(w: &mut Watch, ped: usize, obj: usize, frame: u64) {
     w.words = now;
 }
 
-/// Copies the graph parameters of character `from` onto `to` (all, or
-/// only small integers): a test of how far the graph alone carries a pose.
-///
-/// # Safety
-/// Both are live character records, on the main thread.
-pub unsafe fn mirror_graph(from: usize, to: usize, all: bool) {
-    // SAFETY: the caller's promise.
-    unsafe {
-        let (a, b) = (crate::anim::graph(from), crate::anim::graph(to));
-        if a == 0 || b == 0 {
-            return;
-        }
-        let theirs: HashMap<u64, usize> = crate::anim::params(b).into_iter().collect();
-        for (k, slot) in crate::anim::params(a) {
-            let v = ((slot + 8) as *const u32).read_volatile();
-            if let Some(&t) = theirs.get(&k)
-                && (all || v < 0x100)
-            {
-                ((t + 8) as *mut u32).write_volatile(v);
-            }
-        }
-    }
-}
-
-/// Writes `r` into the object of the character with record `ped`, which
-/// stands at `pos`, so the game starts the same action for it.
+/// A movement action another player started, for the character with
+/// record `ped` standing at `pos`: logged; with AMERICANM_ACTION_PLAY set
+/// (`stamp`: also bump the action counter) the request is written into
+/// its object (the game does not act on it yet, see the module notes).
 ///
 /// # Safety
 /// `ped` is a live character record we made, on the main thread.
@@ -424,10 +412,15 @@ pub unsafe fn play(ped: usize, r: &Request, pos: [f32; 3]) {
     if obj == 0 {
         return;
     }
-    let mode = std::env::var("AMERICANM_ACTION_PLAY").unwrap_or_default();
-    if mode.contains("off") {
+    let Ok(mode) = std::env::var("AMERICANM_ACTION_PLAY") else {
+        with(|w| {
+            w.notes.push(format!(
+                "remote {obj:x} started an action: flags {:x} target {:?} (not shown yet)",
+                r.flags, r.target
+            ))
+        });
         return;
-    }
+    };
     // SAFETY: as above; fields of this build's object.
     unsafe {
         let u = |o: usize, v: u32| ((obj + o) as *mut u32).write_volatile(v);
