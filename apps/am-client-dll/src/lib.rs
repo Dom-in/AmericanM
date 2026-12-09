@@ -623,7 +623,16 @@ pub fn run() {
                                         let mut l = log.try_clone();
                                         let _ = std::thread::Builder::new()
                                             .name("americanm-map-icons".into())
-                                            .spawn(move || l.line(&icons::hide_all(base)));
+                                            .spawn(move || {
+                                                // Once the world is in: the
+                                                // styles are long loaded then,
+                                                // and the scan costs nothing
+                                                // while the game starts.
+                                                while !loading::is_ready() {
+                                                    std::thread::sleep(Duration::from_millis(500));
+                                                }
+                                                l.line(&icons::hide_all(base))
+                                            });
                                     }
                                     if let Ok(spec) = std::env::var("AMERICANM_NATIVE_CALL") {
                                         let mut l = log.try_clone();
