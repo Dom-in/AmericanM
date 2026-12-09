@@ -50,6 +50,7 @@ $env:AMERICANM_RCON_PASSWORD = "..." ; americanm rcon 127.0.0.1 status   # remot
 americanm servers add 127.0.0.1:30120 ; americanm servers list
 americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12   # emulated 2nd player: walks round you, prints your position
+americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --car adder   # the same, driving a networked car at 8 m/s
 ```
 
 `americanm launch` without `--connect` opens the main menu first; the world

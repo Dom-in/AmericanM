@@ -29,6 +29,7 @@ use scripts::Effect;
 mod anim;
 #[cfg(windows)]
 pub mod boot;
+pub mod car;
 #[cfg(windows)]
 mod console;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -65,6 +66,8 @@ mod remote;
 pub mod scripts;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod vehicles;
 #[cfg(windows)]
 mod voice;
 mod world;
@@ -633,6 +636,7 @@ pub fn run() {
                     Ok(()) => {
                         log.line("boot screens off: the world starts directly");
                         remote::install(base);
+                        log.line(&vehicles::install(base));
                         install_input(&mut log, base);
                         let mut notes_log = log.try_clone();
                         let _ = std::thread::Builder::new()
@@ -641,6 +645,9 @@ pub fn run() {
                                 loop {
                                     for n in remote::take_notes() {
                                         notes_log.line(&format!("remote: {n}"));
+                                    }
+                                    for n in vehicles::take_notes() {
+                                        notes_log.line(&format!("vehicles: {n}"));
                                     }
                                     for n in world::take_notes() {
                                         notes_log.line(&format!("world: {n}"));
@@ -1131,6 +1138,10 @@ fn session(
             }
         });
         world::set(s.world.clone());
+        let (outbox, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+        let car_control = outbox.clone();
+        #[cfg(windows)]
+        vehicles::set_session(Some((mirror.clone(), s.player_id)));
         let view = Arc::new(Mutex::new(GameView {
             server_id: s.player_id,
             ..Default::default()
@@ -1139,12 +1150,24 @@ fn session(
             #[cfg(windows)]
             (Some(image), Some(layout)) => {
                 let sender = s.state_sender();
+                let car_outbox = outbox.clone();
+                let car_mirror = mirror.clone();
                 let mut sync_log = log.try_clone();
                 let view = view.clone();
                 log.line("position sync on (experimental, build b99f876b layout)");
                 let _ = std::thread::Builder::new()
                     .name("americanm-sync".into())
-                    .spawn(move || sync(&sender, image, &layout, &view, &mut sync_log));
+                    .spawn(move || {
+                        sync(
+                            &sender,
+                            image,
+                            &layout,
+                            &view,
+                            &car_outbox,
+                            &car_mirror,
+                            &mut sync_log,
+                        )
+                    });
             }
             _ => log.line("position sync is off: no player layout for this build"),
         }
@@ -1158,7 +1181,6 @@ fn session(
         if let Ok(mut t) = TO_SCRIPTS.lock() {
             *t = Some(to_scripts.clone());
         }
-        let (outbox, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
         for r in &s.resources {
             let _ = to_scripts.send(ToScripts::Start(r.clone()));
         }
@@ -1319,16 +1341,30 @@ fn session(
                 }
                 ServerMsg::EntityRemoved { id } => {
                     log.line(&format!("entity {id} out of scope"));
+                    #[cfg(windows)]
+                    vehicles::removed(id);
                     if let Ok(mut m) = mirror.lock() {
                         m.removed(id);
                     }
                 }
                 ServerMsg::EntityOwner { id, owner } => {
                     log.line(&format!("entity {id} owner now {owner:?}"));
+                    #[cfg(windows)]
+                    vehicles::owner_changed(id, owner == Some(me));
                     if let Ok(mut m) = mirror.lock() {
                         m.owner(id, owner);
                     }
                 }
+                ServerMsg::EntityMade { token, id } => match id {
+                    Some(id) => {
+                        log.line(&format!("car of ours is entity {id}"));
+                        #[cfg(windows)]
+                        if !vehicles::accepted(token, id) {
+                            let _ = car_control.send(ClientMsg::DeleteEntity { id });
+                        }
+                    }
+                    None => log.line(&format!("the server refused car {token}")),
+                },
                 ServerMsg::Kicked { reason } => {
                     log.line(&format!("kicked: {reason}"));
                     break SessionEnd::Kicked(reason);
@@ -1337,6 +1373,8 @@ fn session(
             }
         };
         // Closed for every thread that holds it (state sending ends too).
+        #[cfg(windows)]
+        vehicles::set_session(None);
         conn.close(0u32.into(), b"left");
         Ok::<_, Box<dyn std::error::Error>>((end, then))
     })
@@ -1712,6 +1750,8 @@ fn sync(
     image: usize,
     layout: &player::Layout,
     view: &Mutex<GameView>,
+    outbox: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    mirror: &scripts::SharedMirror,
     log: &mut Log,
 ) {
     const PERIOD: Duration = Duration::from_millis(50);
@@ -1770,6 +1810,36 @@ fn sync(
                 speed += (v - speed) * 0.35;
             }
             sender.send(r.pos, vel, r.heading);
+            for a in vehicles::own_step(image) {
+                match a {
+                    car::Action::Create {
+                        token,
+                        model,
+                        state,
+                    } => {
+                        log.line(&format!(
+                            "car of ours: model {model:08x} at ({:.1}, {:.1}, {:.1}), registering",
+                            state.pos[0], state.pos[1], state.pos[2]
+                        ));
+                        let _ = outbox.send(ClientMsg::CreateEntity {
+                            token,
+                            kind: am_protocol::EntityKind::Vehicle,
+                            model,
+                            state,
+                        });
+                    }
+                    car::Action::State(id, state) => {
+                        sender.send_entity(id, state);
+                        if let Ok(mut m) = mirror.lock() {
+                            m.update_own(id, state);
+                        }
+                    }
+                    car::Action::Delete(id) => {
+                        log.line(&format!("car of ours {id} gone; deleting it"));
+                        let _ = outbox.send(ClientMsg::DeleteEntity { id });
+                    }
+                }
+            }
             sent += 1;
             if sent.is_multiple_of(1200) {
                 log.line(&format!(

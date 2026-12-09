@@ -74,6 +74,8 @@ enum Cmd {
     /// Emulated second player for testing sync on one PC: joins with a
     /// throwaway key, walks a circle round `--around x,y,z`, then round the
     /// first other player it receives (unless `--fixed`), printing them.
+    /// `--car <model>` drives a car of that model (name or 0x hash) instead,
+    /// at `--speed` m/s, as a networked entity.
     Bot {
         address: String,
         #[arg(long, default_value = "Bot")]
@@ -84,6 +86,10 @@ enum Cmd {
         around: [f32; 3],
         #[arg(long)]
         fixed: bool,
+        #[arg(long, value_parser = parse_model)]
+        car: Option<u32>,
+        #[arg(long, default_value_t = 8.0)]
+        speed: f32,
     },
     /// Run one server console command remotely (RCON) and print its output.
     /// The password comes from the AMERICANM_RCON_PASSWORD environment
@@ -245,6 +251,8 @@ fn main() -> Result<()> {
             radius,
             around,
             fixed,
+            car,
+            speed,
         } => {
             let sa = resolve(&address)?;
             let pinned =
@@ -258,6 +266,8 @@ fn main() -> Result<()> {
                     radius,
                     around,
                     fixed,
+                    car,
+                    speed,
                 },
             )
         }
@@ -854,6 +864,15 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// A model: its name, or its hash as `0x` hex.
+fn parse_model(s: &str) -> std::result::Result<u32, String> {
+    match s.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).map_err(|e| e.to_string()),
+        None if !s.is_empty() => Ok(am_protocol::joaat(s)),
+        None => Err("empty model".into()),
+    }
 }
 
 fn parse_point(s: &str) -> std::result::Result<[f32; 3], String> {

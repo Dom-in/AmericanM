@@ -569,12 +569,13 @@ mod game {
             run.last_send = Some(Instant::now());
             let info = match &me {
                 Some(r) => format!(
-                    "x {:.1}  y {:.1}  z {:.1}  heading {:.0}°  ·  {}",
+                    "x {:.1}  y {:.1}  z {:.1}  heading {:.0}°  ·  {}  ·  {}",
                     r.pos[0],
                     r.pos[1],
                     r.pos[2],
                     r.heading.to_degrees(),
-                    crate::remote::summary()
+                    crate::remote::summary(),
+                    crate::vehicles::summary()
                 ),
                 None => "the player isn't readable yet".into(),
             };
