@@ -46,6 +46,12 @@ pub enum Effect {
     },
     /// A script moved the local player.
     Teleport([f32; 3]),
+    /// An event for every client resource (`TriggerEvent`), run on the next
+    /// tick.
+    LocalEvent {
+        name: String,
+        args: Vec<Value>,
+    },
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -185,6 +191,15 @@ impl Host {
         fx
     }
 
+    /// An event from a client script (`TriggerEvent`), for every resource.
+    pub fn local_event(&mut self, name: &str, args: &[Value]) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        for (res, s) in &mut self.running {
+            fx.extend(map(res, s.local_event(name, args)));
+        }
+        fx
+    }
+
     /// The replicated ConVars the server sent (all of them).
     pub fn convars(&mut self, list: &[(String, String)]) {
         self.store.lock().unwrap().replace_convars(list);
@@ -250,6 +265,7 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             enabled,
         },
         Output::Teleport(p) => Effect::Teleport(p),
+        Output::LocalEvent { name, args } => Effect::LocalEvent { name, args },
     })
 }
 

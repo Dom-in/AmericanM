@@ -88,6 +88,11 @@ pub enum Output {
     },
     /// `SetPlayerCoords`: move the local player there.
     Teleport([f32; 3]),
+    /// `TriggerEvent`: an event for every client resource's handlers.
+    LocalEvent {
+        name: String,
+        args: Vec<Value>,
+    },
 }
 
 struct Shared {
@@ -297,6 +302,18 @@ impl ClientScript {
         // Events.
         let s = self.shared.clone();
         g.set(
+            "TriggerEvent",
+            lua.create_function(move |_, (name, args): (String, MultiValue)| {
+                let args = args
+                    .iter()
+                    .map(|v| am_script_lua::to_value(v, 0))
+                    .collect::<mlua::Result<Vec<_>>>()?;
+                s.push(Output::LocalEvent { name, args });
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
             "TriggerServerEvent",
             lua.create_function(move |_, (name, args): (String, MultiValue)| {
                 let args = args
@@ -384,6 +401,12 @@ impl ClientScript {
         if !self.shared.net_events.lock().unwrap().contains(name) {
             return Vec::new();
         }
+        self.local_event(name, args)
+    }
+
+    /// Runs the handlers of an event from this client (`TriggerEvent`, in
+    /// this resource or another).
+    pub fn local_event(&mut self, name: &str, args: &[Value]) -> Vec<Output> {
         let fns: Vec<Function> = self
             .shared
             .handlers
@@ -644,6 +667,28 @@ mod tests {
         assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
         assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
         assert!(log(2).contains("false") && log(2).contains("own ped"));
+    }
+
+    #[test]
+    fn local_events_reach_handlers_without_registering_them_for_the_net() {
+        let mut s = ClientScript::new("events").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                r#"
+                AddEventHandler("playerSpawned", function(at) print("spawned", at.x) end)
+                TriggerEvent("playerSpawned", { x = 5 })
+                "#,
+            )
+            .unwrap();
+        let [Output::LocalEvent { name, args }] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(name, "playerSpawned");
+        let out = s.local_event(name, args);
+        assert_eq!(out, [Output::Log("[events] spawned\t5".into())]);
+        // From the server, only events registered with RegisterNetEvent.
+        assert!(s.server_event("playerSpawned", args).is_empty());
     }
 
     #[test]
