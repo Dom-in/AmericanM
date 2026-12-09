@@ -224,8 +224,6 @@ fn tick() {
         // SAFETY: this build's function, no arguments, on the main thread.
         // SAFETY: as the fade node calls them, on the main thread.
         unsafe {
-            let image = IMAGE.load(Ordering::Acquire);
-            hold_spawn(image, true);
             *LOAD_ENDED_AT.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(std::time::Instant::now());
             let black: u32 = 0xff00_0000;
@@ -234,7 +232,30 @@ fn tick() {
         }
     }
     if LOAD_ENDED.load(Ordering::Relaxed) {
-        hold_spawn(IMAGE.load(Ordering::Acquire), false);
+        let image = IMAGE.load(Ordering::Acquire);
+        if FIRST_PUT.load(Ordering::Relaxed) {
+            hold_spawn(image, false);
+        } else {
+            // The title puts the player back at its first placement for a
+            // while, so a resource's spawn (asked for as its scripts start)
+            // is waited for under the fade and made the first placement.
+            if let Some(p) = take_teleport_request() {
+                hold_at(p);
+                SCRIPT_MOVES.fetch_add(1, Ordering::Relaxed);
+            }
+            let spot = SCRIPT_SPOT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            let waited = LOAD_ENDED_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none_or(|t| t.elapsed() >= FIRST_PUT_WAIT);
+            if spot || waited {
+                FIRST_PUT.store(true, Ordering::Relaxed);
+                hold_spawn(image, true);
+            }
+        }
         if settled() {
             // SAFETY: this build, on the main thread.
             unsafe { crate::world::tick(IMAGE.load(Ordering::Acquire)) };
@@ -249,6 +270,24 @@ fn tick() {
                     }
                 }
             });
+        }
+        if FIRST_PUT.load(Ordering::Relaxed)
+            && let Some([x, y, z]) = take_teleport_request()
+        {
+            // The spot becomes the spawn hold's: while the hold lasts, the
+            // title's own late placement is undone towards it.
+            hold_at([x, y, z]);
+            *LAST_PUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            let image = IMAGE.load(Ordering::Acquire);
+            // SAFETY: this build's global and function, on the main thread.
+            unsafe {
+                let ped = ((image + LOCAL_PLAYER) as *const usize).read_volatile();
+                if ped != 0 {
+                    let pos = Pos([x, y, z, 0.0]);
+                    f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                    SCRIPT_MOVES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         crate::remote::tick(settled(), |ped, [x, y, z]| {
             let pos = Pos([x, y, z, 0.0]);
@@ -280,7 +319,7 @@ extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
         }
         new
     });
-    if first && LOAD_ENDED.load(Ordering::Relaxed) {
+    if first && LOAD_ENDED.load(Ordering::Relaxed) && !SPOT_DONE.load(Ordering::Relaxed) {
         *HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(std::time::Instant::now() + HOLD);
     }
@@ -542,6 +581,8 @@ pub fn spawns() -> (usize, f32, [f32; 3]) {
 /// How far (m) from the spawn a player may be while the hold lasts (the
 /// spots of the first eight players are within 10 m).
 const NEAR_SPAWN: f32 = 12.0;
+/// How far (m) from a resource's spot a player may be while the hold lasts.
+const NEAR_SPOT: f32 = 3.0;
 
 fn spawn_point() -> [f32; 3] {
     let [x, y, z] = SPAWN;
@@ -560,7 +601,8 @@ fn spawn_point() -> [f32; 3] {
 fn hold_spawn(image: usize, start: bool) {
     let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
     if start {
-        *until = Some(std::time::Instant::now() + HOLD);
+        let end = std::time::Instant::now() + HOLD;
+        *until = Some(until.map_or(end, |t| t.max(end)));
     }
     let Some(t) = *until else { return };
     if std::time::Instant::now() >= t {
@@ -580,14 +622,35 @@ fn hold_spawn(image: usize, start: bool) {
             return;
         };
         let here = here.pos;
-        let want = spawn_point();
+        // A resource's spot, or this player's spot on the spawn.
+        let spot = *SCRIPT_SPOT.lock().unwrap_or_else(|e| e.into_inner());
+        let want = spot.unwrap_or_else(spawn_point);
         // Measured from the spawn itself, not this player's spot on it: the
         // title may push a player off a spot it finds blocked, and putting
         // them back there every second would never end.
-        let d2 = (0..3).map(|i| (here[i] - SPAWN[i]).powi(2)).sum::<f32>();
+        let center = spot.unwrap_or(SPAWN);
+        let d2 = (0..3).map(|i| (here[i] - center[i]).powi(2)).sum::<f32>();
         let mut last = LAST_PUT.lock().unwrap_or_else(|e| e.into_inner());
         let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if start || (d2 > NEAR_SPAWN * NEAR_SPAWN && due) {
+        // A resource's spot is one player's: held closely, as the title pulls
+        // the player back towards its start for a while.
+        let near = if spot.is_some() {
+            NEAR_SPOT
+        } else {
+            NEAR_SPAWN
+        };
+        // A resource's spot that held for a while (the ground there is in):
+        // the hold is over, for good.
+        if spot.is_some()
+            && !start
+            && d2 <= near * near
+            && last.is_some_and(|t| t.elapsed() >= SPOT_STUCK)
+        {
+            *until = None;
+            SPOT_DONE.store(true, Ordering::Relaxed);
+            return;
+        }
+        if start || (d2 > near * near && due) {
             *last = Some(std::time::Instant::now());
             LAST_OFF.store(d2.sqrt().to_bits(), Ordering::Relaxed);
             for (a, v) in LAST_FROM.iter().zip(here) {
@@ -598,4 +661,51 @@ fn hold_spawn(image: usize, start: bool) {
             SPAWNS.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// The player has been put at the spawn (or a resource's spot) once.
+static FIRST_PUT: AtomicBool = AtomicBool::new(false);
+/// How long after the loading screen the first placement waits for a
+/// resource to ask for a spot.
+const FIRST_PUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Holds the local player at a resource's spot for [`SPOT_HOLD`]: until the
+/// ground there has streamed in, the title puts the player back where it
+/// last stood on ground.
+fn hold_at(p: [f32; 3]) {
+    *SCRIPT_SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    let end = std::time::Instant::now() + SPOT_HOLD;
+    let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    *until = Some(until.map_or(end, |t| t.max(end)));
+}
+const SPOT_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a resource's spot must hold to end the hold.
+const SPOT_STUCK: std::time::Duration = std::time::Duration::from_secs(3);
+/// A resource's spot held: title scripts starting later no longer bring
+/// the spawn hold back.
+static SPOT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Where a resource last put the local player: the spawn hold keeps it
+/// there instead of at the spawn.
+static SCRIPT_SPOT: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+/// Times a resource moved the local player.
+static SCRIPT_MOVES: AtomicUsize = AtomicUsize::new(0);
+
+/// Times a resource moved the local player.
+pub fn script_moves() -> usize {
+    SCRIPT_MOVES.load(Ordering::Relaxed)
+}
+
+/// Where a script asked to move the local player (the latest ask wins);
+/// carried out on the main thread by [`tick`].
+static TELEPORT_REQUEST: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+
+/// Moves the local player to `pos` on the next frame.
+pub fn request_teleport(pos: [f32; 3]) {
+    if let Ok(mut r) = TELEPORT_REQUEST.lock() {
+        *r = Some(pos);
+    }
+}
+
+fn take_teleport_request() -> Option<[f32; 3]> {
+    TELEPORT_REQUEST.lock().ok()?.take()
 }

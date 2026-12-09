@@ -44,6 +44,8 @@ pub enum Effect {
     ControlsReset {
         resource: String,
     },
+    /// A script moved the local player.
+    Teleport([f32; 3]),
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -247,6 +249,7 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             name,
             enabled,
         },
+        Output::Teleport(p) => Effect::Teleport(p),
     })
 }
 

@@ -127,6 +127,7 @@ fn boot_watch(log: &mut Log, image: usize) {
     let mut last = (u32::MAX, u32::MAX, false, false);
     let mut paired = 0;
     let mut spawns = 0;
+    let mut moves = 0;
     let mut spied = None;
     let mut load_seen = false;
     let mut load_last = u32::MAX;
@@ -152,6 +153,13 @@ fn boot_watch(log: &mut Log, image: usize) {
                     t0.elapsed().as_secs_f32()
                 ));
             }
+        }
+        if boot::script_moves() != moves {
+            moves = boot::script_moves();
+            log.line(&format!(
+                "boot {:.1} s: player moved by a resource ({moves} times)",
+                t0.elapsed().as_secs_f32()
+            ));
         }
         if boot::spawns().0 != spawns {
             let (n, off, [x, y, z]) = boot::spawns();
@@ -1297,6 +1305,11 @@ impl Overlay {
             }
             Effect::ControlsReset { resource } => {
                 input::resource_stopped(resource);
+                return;
+            }
+            #[cfg(windows)]
+            Effect::Teleport(p) => {
+                boot::request_teleport(*p);
                 return;
             }
             _ => {}

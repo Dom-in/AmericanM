@@ -214,6 +214,7 @@ after the call.
 | `GetPlayerSpeed()` | Metres a second |
 | `IsPlayerInVehicle()` | |
 | `GetPlayerVehicleSeat()` | `"driver"`, `"passenger"`, `"pilot"` or nil |
+| `SetPlayerCoords(x, y, z)` | Moves this player there once the game has loaded the player; an error for points off the map |
 | `IsPauseMenuActive()` | The pause menu or another full-screen menu is up |
 | `GetGameTimer()` | Milliseconds since the resource started |
 | `SendNUIMessage(table)` | To the resource's `ui_page` as JSON; the page gets it as a `message` event (`event.data`) |
@@ -234,6 +235,14 @@ CreateThread(function()
     end
 end)
 ```
+
+The repository ships two small resources to start from, written for
+AmericanM: `examples/resources/spawn` sends each player to one of the
+points in the `spawn_points` ConVar (`"x,y,z; x,y,z"`, in turn) when
+they join, and on `TriggerEvent("spawn:respawn", player)` or the
+restricted `respawn` command; `examples/resources/baseevents` sends
+`baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat)
+to the server.
 
 ### Controls
 
@@ -285,7 +294,7 @@ Functions can't be sent.
 Anything that acts on the game world on the client, such as spawning
 vehicles or peds in the game (the server already tracks them, see
 [Entities and routing buckets](#entities-and-routing-buckets)),
-setting the weather from a script, or playing animations. The game's own
+teleporting other players, setting the weather from a script, or playing animations. The game's own
 gameplay systems are switched off in the sandbox. Functions for these
 arrive as the matching game functions are found and tested, never as
 stubs.
