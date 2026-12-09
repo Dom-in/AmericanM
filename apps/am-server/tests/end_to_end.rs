@@ -763,3 +763,92 @@ async fn example_scoreboard_and_chat_resources() {
     assert_eq!(args[0], Value::Str("Alice".into()));
     assert_eq!(args[2], Value::Str("hi all".into()));
 }
+
+/// `exports`: one resource calls another's functions; what the callee
+/// queues (a chat line) goes out; a stopped resource's exports are gone.
+#[tokio::test]
+async fn resources_call_each_others_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/bank/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/bank/s.lua",
+        r#"
+        local balances = {}
+        exports("deposit", function(player, amount)
+            balances[player] = (balances[player] or 0) + amount
+            SendChatMessage(player, "bank: +" .. amount)
+            return balances[player]
+        end)
+        "#,
+    );
+    write(
+        dir.path(),
+        "resources/shop/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/shop/s.lua",
+        r#"
+        RegisterCommand("sell", function(src)
+            local ok, total = pcall(function() return exports.bank:deposit(src, 25) end)
+            SendChatMessage(src, ("shop: " .. tostring(ok) .. " " .. tostring(total)):gsub("%c", " "):sub(1, 200))
+        end)
+        "#,
+    );
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["bank".into(), "shop".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    for total in ["shop: true 25", "shop: true 50"] {
+        a.send(&ClientMsg::Command {
+            line: "sell".into(),
+        })
+        .await
+        .unwrap();
+        // Both lines, the callee's (queued during the call) and the caller's.
+        let mut lines = Vec::new();
+        while lines.len() < 2 {
+            if let ServerMsg::Chat { text, .. } =
+                wait_for(&mut a, |m| matches!(m, ServerMsg::Chat { .. })).await
+            {
+                lines.push(text);
+            }
+        }
+        lines.sort();
+        assert_eq!(lines, ["bank: +25", total]);
+    }
+    h.inbound
+        .send(Inbound::Console("stop bank".into()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.send(&ClientMsg::Command {
+        line: "sell".into(),
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Chat { text, .. } = wait_for(
+        &mut a,
+        |m| matches!(m, ServerMsg::Chat { text, .. } if text.starts_with("shop: false")),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert!(
+        text.contains("no export deposit in resource bank"),
+        "{text}"
+    );
+}

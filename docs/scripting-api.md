@@ -30,7 +30,7 @@ again whenever the resource restarts. A full example is in
 ## Contents
 
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
-- [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags
+- [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports
 - [Server functions](#server-functions)
 - [Client functions](#client-functions): loading screen, controls
 - [Events](#events)
@@ -153,6 +153,33 @@ at the top of a file. Change handlers may change bags again, up to 256
 rounds in a row.
 
 (A key named `set` can't be read with `bag.set`, because that's the method.)
+
+### Exports
+
+Resources share functions with `exports`, as in FiveM. Each resource runs
+in its own Lua state, so arguments and results are copied as
+[values](#values): tables, strings, numbers and booleans, not functions.
+Server resources call server exports, and client resources call client exports.
+
+```lua
+-- resource "bank" (server)
+exports("deposit", function(player, amount)
+    -- ...
+    return newBalance
+end)
+
+-- any other server resource
+local balance = exports.bank:deposit(source, 25)
+```
+
+| Form | Notes |
+|---|---|
+| `exports(name, fn)` | Makes `fn` callable from other resources as `name`; again with the same name replaces it |
+| `exports.res:name(...)`, `exports["res"].name(...)` | Calls it and returns its results. An error in it, a missing resource or a missing export raises a Lua error in the caller (catch it with `pcall`) |
+
+The called function runs with its own resource's time limit. Exports
+that call each other can nest up to 16 deep. A resource's exports go away
+when it stops.
 
 ## Server functions
 
