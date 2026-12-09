@@ -186,6 +186,10 @@ the players that can see it.
   that client.
 - **Routing buckets.** Players and entities only see others in the same
   bucket (0 by default).
+- **Players.** A player gets the positions of the players in its bucket
+  within `stream_radius` (`server.toml`, 400 m by default; the nearest
+  128). `playerEnteredScope` and
+  `playerLeftScope` tell server scripts when that set changes.
 
 | Function | Notes |
 |---|---|
@@ -344,6 +348,7 @@ Built-in server events:
 | `chatMessage(name, text)` | |
 | `onResourceStart(name)`, `onResourceStop(name)` | |
 | `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
+| `playerEnteredScope(data)`, `playerLeftScope(data)` | `data.player` came into (or left) the scope of `data["for"]` (see [Entities and routing buckets](#entities-and-routing-buckets)); both are ids as strings, as in FiveM. A player who disconnects leaves no `playerLeftScope`; `playerDropped` covers it |
 
 Built-in client events:
 
