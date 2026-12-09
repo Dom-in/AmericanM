@@ -76,6 +76,8 @@ pub enum Action {
         player: PlayerId,
         reason: String,
     },
+    /// `ExecuteCommand`: a line for the server console.
+    Command(String),
     /// What a `playerConnecting` handler decided for a joining player.
     Connecting {
         player: PlayerId,
@@ -388,11 +390,68 @@ impl LuaResource {
                     .map_or(0, |p| p.ping.load(std::sync::atomic::Ordering::Relaxed)))
             })?,
         )?;
+        // Each player has one identifier, their `key:` principal. FiveM's
+        // indexed form and its by-type lookup both work.
         let s = self.shared.clone();
         g.set(
             "GetPlayerIdentifier",
-            lua.create_function(move |_, id: PlayerId| Ok(s.player(id).map(|p| p.principal)))?,
+            lua.create_function(move |_, (id, i): (PlayerId, Option<i64>)| {
+                Ok(s.player(id)
+                    .filter(|_| i.unwrap_or(0) == 0)
+                    .map(|p| p.principal))
+            })?,
         )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetNumPlayerIdentifiers",
+            lua.create_function(move |_, id: PlayerId| Ok(usize::from(s.player(id).is_some())))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerIdentifiers",
+            lua.create_function(move |_, id: PlayerId| {
+                Ok(s.player(id)
+                    .map(|p| p.principal)
+                    .into_iter()
+                    .collect::<Vec<_>>())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerIdentifierByType",
+            lua.create_function(move |_, (id, kind): (PlayerId, String)| {
+                let prefix = format!("{}:", kind.trim_end_matches(':'));
+                Ok(s.player(id)
+                    .map(|p| p.principal)
+                    .filter(|p| p.starts_with(&prefix)))
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "ExecuteCommand",
+            lua.create_function(move |_, line: String| {
+                s.push(Action::Command(line));
+                Ok(())
+            })?,
+        )?;
+        // Run as console lines after the current call, like FiveM's (which
+        // also start a resource's dependencies first).
+        for (f, cmd) in [("StartResource", "ensure"), ("StopResource", "stop")] {
+            let s = self.shared.clone();
+            g.set(
+                f,
+                lua.create_function(move |_, name: String| {
+                    let ok = !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+                    if ok {
+                        s.push(Action::Command(format!("{cmd} {name}")));
+                    }
+                    Ok(ok)
+                })?,
+            )?;
+        }
         // Experimental: the position the player's client last reported. The
         // in-game client cannot read the game's position yet, so for real
         // players this is nil until that exists.
@@ -799,6 +858,10 @@ pub trait ResourceHost: Send + Sync {
     fn started(&self, name: &str) -> Option<bool>;
     /// The values of a resource's metadata key (empty when absent).
     fn metadata(&self, name: &str, key: &str) -> Vec<String>;
+    /// A file of a resource (`LoadResourceFile`), if it can be read.
+    fn read_file(&self, _name: &str, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 impl LuaResource {
@@ -861,6 +924,15 @@ pub fn install_resource_api(lua: &Lua, host: Arc<dyn ResourceHost>) -> mlua::Res
         "GetNumResourceMetadata",
         lua.create_function(move |_, (name, key): (String, String)| {
             Ok(h.metadata(&name, &key).len())
+        })?,
+    )?;
+    let h = host.clone();
+    g.set(
+        "LoadResourceFile",
+        lua.create_function(move |lua, (name, path): (String, String)| {
+            h.read_file(&name, &path)
+                .map(|b| lua.create_string(b))
+                .transpose()
         })?,
     )?;
     let h = host;
@@ -1285,6 +1357,60 @@ mod tests {
                 _ => vec![],
             }
         }
+        fn read_file(&self, name: &str, path: &str) -> Option<Vec<u8>> {
+            (name == "map" && path == "a.txt").then(|| b"one two".to_vec())
+        }
+    }
+
+    #[test]
+    fn identifiers_commands_and_resource_files() {
+        let r = LuaResource::new("admin").unwrap();
+        r.install_resources(Arc::new(TwoResources)).unwrap();
+        r.set_world(Arc::new(World {
+            players: vec![PlayerView {
+                id: 3,
+                name: "Jason".into(),
+                principal: "key:ab".into(),
+                position: None,
+                ping: Default::default(),
+            }],
+            connecting: vec![],
+        }));
+        let acts = r
+            .exec(
+                "s.lua",
+                r#"print(GetNumPlayerIdentifiers(3), GetPlayerIdentifier(3), GetPlayerIdentifier(3, 0), GetPlayerIdentifier(3, 1))
+                print(#GetPlayerIdentifiers(3), GetPlayerIdentifiers(3)[1], #GetPlayerIdentifiers(9), GetNumPlayerIdentifiers(9))
+                print(GetPlayerIdentifierByType(3, "key"), GetPlayerIdentifierByType(3, "license"))
+                local f = LoadResourceFile("map", "a.txt")
+                print(#f, f:sub(5), LoadResourceFile("map", "b.txt"))
+                ExecuteCommand("say hi")
+                print(StartResource("spawn"), StopResource("bad name"))"#,
+            )
+            .unwrap();
+        assert_eq!(
+            acts,
+            [
+                "1	key:ab	key:ab	nil",
+                "1	key:ab	0	0",
+                "key:ab	nil",
+                "7	two	nil",
+            ]
+            .map(|t| Action::Log {
+                resource: "admin".into(),
+                text: t.into()
+            })
+            .into_iter()
+            .chain([
+                Action::Command("say hi".into()),
+                Action::Command("ensure spawn".into()),
+                Action::Log {
+                    resource: "admin".into(),
+                    text: "true	false".into()
+                },
+            ])
+            .collect::<Vec<_>>()
+        );
     }
 
     #[test]

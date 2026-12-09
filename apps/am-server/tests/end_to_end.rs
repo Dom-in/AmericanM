@@ -854,6 +854,69 @@ async fn resources_call_each_others_exports() {
     );
 }
 
+/// `ExecuteCommand`, `StartResource`, `LoadResourceFile` and identifiers.
+#[tokio::test]
+async fn scripts_run_console_lines_and_read_their_files() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/admin/resource.toml",
+        "[server]
+scripts=[\"s.lua\"]
+",
+    );
+    write(dir.path(), "resources/admin/motd.txt", "welcome");
+    write(
+        dir.path(),
+        "resources/admin/s.lua",
+        r#"
+        RegisterCommand("op", function(src)
+            SendChatMessage(src, LoadResourceFile(GetCurrentResourceName(), "motd.txt") .. " "
+                .. tostring(LoadResourceFile("admin", "../admin/s.lua")))
+            StartResource("extra")
+            ExecuteCommand("set motd hello")
+            ExecuteCommand("again")
+        end)
+        local n = 0
+        RegisterCommand("again", function() n = n + 1 ExecuteCommand("again") end)
+        RegisterCommand("check", function(src)
+            SendChatMessage(src, GetResourceState("extra") .. " " .. GetConvar("motd", "-") .. " "
+                .. tostring(n) .. " " .. tostring(GetPlayerIdentifierByType(src, "key") == GetPlayerIdentifier(src, 0)))
+        end)
+        "#,
+    );
+    write(
+        dir.path(),
+        "resources/extra/resource.toml",
+        "[server]
+scripts=[\"s.lua\"]
+",
+    );
+    write(dir.path(), "resources/extra/s.lua", "");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["admin".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    for (line, want) in [("op", "welcome nil"), ("check", "started hello 8 true")] {
+        a.send(&ClientMsg::Command { line: line.into() })
+            .await
+            .unwrap();
+        let ServerMsg::Chat { text, .. } =
+            wait_for(&mut a, |m| matches!(m, ServerMsg::Chat { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(text, want);
+    }
+}
+
 /// FiveM's `playerConnecting`: refuse with `setKickReason` + `CancelEvent`,
 /// hold with deferrals (the waiting player hears `update`s), let in or
 /// refuse with `done`.

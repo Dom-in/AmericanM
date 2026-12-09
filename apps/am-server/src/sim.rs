@@ -120,6 +120,8 @@ pub struct Sim {
     entity_ids: BTreeSet<am_protocol::EntityId>,
     /// The resources as scripts see them (GetResourceState, metadata).
     resource_index: ResourceIndex,
+    /// How deep `ExecuteCommand` lines run inside each other.
+    command_depth: u32,
     /// The server resources' `exports`.
     exports: am_script_lua::exports::SharedExports,
 }
@@ -133,6 +135,7 @@ struct ResourceIndex(Arc<std::sync::RwLock<IndexData>>);
 struct IndexData {
     metadata: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     started: BTreeSet<String>,
+    resources: BTreeMap<String, Resource>,
 }
 
 impl ResourceIndex {
@@ -150,6 +153,7 @@ impl ResourceIndex {
                 (name.clone(), meta)
             })
             .collect();
+        d.resources = available.clone();
     }
 
     fn set_started(&self, name: &str, started: bool) {
@@ -178,6 +182,11 @@ impl am_script_lua::ResourceHost for ResourceIndex {
             .and_then(|m| m.get(key))
             .cloned()
             .unwrap_or_default()
+    }
+    fn read_file(&self, name: &str, path: &str) -> Option<Vec<u8>> {
+        // Clone out so a slow disk read does not hold the lock.
+        let r = self.0.read().unwrap().resources.get(name).cloned()?;
+        r.read_file(path)
     }
 }
 
@@ -277,6 +286,7 @@ impl Sim {
             hub: SharedHub::default(),
             entity_ids: BTreeSet::new(),
             resource_index: ResourceIndex::default(),
+            command_depth: 0,
             exports: Default::default(),
         })
     }
@@ -1141,6 +1151,17 @@ impl Sim {
                 }
                 Action::Drop { player, reason } => {
                     self.kick(player, &reason);
+                }
+                Action::Command(line) => {
+                    // A command that runs `ExecuteCommand` of itself would
+                    // never end.
+                    if self.command_depth >= 8 {
+                        warn!("ExecuteCommand nested too deep; dropped {line:?}");
+                    } else {
+                        self.command_depth += 1;
+                        self.console(&line);
+                        self.command_depth -= 1;
+                    }
                 }
                 Action::Connecting { player, op } => {
                     self.connecting_op(player, op);

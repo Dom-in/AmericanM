@@ -155,7 +155,29 @@ fn safe_rel(p: &str) -> bool {
     !p.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// The largest file [`Resource::read_file`] reads.
+pub const READ_FILE_MAX: u64 = 16 << 20;
+
 impl Resource {
+    /// A file of the resource (FiveM's `LoadResourceFile`): a relative path
+    /// that stays inside its folder, links included; `None` otherwise, or
+    /// when it is missing or larger than [`READ_FILE_MAX`].
+    pub fn read_file(&self, rel: &str) -> Option<Vec<u8>> {
+        if !safe_rel(rel) {
+            return None;
+        }
+        let root = self.dir.canonicalize().ok()?;
+        let path = self.dir.join(rel).canonicalize().ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > READ_FILE_MAX {
+            return None;
+        }
+        std::fs::read(path).ok()
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         let name = dir
             .file_name()
@@ -412,6 +434,37 @@ mod tests {
         let paths: Vec<_> = cv.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["sh.lua", "c.lua", "ui/i.html"]);
         assert_eq!(cv.files[0].blake3, *blake3::hash(b"-- sh.lua").as_bytes());
+    }
+
+    #[test]
+    fn read_file_stays_inside_the_resource() {
+        let t = tempfile::tempdir().unwrap();
+        res(
+            t.path(),
+            "data",
+            "[server]
+scripts=[\"s.lua\"]
+",
+            &["s.lua", "cfg/a.json"],
+        );
+        std::fs::write(t.path().join("secret.txt"), "no").unwrap();
+        let (all, errs) = scan(t.path());
+        assert!(errs.is_empty(), "{errs:?}");
+        let r = &all["data"];
+        assert_eq!(
+            r.read_file("cfg/a.json").as_deref(),
+            Some(&b"-- cfg/a.json"[..])
+        );
+        for bad in [
+            "../secret.txt",
+            "/etc/passwd",
+            "cfg",
+            "missing.txt",
+            "",
+            "cfg/../../secret.txt",
+        ] {
+            assert_eq!(r.read_file(bad), None, "{bad}");
+        }
     }
 
     #[test]

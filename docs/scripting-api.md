@@ -209,11 +209,16 @@ Nesting in JSON is limited to 32 levels.
 | `GetPlayers()` | Ids of connected players |
 | `GetPlayerName(id)` | |
 | `GetPlayerPing(id)` | Round-trip time to the player in ms (updated every second), or 0 for no such player |
-| `GetPlayerIdentifier(id)` | `key:<16 hex>`, the same for a player across sessions |
+| `GetPlayerIdentifier(id, i?)` | `key:<16 hex>`, the same for a player across sessions. A player has one identifier, so `i` (from 0) above 0 gives nil |
+| `GetPlayerIdentifiers(id)`, `GetNumPlayerIdentifiers(id)` | The list `{ "key:…" }` and its length (empty and 0 for no such player) |
+| `GetPlayerIdentifierByType(id, type)` | The identifier starting `type:`; only `"key"` exists, so FiveM's `"license"` or `"steam"` give nil |
+| `ExecuteCommand(line)` | Runs a server console line (`ensure`, `set`, `say`, a resource command, …) after the current call. Lines running lines inside each other stop 8 deep |
+| `StartResource(name)`, `StopResource(name)` | `ensure name` and `stop name` as console lines after the current call; false for a name that cannot be one |
 | `GetPlayerPosition(id)` | x, y, z the player's game last reported, or nils |
 | `GetNumResources()`, `GetResourceByFindIndex(i)` | Every resource the server knows (`i` from 0) |
 | `GetResourceState(name)` | `"started"`, `"stopped"` or `"missing"` |
 | `GetNumResourceMetadata(name, key)`, `GetResourceMetadata(name, key, i)` | A resource's `[metadata]` values (`i` from 0), as FiveM's map resources use them |
+| `LoadResourceFile(name, path)` | A file of a resource as a string, or nil. The path is relative and cannot leave the resource's folder; files over 16 MiB give nil |
 
 ### Entities and routing buckets
 
@@ -282,6 +287,8 @@ after the call.
 | `GetParentResourceName()` | This resource's name; pages have the same function |
 | `RegisterKeyMapping(command, description, "keyboard", key)` | The key (a `keybinds.txt` name: `T`, `F5`, `Num4`, `Enter`, `Home`, `PageUp`, …) runs the console command while the game has the keyboard (not while a page, the menu or the console has it). A `+name` command also runs `-name` when the key comes up. Other mappers than `"keyboard"` are ignored; the keys go when the resource stops |
 | `ExecuteCommand(line)` | Runs a console line as if typed in F8: a client resource's command, or else the server's |
+| `LoadResourceFile(name, path)` | One of a running resource's client files (a `files` or `scripts` entry the server sent), or nil |
+| `GetResourceState(name)`, `GetNumResources()`, `GetResourceByFindIndex(i)` | The running client resources: `"started"`, otherwise `"missing"`. Clients see no `[metadata]` |
 | `SendLoadingScreenMessage(json)` | A JSON string or a table for the loading page (see [Loading screen](#loading-screen)); dropped once that page has closed |
 | `ShutdownLoadingScreenNui()`, `ShutdownLoadingScreen()` | Lets a page with `loadscreen_manual_shutdown` close |
 | `TriggerServerEvent(name, ...)` | Delivered only if a server resource called `RegisterNetEvent(name)` |
