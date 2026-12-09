@@ -198,6 +198,8 @@ fn tick() {
     let session = read_u32(SESSION_STATE);
     // SAFETY: this build, on the main thread.
     unsafe { crate::language::tick(IMAGE.load(Ordering::Acquire), session, settled()) };
+    // SAFETY: as above.
+    unsafe { crate::minimap::tick(IMAGE.load(Ordering::Acquire), session, settled()) };
     if session == 3 {
         WAITING.store(true, Ordering::Relaxed);
     }
@@ -550,6 +552,7 @@ pub fn install(image: usize) -> Result<(), String> {
     check_sites(image)?;
     IMAGE.store(image, Ordering::Release);
     crate::language::init();
+    crate::minimap::init();
     let redirect = |site: usize, expected: usize, ours: usize, what: &str| {
         // SAFETY: sites of this build's code, checked by `redirect_call`;
         // the title has not reached them yet.
