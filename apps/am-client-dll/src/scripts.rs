@@ -191,6 +191,16 @@ impl Host {
         fx
     }
 
+    /// A console line for the client resource that registered its command
+    /// (the first started); `None` when none did (it is the server's).
+    pub fn command(&mut self, line: &str) -> Option<Vec<Effect>> {
+        let mut words = line.split_whitespace();
+        let name = words.next()?;
+        let args: Vec<String> = words.map(str::to_owned).collect();
+        let (res, s) = self.running.iter_mut().find(|(_, s)| s.has_command(name))?;
+        Some(map(res, s.command(name, &args, line)).collect())
+    }
+
     /// An event from a client script (`TriggerEvent`), for every resource.
     pub fn local_event(&mut self, name: &str, args: &[Value]) -> Vec<Effect> {
         let mut fx = Vec::new();
@@ -365,6 +375,30 @@ mod tests {
             ui_page: Some("ui/index.html".into()),
             loadscreen: None,
         }
+    }
+
+    #[test]
+    fn console_lines_run_client_commands_or_are_left_for_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::new(dir.path().into());
+        host.start(&ClientResource {
+            name: "tools".into(),
+            version: "1".into(),
+            files: vec![put(
+                dir.path(),
+                "client.lua",
+                r#"RegisterCommand("where", function(_, args) print("here", args[1]) end)"#,
+            )],
+            scripts: vec!["client.lua".into()],
+            ui_page: None,
+            loadscreen: None,
+        });
+        assert_eq!(
+            host.command("WHERE now"),
+            Some(vec![Effect::Log("[tools] here\tnow".into())])
+        );
+        assert_eq!(host.command("kick 3"), None);
+        assert_eq!(host.command("   "), None);
     }
 
     #[test]

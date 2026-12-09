@@ -226,6 +226,7 @@ after the call.
 | `SendNUIMessage(table)` | To the resource's `ui_page` as JSON; the page gets it as a `message` event (`event.data`) |
 | `TriggerServerEvent(name, ...)` | Delivered only if a server resource called `RegisterNetEvent(name)` |
 | `TriggerEvent(name, ...)` | To every client resource's `AddEventHandler(name, …)` on this client, on the next tick |
+| `RegisterCommand(name, fn(source, args, raw))` | A command for the F8 console (`source` is 0). A line runs the first started resource's command of that name; lines no client resource handles go to the server |
 | `RegisterNetEvent(name, fn?)` | Lets the server's `TriggerClientEvent(name, …)` reach this script |
 | `AddEventHandler(name, fn(...))` | |
 | `SetControlEnabled(name, enabled)` | Turns a control (see [Controls](#controls)) off or back on. Off, its keys do nothing and its pad button is held back too; it comes back on when the resource stops |
