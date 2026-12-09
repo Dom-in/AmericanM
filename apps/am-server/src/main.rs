@@ -1,4 +1,4 @@
-//! `americanm-server [--dir <folder>] [--init]`
+//! `americanm-server [--dir <folder>] [--init | --new-resource <name> [--lang lua|js] [--ui]]`
 //!
 //! Reads `<folder>\server.toml`, starts, and reads console commands from
 //! standard input (`help` lists them).
@@ -18,6 +18,15 @@ struct Args {
     /// Write an example server.toml and `hello` resource, then exit.
     #[arg(long)]
     init: bool,
+    /// Make a resource to start from in the resources folder, then exit.
+    #[arg(long, value_name = "NAME")]
+    new_resource: Option<String>,
+    /// Language of `--new-resource`: lua or js.
+    #[arg(long, default_value = "lua", requires = "new_resource")]
+    lang: am_server::template::Lang,
+    /// Give `--new-resource` a page over the game (HTML).
+    #[arg(long, requires = "new_resource")]
+    ui: bool,
 }
 
 const HELLO_MANIFEST: &str = "version = \"1.0.0\"\ndescription = \"The first resource\"\n\n[server]\nscripts = [\"server.lua\"]\n";
@@ -47,6 +56,19 @@ fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let cfg_path = args.dir.join("server.toml");
+    if let Some(name) = &args.new_resource {
+        let resources = match ServerConfig::load(&cfg_path) {
+            Ok(c) => args.dir.join(c.resources_dir),
+            Err(_) => args.dir.join("resources"),
+        };
+        for p in am_server::template::create(&resources, name, args.lang, args.ui)? {
+            println!("wrote {}", p.display());
+        }
+        println!(
+            "Add \"{name}\" to `ensure` in server.toml, or type `ensure {name}` in the console."
+        );
+        return Ok(());
+    }
     am_shared::crash::install_panic_hook("AmericanM server", args.dir.join("logs"));
     if args.init {
         anyhow::ensure!(!cfg_path.exists(), "{} already exists", cfg_path.display());
