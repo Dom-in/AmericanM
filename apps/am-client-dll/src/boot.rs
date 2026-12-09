@@ -196,6 +196,8 @@ extern "C" fn no_flow() -> u64 {
 fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
     let session = read_u32(SESSION_STATE);
+    // SAFETY: this build, on the main thread.
+    unsafe { crate::language::tick(IMAGE.load(Ordering::Acquire), session) };
     if session == 3 {
         WAITING.store(true, Ordering::Relaxed);
     }
@@ -521,6 +523,7 @@ pub fn states() -> (u32, u32) {
 pub fn install(image: usize) -> Result<(), String> {
     check_sites(image)?;
     IMAGE.store(image, Ordering::Release);
+    crate::language::init();
     let redirect = |site: usize, expected: usize, ours: usize, what: &str| {
         // SAFETY: sites of this build's code, checked by `redirect_call`;
         // the title has not reached them yet.

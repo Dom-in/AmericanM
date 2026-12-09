@@ -42,6 +42,7 @@ americanm config custom-larp D:\larp-amd-main\target\release\larp.exe   # or use
 americanm config name YourName
 americanm launch --connect 127.0.0.1:30120 --dry-run   # what would run
 americanm launch --connect 127.0.0.1:30120             # start (sandbox data folder)
+americanm launch --language en                    # game language (saved; also `americanm config language en|system --clear`)
 
 americanm-server --dir .\myserver --init          # example server.toml and `hello` resource
 americanm-server --dir .\myserver                 # console: help, status, players, kick, ban, restart <res>, perf, quit
@@ -57,6 +58,12 @@ only starts loading once you connect, under the server's loading screen
 and the built-in loading screen show a random picture from the `backgrounds`
 folder in the AmericanM data folder (`.jpg`, `.png`, `.webp`; your own
 screenshots — nothing ships there).
+
+The game's text language is the game's own language setting, which by
+default follows Windows' regional format (Region settings), not larp's
+`LARP_LANGUAGE` (that one is larp's menu and overlay only). `--language`
+sets the game's setting for AmericanM sessions; see
+[docs/language-and-profile.md](docs/language-and-profile.md).
 
 The pause map is fully open from the start: no fog over unexplored areas and
 no story chapter border (`AMERICANM_MAP_AS_GAME=1` keeps the game's own map).

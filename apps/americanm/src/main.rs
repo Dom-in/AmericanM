@@ -57,6 +57,11 @@ enum Cmd {
         /// (Ctrl+Shift+F1..F5 in game; see docs/m1-probe.md).
         #[arg(long, conflicts_with = "single_player")]
         probe: bool,
+        /// The game's language (a code such as en, de, pl, or `system`),
+        /// put into the game's own language setting. Saved in the
+        /// launcher's configuration for the next launches.
+        #[arg(long, conflicts_with = "single_player")]
+        language: Option<String>,
     },
     /// Server browser: favourites, recent servers, queries.
     Servers {
@@ -110,6 +115,14 @@ enum ConfigCmd {
     },
     Name {
         name: String,
+    },
+    /// The game's language in AmericanM sessions: a code (en, de, fr, pl,
+    /// ...), `system` to follow Windows' regional format, or `--clear` to
+    /// leave the game's own setting alone.
+    Language {
+        language: Option<String>,
+        #[arg(long)]
+        clear: bool,
     },
     /// Use a larp.exe you built or unpacked yourself (`--clear` to stop).
     CustomLarp {
@@ -221,7 +234,8 @@ fn main() -> Result<()> {
             dry_run,
             single_player,
             probe,
-        } => launch(&mut ctx, connect, dry_run, single_player, probe),
+            language,
+        } => launch(&mut ctx, connect, dry_run, single_player, probe, language),
         Cmd::Servers { what } => servers(&mut ctx, what),
         Cmd::Connect { address } => connect(&mut ctx, &address),
         Cmd::Rcon { .. } => unreachable!("handled above"),
@@ -364,6 +378,15 @@ fn config(ctx: &mut Ctx, what: ConfigCmd) -> Result<()> {
             am_protocol::valid_name(&name)?;
             ctx.cfg.player_name = Some(name);
         }
+        ConfigCmd::Language { language, clear } => {
+            ctx.cfg.language = if clear {
+                None
+            } else {
+                Some(parse_language(
+                    &language.context("give a language code, `system`, or --clear")?,
+                )?)
+            };
+        }
         ConfigCmd::CustomLarp { path, clear } => {
             if clear {
                 ctx.cfg.custom_layer_exe = None;
@@ -381,12 +404,13 @@ fn config(ctx: &mut Ctx, what: ConfigCmd) -> Result<()> {
 
 fn toml_show(cfg: &Config) -> String {
     format!(
-        "game_dir = {:?}\nlayer = {:?}\nupdate_channel = {:?}\nconsole = {:?}\nplayer_name = {:?}\ncustom_layer_exe = {:?}\nfavourites = {:?}\n",
+        "game_dir = {:?}\nlayer = {:?}\nupdate_channel = {:?}\nconsole = {:?}\nplayer_name = {:?}\nlanguage = {:?}\ncustom_layer_exe = {:?}\nfavourites = {:?}\n",
         cfg.game_dir,
         cfg.layer,
         cfg.update_channel,
         cfg.console,
         cfg.player_name,
+        cfg.language,
         cfg.custom_layer_exe,
         cfg.favourites
     )
@@ -500,7 +524,14 @@ fn launch(
     dry_run: bool,
     single_player: bool,
     probe: bool,
+    language: Option<String>,
 ) -> Result<()> {
+    if let Some(l) = language {
+        ctx.cfg.language = Some(parse_language(&l)?);
+        if !dry_run {
+            ctx.save()?;
+        }
+    }
     let game = ctx.game(None)?;
     let (_, rec) = gpu();
     let id = ctx.layer(None, rec.as_ref())?;
@@ -539,6 +570,9 @@ fn launch(
         session.push(("LARP_MNK".to_owned(), "1".to_owned()));
         session.push(("LARP_BINDINGS_ONLY".to_owned(), "1".to_owned()));
         session.push(("LARP_MNK_BINDINGS".to_owned(), keys.display().to_string()));
+        if let Some(l) = &ctx.cfg.language {
+            session.push((am_shared::language::ENV.to_owned(), l.clone()));
+        }
         if probe {
             session.push(("AMERICANM_PROBE".to_owned(), "1".to_owned()));
         }
@@ -616,6 +650,11 @@ fn launch(
     let status = child.wait()?;
     println!("game exited: {status}");
     Ok(())
+}
+
+fn parse_language(s: &str) -> Result<String> {
+    am_shared::language::normalise(s)
+        .with_context(|| format!("{s:?}: give a language code such as en, de, fr, pl, or `system`"))
 }
 
 fn resolve(addr: &str) -> Result<SocketAddr> {
