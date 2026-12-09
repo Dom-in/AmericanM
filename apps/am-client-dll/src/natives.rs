@@ -217,6 +217,9 @@ pub enum Arg {
     /// The player's position on an axis (0 x, 1 y, 2 z) plus an offset, as
     /// the bits of an f32.
     Pos(usize, f32),
+    /// The player's x and y plus offsets, packed into one slot (x low, y
+    /// high), as vector arguments come.
+    PosXY(f32, f32),
     /// A float, as its bits.
     Float(f32),
     /// A pointer to one of our zeroed 4 KiB buffers (`buf0`..`buf3`), for
@@ -235,7 +238,8 @@ pub fn buf_words(i: usize, n: usize) -> Vec<u64> {
 
 /// Parses `rva:arg,arg;rva:...`: hex RVA; arguments are hex (`0x..`),
 /// decimal integers, floats (`1.5f`), or `x`, `y`, `z` with an optional
-/// `+n`/`-n` (the player's position).
+/// `+n`/`-n` (the player's position), `xy+dx+dy` (x and y packed into one
+/// slot) or `buf0`..`buf3`. Hex wins over the float suffix: `0x2f` is hex.
 pub fn parse_calls(spec: &str) -> Vec<(usize, Vec<Arg>)> {
     spec.split(';')
         .filter_map(|c| {
@@ -247,6 +251,20 @@ pub fn parse_calls(spec: &str) -> Vec<(usize, Vec<Arg>)> {
                 .map(str::trim)
                 .filter(|a| !a.is_empty())
                 .map(|a| {
+                    if let Some(rest) = a.strip_prefix("xy") {
+                        // `xy`, `xy+dx`, `xy+dx+dy` (signed offsets).
+                        let mut offs = [0.0f32; 2];
+                        let nums: Vec<f32> = rest
+                            .replace('-', " -")
+                            .replace('+', " ")
+                            .split_whitespace()
+                            .filter_map(|n| n.parse().ok())
+                            .collect();
+                        for (o, n) in offs.iter_mut().zip(nums) {
+                            *o = n;
+                        }
+                        return Some(Arg::PosXY(offs[0], offs[1]));
+                    }
                     let axis = match a.as_bytes()[0] {
                         b'x' => Some(0),
                         b'y' => Some(1),
@@ -260,13 +278,13 @@ pub fn parse_calls(spec: &str) -> Vec<(usize, Vec<Arg>)> {
                     if let Some(i) = a.strip_prefix("buf").and_then(|d| d.parse::<usize>().ok()) {
                         return (i < 4).then_some(Arg::Buf(i));
                     }
+                    if let Some(h) = a.strip_prefix("0x") {
+                        return u64::from_str_radix(h, 16).ok().map(Arg::Raw);
+                    }
                     if let Some(f) = a.strip_suffix('f') {
                         return f.parse().ok().map(Arg::Float);
                     }
-                    match a.strip_prefix("0x") {
-                        Some(h) => u64::from_str_radix(h, 16).ok().map(Arg::Raw),
-                        None => a.parse::<i64>().ok().map(|v| Arg::Raw(v as u64)),
-                    }
+                    a.parse::<i64>().ok().map(|v| Arg::Raw(v as u64))
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some((rva, args))
@@ -281,6 +299,9 @@ pub fn slots(args: &[Arg], pos: [f32; 3]) -> Vec<u64> {
             Arg::Raw(v) => v,
             Arg::Pos(i, off) => u64::from((pos[i] + off).to_bits()),
             Arg::Float(f) => u64::from(f.to_bits()),
+            Arg::PosXY(dx, dy) => {
+                u64::from((pos[0] + dx).to_bits()) | u64::from((pos[1] + dy).to_bits()) << 32
+            }
             Arg::Buf(i) => BUFS.lock().map_or(0, |mut b| b[i].as_mut_ptr() as u64),
         })
         .collect()
@@ -409,6 +430,22 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_specs() {
+        let c = parse_calls("4a80260:0x8000002f,1.5f,xy+6-2,z+1,buf1,-3");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, 0x4a80260);
+        let s = slots(&c[0].1, [10.0, 20.0, 30.0]);
+        assert_eq!(s[0], 0x8000_002f);
+        assert_eq!(s[1], u64::from(1.5f32.to_bits()));
+        assert_eq!(
+            s[2],
+            u64::from(16.0f32.to_bits()) | u64::from(18.0f32.to_bits()) << 32
+        );
+        assert_eq!(s[3], u64::from(31.0f32.to_bits()));
+        assert_eq!(s[5], (-3i64) as u64);
+    }
 
     #[test]
     fn experiment_calls_parse_and_fill_the_position() {
