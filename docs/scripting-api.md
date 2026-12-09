@@ -221,6 +221,7 @@ Nesting in JSON is limited to 32 levels.
 | `GetResourceState(name)` | `"started"`, `"stopped"` or `"missing"` |
 | `GetNumResourceMetadata(name, key)`, `GetResourceMetadata(name, key, i)` | A resource's `[metadata]` values (`i` from 0), as FiveM's map resources use them |
 | `LoadResourceFile(name, path)` | A file of a resource as a string, or nil. The path is relative and cannot leave the resource's folder; files over 16 MiB give nil |
+| `PerformHttpRequest(url, cb, method?, data?, headers?)` | Calls a web service (http or https) off the server's thread; `cb(status, body, headers, errorData)` runs on a later tick. A 2xx or 3xx answer gives its body; others give nil and the body as `errorData`; no answer gives status 0 and the reason. Header names in `headers` are lowercase. Up to 32 requests in flight per resource, 30 s timeout, bodies up to 16 MiB |
 
 ### Entities and routing buckets
 
