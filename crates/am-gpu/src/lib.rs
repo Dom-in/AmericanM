@@ -116,7 +116,7 @@ pub fn recommend(adapters: &[AdapterInfo]) -> Option<Recommendation> {
         Vendor::Nvidia => Some(SuggestedLayer::Nvidia),
         Vendor::Intel => {
             notes.push(
-                "Intel graphics: larp-amd says it runs on Intel cards, but AmericanM has not tested it.".into(),
+                "Intel graphics: larp has only test builds for Intel Arc, and AmericanM has not tested Intel cards.".into(),
             );
             Some(SuggestedLayer::Amd)
         }

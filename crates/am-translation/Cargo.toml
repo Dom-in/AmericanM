@@ -1,6 +1,6 @@
 [package]
 name = "am-translation"
-description = "AmericanM: the shared interface to the AMD (larp-amd) and NVIDIA (larp) translation layers"
+description = "AmericanM: the shared interface to LarpCity's larp translation layer (AMD and NVIDIA builds)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

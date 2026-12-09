@@ -63,13 +63,15 @@ pub struct LayerSpec {
     pub asset: fn(&str) -> bool,
 }
 
+/// Both layers come from LarpCity's larp: one release holds a Windows
+/// package for each vendor (since v1.3.0).
 pub static AMD: LayerSpec = LayerSpec {
     id: LayerId::Amd,
-    name: "larp-amd (AMD)",
-    owner: "iceboerg00",
-    repo: "larp-amd",
+    name: "larp (AMD)",
+    owner: "larpcity",
+    repo: "larp",
     branch: "main",
-    asset: |n| n.starts_with("larp-amd-") && n.ends_with(".zip"),
+    asset: |n| n.ends_with("-windows-amd-FULL.zip"),
 };
 
 pub static NVIDIA: LayerSpec = LayerSpec {
@@ -90,6 +92,87 @@ impl LayerSpec {
         r.assets.iter().find(|a| (self.asset)(&a.name))
     }
 }
+
+/// LarpCity's larp controls file (`LARP_CONTROLS_INI`) with every key
+/// action unbound: the keys are the AmericanM client's.
+pub const UNBOUND_CONTROLS: &str = concat!(
+    "; Written by AmericanM at each launch: its client maps the keys, so larp
+",
+    "; binds none and keeps only the mouse camera.
+",
+    "profile = custom
+",
+    "keyboard_driving = 0
+",
+    "move_up = none
+",
+    "move_down = none
+",
+    "move_left = none
+",
+    "move_right = none
+",
+    "sprint = none
+",
+    "confirm = none
+",
+    "jump = none
+",
+    "reload = none
+",
+    "cancel = none
+",
+    "enter_vehicle = none
+",
+    "interact = none
+",
+    "weapon_wheel = none
+",
+    "cover = none
+",
+    "crouch = none
+",
+    "look_behind = none
+",
+    "focus = none
+",
+    "view = none
+",
+    "menu = none
+",
+    "pause = none
+",
+    "map = none
+",
+    "right_stick_mouse = none
+",
+    "handbrake = none
+",
+    "aim_key = none
+",
+    "shoot_key = none
+",
+    "dpad_up = none
+",
+    "dpad_down = none
+",
+    "dpad_left = none
+",
+    "dpad_right = none
+",
+    "horn = none
+",
+    "radio_wheel = none
+",
+    "headlights = none
+",
+    "walk = none
+",
+    "left_stick_drag = none
+",
+    "right_stick_drag = none
+",
+);
 
 /// Releases AmericanM has installed, launched into the world and played
 /// with its client loaded, by layer, tag and archive hash. The `Validated`
@@ -122,21 +205,12 @@ pub fn compatibility_notes(layer: LayerId, adapter: &AdapterInfo) -> Vec<String>
     match (layer, adapter.vendor()) {
         (LayerId::Amd, Vendor::Amd) | (LayerId::Nvidia, Vendor::Nvidia) => {}
         (LayerId::Amd, Vendor::Nvidia | Vendor::Intel) => out.push(
-            "larp-amd is built and tested for Radeon cards; its README says it runs on NVIDIA and Intel too.".into(),
+            "larp's AMD build is made for Radeon cards; on this card use its NVIDIA build.".into(),
         ),
         (LayerId::Nvidia, Vendor::Amd | Vendor::Intel) => out.push(
-            "larp (larpcity) publishes its builds as \"Windows NVIDIA\"; on other cards it is untested.".into(),
+            "larp's NVIDIA build is made for GeForce cards; on this card use its AMD build.".into(),
         ),
         (_, Vendor::Other(id)) => out.push(format!("Unknown GPU vendor {id:#06x}.")),
-    }
-    if layer == LayerId::Amd
-        && adapter.vendor() == Vendor::Amd
-        && adapter.device_id & 0xff00 == 0x7500
-    {
-        out.push(
-            "RX 9000 card: larp-amd skips one mesh program here by default (LARP_AMD_LEAVE_OUT) to avoid a device loss."
-                .into(),
-        );
     }
     if layer == LayerId::Nvidia && adapter.vendor() == Vendor::Nvidia {
         out.push("Set the NVIDIA shader heap once: `larp.exe nv-profile --mb 2048` (1024 on 8 GB cards), as Administrator.".into());
@@ -585,9 +659,33 @@ mod tests {
             "larp-v1.2.5-windows-FULL.zip"
         );
         assert!(AMD.pick_asset(&nv).is_none());
-        assert!(
-            AMD.pick_asset(&rel("amd-4.6", "d", false, "larp-amd-4.6.zip"))
-                .is_some()
+        // v1.3.0: one release, a package per vendor.
+        let mut both = rel(
+            "v1.3.0",
+            "2026-12-09",
+            false,
+            "larp-v1.3.0-amd-windows-amd-FULL.zip",
+        );
+        for n in [
+            "larp-v1.3.0-amd-windows-amd-UPDATE.zip",
+            "larp-v1.3.0-linux-linux-FULL.zip",
+            "larp-v1.3.0-windows-FULL.zip",
+            "larp-v1.3.0-windows-UPDATE.zip",
+        ] {
+            both.assets.push(Asset {
+                name: n.into(),
+                size: 1,
+                url: "u".into(),
+                digest: None,
+            });
+        }
+        assert_eq!(
+            AMD.pick_asset(&both).unwrap().name,
+            "larp-v1.3.0-amd-windows-amd-FULL.zip"
+        );
+        assert_eq!(
+            NVIDIA.pick_asset(&both).unwrap().name,
+            "larp-v1.3.0-windows-FULL.zip"
         );
     }
 
@@ -596,20 +694,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let m = Manager::new(Paths::at(tmp.path()));
         let list = [rel(
-            "amd-4.6",
+            "v1.3.0",
             "2026-12-07T19:55:07Z",
             false,
-            "larp-amd-4.6.zip",
+            "larp-v1.3.0-amd-windows-amd-FULL.zip",
         )];
         let s = m
             .update_status(LayerId::Amd, &list, UpdateChannel::Validated, false)
             .unwrap();
         assert!(s.offer.is_none());
-        assert_eq!(s.newest.unwrap().tag, "amd-4.6");
+        assert_eq!(s.newest.unwrap().tag, "v1.3.0");
         let s = m
             .update_status(LayerId::Amd, &list, UpdateChannel::Latest, false)
             .unwrap();
-        assert_eq!(s.offer.unwrap().tag, "amd-4.6");
+        assert_eq!(s.offer.unwrap().tag, "v1.3.0");
     }
 
     #[test]
@@ -697,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn rx_9000_and_cross_vendor_notes() {
+    fn cross_vendor_notes() {
         let card = |vendor_id, device_id| AdapterInfo {
             name: "x".into(),
             vendor_id,
@@ -711,10 +809,8 @@ mod tests {
                 shader_model: 0x66,
             }),
         };
-        assert_eq!(
-            compatibility_notes(LayerId::Amd, &card(0x1002, 0x7550)).len(),
-            1
-        );
+        // An RX 9000 card needs no note of its own any more.
+        assert!(compatibility_notes(LayerId::Amd, &card(0x1002, 0x7550)).is_empty());
         assert!(compatibility_notes(LayerId::Amd, &card(0x1002, 0x73bf)).is_empty());
         assert_eq!(
             compatibility_notes(LayerId::Nvidia, &card(0x1002, 0x73bf)).len(),

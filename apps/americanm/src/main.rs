@@ -588,10 +588,18 @@ fn launch(
         ));
         session.push(("AMERICANM_GAME_BUILD".to_owned(), game.exe_blake3.clone()));
         // The keys are the in-game client's (per situation, keybinds.txt);
-        // the layer keeps the mouse (camera and buttons) and binds no key:
-        // its bindings-only mode with an empty bindings file.
-        let keys = ctx.paths.root.join("run").join("layer-keys.ini");
+        // the layer keeps the mouse camera and binds no key: a controls file
+        // with every action unbound (LarpCity's larp), and for larp-amd
+        // builds its bindings-only mode with an empty bindings file.
         std::fs::create_dir_all(ctx.paths.root.join("run"))?;
+        let controls = ctx.paths.root.join("run").join("layer-controls.ini");
+        std::fs::write(&controls, am_translation::UNBOUND_CONTROLS)?;
+        session.push(("LARP_CONTROLS".to_owned(), "mnk".to_owned()));
+        session.push((
+            "LARP_CONTROLS_INI".to_owned(),
+            controls.display().to_string(),
+        ));
+        let keys = ctx.paths.root.join("run").join("layer-keys.ini");
         std::fs::write(&keys, "# Keys are AmericanM's: see keybinds.txt.\n")?;
         session.push(("LARP_MNK".to_owned(), "1".to_owned()));
         session.push(("LARP_BINDINGS_ONLY".to_owned(), "1".to_owned()));
