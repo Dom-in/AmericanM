@@ -8,15 +8,15 @@
 //! held add what they are bound to.
 //!
 //! Keys are bound per situation, so one key can mean different things on
-//! foot and driving, as on a PC: H sounds the horn only when driving, Ctrl
-//! crouches only on foot. The defaults follow the usual PC layout of
-//! open-world games; `keybinds.txt` in `AMERICANM_HOME` overrides them
+//! foot and driving, as on a PC: E sounds the horn only when driving, Ctrl
+//! crouches only on foot. The defaults follow GTA V's PC layout (see
+//! docs/controls.md); the game's phone is off until a script turns it on; `keybinds.txt` in `AMERICANM_HOME` overrides them
 //! (`action = KEY, KEY`; see [`ACTIONS`] for the names). The mouse stays
 //! with larp (it turns the camera directly); larp's own keys are switched
 //! off by the launcher so that the keys are ours alone.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
@@ -97,8 +97,6 @@ pub enum Out {
     Button(u32),
     /// Sets an axis (index into [`PadState::axes`]) to a value.
     Axis(usize, f32),
-    /// Taps A while held: this title sprints by tapping.
-    Tap(u32),
     /// Nothing on the pad: AmericanM reads the action itself (push-to-talk).
     Held,
 }
@@ -138,24 +136,21 @@ const K_NUM5: u8 = 0x65;
 const K_NUM6: u8 = 0x66;
 const K_NUM8: u8 = 0x68;
 
-/// Every action, with the default keys.
+/// Every action, with the default keys: GTA V's PC layout, on this game's
+/// pad buttons (checked in game: A jumps and climbs, X held sprints).
 pub const ACTIONS: &[Action] = &[
     // On foot.
     act("move_forward", FOOT, Out::Axis(LY, 1.0), b"W"),
     act("move_back", FOOT, Out::Axis(LY, -1.0), b"S"),
     act("move_left", FOOT, Out::Axis(LX, -1.0), b"A"),
     act("move_right", FOOT, Out::Axis(LX, 1.0), b"D"),
-    act("sprint", FOOT, Out::Tap(A), &[K_SHIFT]),
-    act("jump", FOOT, Out::Button(X), &[K_SPACE]),
+    act("sprint", FOOT, Out::Button(X), &[K_SHIFT]),
+    act("jump", FOOT, Out::Button(A), &[K_SPACE]),
     act("reload", FOOT, Out::Button(B), b"R"),
     act("cover", FOOT, Out::Button(RB), b"Q"),
     act("crouch", FOOT, Out::Button(LS), &[K_CTRL]),
-    act(
-        "look_behind",
-        FOOT | DRIVE | FLY | PASS,
-        Out::Button(RS),
-        b"C",
-    ),
+    act("interact", FOOT, Out::Button(RIGHT), b"E"),
+    act("look_behind", PLAYING, Out::Button(RS), b"C"),
     // Getting in and out.
     act("enter_vehicle", PLAYING, Out::Button(Y), b"F"),
     // Driving.
@@ -164,7 +159,9 @@ pub const ACTIONS: &[Action] = &[
     act("steer_left", DRIVE, Out::Axis(LX, -1.0), b"A"),
     act("steer_right", DRIVE, Out::Axis(LX, 1.0), b"D"),
     act("handbrake", DRIVE, Out::Button(RB), &[K_SPACE]),
-    act("horn", DRIVE, Out::Button(LS), b"H"),
+    act("horn", DRIVE, Out::Button(LS), b"E"),
+    act("lean_forward", DRIVE, Out::Axis(LY, 1.0), &[K_SHIFT]),
+    act("lean_back", DRIVE, Out::Axis(LY, -1.0), &[K_CTRL]),
     act("vehicle_aim", DRIVE, Out::Button(LB), &[]),
     // Flying.
     act("throttle_up", FLY, Out::Axis(RT, 1.0), b"W"),
@@ -182,9 +179,11 @@ pub const ACTIONS: &[Action] = &[
         Out::Button(LB),
         &[K_TAB],
     ),
-    act("interact", FOOT | DRIVE, Out::Button(RIGHT), b"E"),
+    // The game's phone: off unless a script turns it on (see `PHONE`).
     act("phone", PLAYING, Out::Button(UP), &[K_UP]),
-    act("dpad_down", PLAYING, Out::Button(DOWN), &[K_DOWN]),
+    act("phone_select", PLAYING, Out::Button(A), &[K_ENTER]),
+    act("phone_back", PLAYING, Out::Button(B), &[K_BACK]),
+    act("dpad_down", PLAYING, Out::Button(DOWN), &[K_DOWN, b'Z']),
     act("dpad_left", PLAYING, Out::Button(LEFT), &[K_LEFT]),
     act("dpad_right", PLAYING, Out::Button(RIGHT), &[K_RIGHT]),
     act("pause", PLAYING, Out::Button(MENU), &[K_ESC, b'P']),
@@ -202,6 +201,16 @@ pub const ACTIONS: &[Action] = &[
     act("menu_tab_right", MENUS, Out::Button(RB), b"E"),
     act("menu_option", MENUS, Out::Button(X), &[K_SPACE]),
 ];
+
+/// The game's phone, as its controls: off by default (a sandbox has the
+/// map and the players; a phone comes from scripts), on while a resource
+/// has turned it on (`SetGamePhoneEnabled`).
+pub const PHONE: &[&str] = &["phone", "phone_select", "phone_back"];
+
+/// Controls that are off until a script turns them on.
+pub fn off_by_default(action: &str) -> bool {
+    PHONE.contains(&action)
+}
 
 /// A key's virtual-key code from its name in `keybinds.txt`.
 pub fn key_code(name: &str) -> Option<u8> {
@@ -229,6 +238,8 @@ pub fn key_code(name: &str) -> Option<u8> {
         ("MOUSE1", 0x01),
         ("MOUSE2", 0x02),
         ("MOUSE3", 0x04),
+        ("MOUSE4", 0x05),
+        ("MOUSE5", 0x06),
     ];
     if let Some(&(_, k)) = named.iter().find(|(s, _)| *s == n) {
         return Some(k);
@@ -280,6 +291,12 @@ pub fn bindings(text: &str) -> (HashMap<&'static str, Vec<u8>>, Vec<String>) {
     (keys, problems)
 }
 
+/// Whether a `keybinds.txt` binds anything (a line that is not a comment).
+pub fn has_bindings(text: &str) -> bool {
+    text.lines()
+        .any(|l| !l.split('#').next().unwrap_or("").trim().is_empty())
+}
+
 /// A key's name for `keybinds.txt` (the reverse of [`key_code`]).
 pub fn key_name(vk: u8) -> String {
     let named = [
@@ -302,6 +319,11 @@ pub fn key_name(vk: u8) -> String {
         (0x24, "Home"),
         (0x2d, "Insert"),
         (0x2e, "Delete"),
+        (0x01, "Mouse1"),
+        (0x02, "Mouse2"),
+        (0x04, "Mouse3"),
+        (0x05, "Mouse4"),
+        (0x06, "Mouse5"),
     ];
     match named.iter().find(|(k, _)| *k == vk) {
         Some((_, n)) => (*n).to_owned(),
@@ -337,21 +359,29 @@ pub struct Frame {
 }
 
 /// One frame's keyboard contribution in `ctx`, `held(vk)` saying whether a
-/// key is down; `tap_on` alternates while a tap action is held.
+/// key is down.
 pub fn frame(
     ctx: Context,
     keys: &HashMap<&'static str, Vec<u8>>,
     disabled: &HashSet<String>,
     held: &dyn Fn(u8) -> bool,
-    tap_on: bool,
 ) -> Frame {
     let mut f = Frame::default();
-    for a in ACTIONS.iter().filter(|a| a.when & ctx.bit() != 0) {
+    let here = || ACTIONS.iter().filter(|a| a.when & ctx.bit() != 0);
+    // Buttons that something still on here presses.
+    let in_use = here()
+        .filter(|a| !disabled.contains(a.name))
+        .fold(0, |all, a| match a.out {
+            Out::Button(b) => all | b,
+            Out::Axis(..) | Out::Held => all,
+        });
+    for a in here() {
         if disabled.contains(a.name) {
             // Off for the pad too: a script turning the horn off means no
-            // horn from any device.
-            if let Out::Button(b) | Out::Tap(b) = a.out {
-                f.clear |= b;
+            // horn from any device. A button another control here still
+            // uses stays (the phone's select is the jump on foot).
+            if let Out::Button(b) = a.out {
+                f.clear |= b & !in_use;
             }
             continue;
         }
@@ -364,8 +394,7 @@ pub fn frame(
         f.pressed.push(a.name);
         match a.out {
             Out::Button(b) => f.add.buttons |= b,
-            Out::Tap(b) if tap_on => f.add.buttons |= b,
-            Out::Tap(_) | Out::Held => {}
+            Out::Held => {}
             Out::Axis(i, v) => {
                 // Two opposite keys cancel out, as on a stick.
                 f.add.axes[i] = (f.add.axes[i] + v).clamp(-1.0, 1.0);
@@ -432,10 +461,15 @@ static CONTEXT: AtomicU8 = AtomicU8::new(Context::OnFoot as u8);
 static GAME_HAS_KEYS: AtomicBool = AtomicBool::new(true);
 static KEYS: RwLock<Option<HashMap<&'static str, Vec<u8>>>> = RwLock::new(None);
 /// Actions turned off, by resource.
-static DISABLED: Mutex<Option<HashMap<String, HashSet<String>>>> = Mutex::new(None);
+static DISABLED: Mutex<Option<Said>> = Mutex::new(None);
 static DISABLED_ALL: RwLock<Option<HashSet<String>>> = RwLock::new(None);
+/// The controls off before any script said anything.
+static DEFAULT_OFF: std::sync::LazyLock<HashSet<String>> =
+    std::sync::LazyLock::new(|| controls_off(&HashMap::new()));
 static PRESSED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+/// The buttons of the last reading, after the keys (for the input trace).
+static LAST_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static IDLE: Mutex<IdleNudge> = Mutex::new(IdleNudge {
     last_input: 0,
@@ -450,6 +484,16 @@ pub fn installed() -> bool {
 /// Pad readings seen (for the log: the hook is live).
 pub fn readings() -> usize {
     CALLS.load(Ordering::Relaxed)
+}
+
+/// The situation the keys are read for now.
+pub fn context() -> Context {
+    Context::from_u8(CONTEXT.load(Ordering::Relaxed))
+}
+
+/// The pad buttons of the last reading, keys included.
+pub fn last_buttons() -> u32 {
+    LAST_BUTTONS.load(Ordering::Relaxed)
 }
 
 pub fn set_context(c: Context) {
@@ -497,6 +541,25 @@ pub fn load_bindings(text: &str) -> Vec<String> {
     problems
 }
 
+/// What each resource said about controls: on (`true`) or off.
+type Said = HashMap<String, HashMap<String, bool>>;
+
+/// The controls that are off: any resource turned it off, or it is off by
+/// default and no resource turned it on.
+pub fn controls_off(said: &Said) -> HashSet<String> {
+    ACTIONS
+        .iter()
+        .map(|a| a.name)
+        .filter(|&name| {
+            let votes = || said.values().filter_map(|m| m.get(name));
+            let any_off = votes().any(|&on| !on);
+            let any_on = votes().any(|&on| on);
+            any_off || (off_by_default(name) && !any_on)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Turns an action off (or back on) for `resource`. False for no such
 /// action.
 pub fn set_enabled(resource: &str, action: &str, enabled: bool) -> bool {
@@ -505,17 +568,25 @@ pub fn set_enabled(resource: &str, action: &str, enabled: bool) -> bool {
     }
     let mut g = DISABLED.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    let set = map.entry(resource.to_owned()).or_default();
-    if enabled {
-        set.remove(action);
+    let said = map.entry(resource.to_owned()).or_default();
+    if enabled && !off_by_default(action) {
+        // Back to normal: nothing to remember.
+        said.remove(action);
     } else {
-        set.insert(action.to_owned());
+        said.insert(action.to_owned(), enabled);
     }
     publish(map);
     true
 }
 
-/// A stopped resource's actions come back on.
+/// The game's phone on or off for `resource` (`SetGamePhoneEnabled`).
+pub fn set_phone_enabled(resource: &str, enabled: bool) {
+    for name in PHONE {
+        set_enabled(resource, name, enabled);
+    }
+}
+
+/// A stopped resource's controls go back to the defaults (the phone off).
 pub fn resource_stopped(resource: &str) {
     let mut g = DISABLED.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
@@ -524,16 +595,122 @@ pub fn resource_stopped(resource: &str) {
     }
 }
 
-fn publish(map: &HashMap<String, HashSet<String>>) {
-    let all = map.values().flatten().cloned().collect();
+fn publish(map: &Said) {
     if let Ok(mut g) = DISABLED_ALL.write() {
-        *g = Some(all);
+        *g = Some(controls_off(map));
     }
 }
 
 /// Actions held at the last pad reading.
 pub fn pressed() -> Vec<&'static str> {
     PRESSED.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+// --- Scripted input (AMERICANM_KEY_SCRIPT) ----------------------------------
+
+/// One step of a key script: at `at` seconds, hold a key or a pad button
+/// for `ms`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptStep {
+    pub at: f32,
+    pub what: Scripted,
+    pub ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scripted {
+    /// A key (virtual-key code), as if the player held it: it goes through
+    /// the bindings like a real key.
+    Key(u8),
+    /// A pad button, added to the reading as it is.
+    Pad(u32),
+}
+
+/// The pad buttons by name.
+const PAD_NAMES: [(&str, u32); 14] = [
+    ("A", A),
+    ("B", B),
+    ("X", X),
+    ("Y", Y),
+    ("MENU", MENU),
+    ("VIEW", VIEW),
+    ("UP", UP),
+    ("DOWN", DOWN),
+    ("LEFT", LEFT),
+    ("RIGHT", RIGHT),
+    ("LB", LB),
+    ("RB", RB),
+    ("LS", LS),
+    ("RS", RS),
+];
+
+/// Reads a key script: a step a line, `<seconds> key <KEY> [ms]` or
+/// `<seconds> pad <BUTTON> [ms]` (150 ms when left out), seconds counted
+/// from when the player is in the world; `#` starts a comment.
+pub fn parse_key_script(text: &str) -> Result<Vec<ScriptStep>, String> {
+    let mut steps = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |why: &str| format!("line {}: {why}", n + 1);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (at, kind, name, ms) = match words.as_slice() {
+            [at, kind, name] => (*at, *kind, *name, "150"),
+            [at, kind, name, ms] => (*at, *kind, *name, *ms),
+            _ => return Err(bad("not `<seconds> key|pad <name> [ms]`")),
+        };
+        let at: f32 = at
+            .trim_end_matches('s')
+            .parse()
+            .map_err(|_| bad("no time"))?;
+        let ms: u64 = ms.parse().map_err(|_| bad("no duration"))?;
+        let what = match kind {
+            "key" => Scripted::Key(key_code(name).ok_or_else(|| bad("no such key"))?),
+            "pad" => {
+                let up = name.to_ascii_uppercase();
+                let bit = PAD_NAMES
+                    .iter()
+                    .find(|(n, _)| *n == up)
+                    .ok_or_else(|| bad("no such pad button"))?
+                    .1;
+                Scripted::Pad(bit)
+            }
+            _ => return Err(bad("neither key nor pad")),
+        };
+        steps.push(ScriptStep { at, what, ms });
+    }
+    Ok(steps)
+}
+
+/// Scripted keys and buttons held now, each until its time.
+static SCRIPTED: Mutex<Vec<(Scripted, Instant)>> = Mutex::new(Vec::new());
+
+/// Holds a scripted key or button for `ms` from now.
+pub fn hold_scripted(what: Scripted, ms: u64) {
+    let until = Instant::now() + std::time::Duration::from_millis(ms);
+    if let Ok(mut s) = SCRIPTED.lock() {
+        s.push((what, until));
+    }
+}
+
+/// The scripted keys held now and the scripted pad buttons.
+fn scripted_now() -> (Vec<u8>, u32) {
+    let Ok(mut s) = SCRIPTED.lock() else {
+        return (Vec::new(), 0);
+    };
+    let now = Instant::now();
+    s.retain(|(_, until)| *until > now);
+    let mut keys = Vec::new();
+    let mut pad = 0;
+    for (what, _) in s.iter() {
+        match what {
+            Scripted::Key(k) => keys.push(*k),
+            Scripted::Pad(b) => pad |= b,
+        }
+    }
+    (keys, pad)
 }
 
 fn key_down(vk: u8) -> bool {
@@ -553,20 +730,26 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     }
     let ctx = Context::from_u8(CONTEXT.load(Ordering::Relaxed));
     let keys_on = GAME_HAS_KEYS.load(Ordering::Relaxed);
-    let tap_on = (STARTED.get_or_init(Instant::now).elapsed().as_millis() / 90).is_multiple_of(2);
-    let none = HashSet::new();
+    let defaults = std::sync::LazyLock::force(&DEFAULT_OFF);
     let disabled = DISABLED_ALL.read().ok();
-    let disabled = disabled.as_ref().and_then(|d| d.as_ref()).unwrap_or(&none);
+    let disabled = disabled
+        .as_ref()
+        .and_then(|d| d.as_ref())
+        .unwrap_or(defaults);
     let keys = KEYS.read().ok();
     let Some(keys) = keys.as_ref().and_then(|k| k.as_ref()) else {
         return ok;
     };
-    let no_keys = |_: u8| false;
-    let held: &dyn Fn(u8) -> bool = if keys_on { &key_down } else { &no_keys };
-    let f = frame(ctx, keys, disabled, held, tap_on);
+    let (sim_keys, sim_pad) = scripted_now();
+    let real_or_sim = |vk: u8| sim_keys.contains(&vk) || key_down(vk);
+    let sim_only = |vk: u8| sim_keys.contains(&vk);
+    let held: &dyn Fn(u8) -> bool = if keys_on { &real_or_sim } else { &sim_only };
+    let f = frame(ctx, keys, disabled, held);
     // SAFETY: the title's 28-byte state, just filled in.
     let state = unsafe { &mut *state };
     merge(state, &f);
+    state.buttons |= sim_pad;
+    LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
     let now = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
     if let Ok(mut idle) = IDLE.lock()
         && let Some(rx) = idle.step(state, now)
@@ -616,21 +799,30 @@ mod tests {
     }
 
     #[test]
-    fn h_is_the_horn_only_when_driving_and_ctrl_crouches_only_on_foot() {
+    fn e_is_the_horn_only_when_driving_and_ctrl_crouches_only_on_foot() {
         let (k, _) = bindings("");
         let none = HashSet::new();
-        let h = held_of(b"H");
-        assert_eq!(frame(Context::Driving, &k, &none, &h, true).add.buttons, LS);
-        assert_eq!(frame(Context::OnFoot, &k, &none, &h, true).add.buttons, 0);
+        let e = held_of(b"E");
+        assert_eq!(frame(Context::Driving, &k, &none, &e).add.buttons, LS);
+        // On foot E is the context action (d-pad right).
+        assert_eq!(frame(Context::OnFoot, &k, &none, &e).add.buttons, RIGHT);
         let ctrl = held_of(&[K_CTRL]);
-        assert_eq!(
-            frame(Context::OnFoot, &k, &none, &ctrl, true).add.buttons,
-            LS
-        );
-        assert_eq!(
-            frame(Context::Driving, &k, &none, &ctrl, true).add.buttons,
-            0
-        );
+        assert_eq!(frame(Context::OnFoot, &k, &none, &ctrl).add.buttons, LS);
+        let car = frame(Context::Driving, &k, &none, &ctrl);
+        assert_eq!((car.add.buttons, car.add.axes[LY]), (0, -1.0), "lean back");
+    }
+
+    #[test]
+    fn space_jumps_and_shift_sprints_on_this_games_buttons() {
+        // Checked in game: A jumps (and climbs fences), X held sprints.
+        let (k, _) = bindings("");
+        let none = HashSet::new();
+        let foot = |keys: &'static [u8]| frame(Context::OnFoot, &k, &none, &held_of(keys));
+        assert_eq!(foot(&[K_SPACE]).add.buttons, A);
+        assert_eq!(foot(&[K_SHIFT]).add.buttons, X);
+        // Driving, Space is the handbrake.
+        let car = frame(Context::Driving, &k, &none, &held_of(&[K_SPACE]));
+        assert_eq!(car.add.buttons, RB);
     }
 
     #[test]
@@ -638,23 +830,20 @@ mod tests {
         let (k, _) = bindings("");
         let none = HashSet::new();
         let w = held_of(b"W");
-        let foot = frame(Context::OnFoot, &k, &none, &w, true);
+        let foot = frame(Context::OnFoot, &k, &none, &w);
         assert_eq!(foot.add.axes[LY], 1.0);
         assert_eq!(foot.pressed, vec!["move_forward"]);
-        let car = frame(Context::Driving, &k, &none, &w, true);
+        let car = frame(Context::Driving, &k, &none, &w);
         assert_eq!((car.add.axes[RT], car.add.axes[LY]), (1.0, 0.0));
         let ad = held_of(b"AD");
-        assert_eq!(
-            frame(Context::OnFoot, &k, &none, &ad, true).add.axes[LX],
-            0.0
-        );
+        assert_eq!(frame(Context::OnFoot, &k, &none, &ad).add.axes[LX], 0.0);
     }
 
     #[test]
     fn a_disabled_action_ignores_its_keys_and_clears_the_pad_button() {
         let (k, _) = bindings("");
         let off: HashSet<String> = ["horn".to_owned()].into();
-        let f = frame(Context::Driving, &k, &off, &held_of(b"H"), true);
+        let f = frame(Context::Driving, &k, &off, &held_of(b"E"));
         assert_eq!((f.add.buttons, f.clear), (0, LS));
         let mut pad = PadState {
             buttons: LS | A,
@@ -663,8 +852,42 @@ mod tests {
         merge(&mut pad, &f);
         assert_eq!(pad.buttons, A);
         // Not driving, the same button is the crouch and stays.
-        let f = frame(Context::OnFoot, &k, &off, &held_of(b""), true);
+        let f = frame(Context::OnFoot, &k, &off, &held_of(b""));
         assert_eq!(f.clear, 0);
+    }
+
+    #[test]
+    fn the_phone_is_off_by_default_for_keys_and_pads_but_not_in_menus() {
+        let (k, _) = bindings("");
+        let off = controls_off(&HashMap::new());
+        assert_eq!(off, PHONE.iter().map(|s| s.to_string()).collect());
+        let f = frame(Context::OnFoot, &k, &off, &held_of(&[K_UP, K_ENTER]));
+        // Up opens nothing and the pad's d-pad up is held back; Enter (the
+        // phone's select) presses nothing, but A stays: it is the jump.
+        assert_eq!((f.add.buttons, f.clear), (0, UP));
+        let menu = frame(Context::Menu, &k, &off, &held_of(&[K_UP]));
+        assert_eq!((menu.add.buttons, menu.clear), (UP, 0));
+    }
+
+    #[test]
+    fn a_resource_turns_the_phone_on_until_it_stops_and_off_wins() {
+        let mut said = Said::new();
+        said.entry("phone".into())
+            .or_default()
+            .extend(PHONE.iter().map(|n| (n.to_string(), true)));
+        assert!(controls_off(&said).is_empty());
+        let (k, _) = bindings("");
+        let f = frame(Context::OnFoot, &k, &controls_off(&said), &held_of(&[K_UP]));
+        assert_eq!((f.add.buttons, f.clear), (UP, 0));
+        // Another resource turning it off wins.
+        said.entry("strict".into())
+            .or_default()
+            .insert("phone".into(), false);
+        assert!(controls_off(&said).contains("phone"));
+        // The enabling resource gone: back off.
+        said.remove("strict");
+        said.remove("phone");
+        assert!(controls_off(&said).contains("phone"));
     }
 
     #[test]
@@ -703,15 +926,6 @@ mod tests {
     }
 
     #[test]
-    fn sprint_taps() {
-        let (k, _) = bindings("");
-        let none = HashSet::new();
-        let s = held_of(&[K_SHIFT]);
-        assert_eq!(frame(Context::OnFoot, &k, &none, &s, true).add.buttons, A);
-        assert_eq!(frame(Context::OnFoot, &k, &none, &s, false).add.buttons, 0);
-    }
-
-    #[test]
     fn keybinds_file_overrides_and_reports_problems() {
         let (k, p) = bindings("horn = E, Num0 # like V\nnope = X\njump = Space, Hyper\n");
         assert_eq!(k["horn"], vec![b'E', 0x60]);
@@ -720,7 +934,8 @@ mod tests {
         assert_eq!(key_code("f5"), Some(0x74));
         assert_eq!(key_code("ctrl"), Some(K_CTRL));
         for k in [
-            "Home", "End", "PageUp", "PageDown", "Insert", "Delete", "Alt", "CapsLock",
+            "Home", "End", "PageUp", "PageDown", "Insert", "Delete", "Alt", "CapsLock", "Mouse1",
+            "Mouse4", "Mouse5",
         ] {
             assert_eq!(key_name(key_code(k).unwrap()), k);
         }
@@ -751,21 +966,47 @@ mod tests {
         let none = HashSet::new();
         let n = held_of(b"N");
         for ctx in [Context::OnFoot, Context::Driving, Context::Menu] {
-            let f = frame(ctx, &k, &none, &n, true);
+            let f = frame(ctx, &k, &none, &n);
             assert_eq!(f.pressed, vec!["push_to_talk"], "{ctx:?}");
             assert_eq!(f.add, PadState::default());
         }
         let (k, _) = bindings("push_to_talk = CapsLock\n");
-        let f = frame(Context::OnFoot, &k, &none, &held_of(&[0x14]), true);
+        let f = frame(Context::OnFoot, &k, &none, &held_of(&[0x14]));
         assert_eq!(f.pressed, vec!["push_to_talk"]);
         // A script can turn it off like any control.
         let off: HashSet<String> = ["push_to_talk".to_owned()].into();
         let (k, _) = bindings("");
-        assert!(
-            frame(Context::OnFoot, &k, &off, &n, true)
-                .pressed
-                .is_empty()
+        assert!(frame(Context::OnFoot, &k, &off, &n).pressed.is_empty());
+    }
+
+    #[test]
+    fn key_scripts_read_keys_and_pad_buttons() {
+        let s = parse_key_script("# test\n3 key Space\n4.5s pad ls 600 # horn\n").unwrap();
+        assert_eq!(
+            s,
+            vec![
+                ScriptStep {
+                    at: 3.0,
+                    what: Scripted::Key(K_SPACE),
+                    ms: 150
+                },
+                ScriptStep {
+                    at: 4.5,
+                    what: Scripted::Pad(LS),
+                    ms: 600
+                },
+            ]
         );
+        assert!(parse_key_script("3 key Hyper").is_err());
+        assert!(parse_key_script("3 pad Z").is_err());
+        assert!(parse_key_script("soon key W").is_err());
+    }
+
+    #[test]
+    fn a_keybinds_file_of_comments_binds_nothing() {
+        assert!(!has_bindings(&reference()));
+        assert!(!has_bindings(""));
+        assert!(has_bindings("# mine\nhorn = H\n"));
     }
 
     #[test]

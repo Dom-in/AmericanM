@@ -378,6 +378,21 @@ impl ClientScript {
         )?;
         let s = self.shared.clone();
         g.set(
+            "SetGamePhoneEnabled",
+            lua.create_function(move |_, enabled: bool| {
+                // The phone's controls (am-client-dll `input::PHONE`): off
+                // by default, on while a resource wants them.
+                for name in ["phone", "phone_select", "phone_back"] {
+                    s.push(Output::Control {
+                        name: name.to_owned(),
+                        enabled,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
             "RegisterKeyMapping",
             lua.create_function(
                 move |_, (command, _description, mapper, key): (String, String, String, String)| {
@@ -1538,6 +1553,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_game_phone_is_turned_on_as_its_controls() {
+        let mut s = ClientScript::new("phone").unwrap();
+        let out = s.exec("a.lua", "SetGamePhoneEnabled(true)").unwrap();
+        let names: Vec<_> = out
+            .iter()
+            .map(|o| match o {
+                Output::Control {
+                    name,
+                    enabled: true,
+                } => name.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["phone", "phone_select", "phone_back"]);
     }
 
     #[test]

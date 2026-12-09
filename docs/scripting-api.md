@@ -384,6 +384,7 @@ after the call.
 | `RegisterNetEvent(name, fn?)` | Lets the server's `TriggerClientEvent(name, …)` reach this script |
 | `AddEventHandler(name, fn(...))` | |
 | `SetControlEnabled(name, enabled)` | Turns a control (see [Controls](#controls)) off or back on. Off, its keys do nothing and its pad button is held back too; it comes back on when the resource stops |
+| `SetGamePhoneEnabled(enabled)` | The game's own phone on or off for this resource. Off by default (sandbox); back off when the resource stops. See [controls](controls.md#the-phone) |
 | `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
 | `DoesEntityExist(id)`, `GetEntityCoords(id)`, `GetEntityHeading(id)`, `GetEntityModel(id)`, `GetEntityType(id)`, `NetworkGetEntityOwner(id)` | As on the server, from this client's copy: positions are what the owner last sent. Clients cannot create, delete or move entities, or change buckets |
@@ -466,21 +467,22 @@ tips sent with `SendLoadingScreenMessage`, and shuts down on
 ### Controls
 
 AmericanM reads the keyboard itself and gives every key a meaning by
-situation, as PC open-world games do: on foot, driving, flying, as a
-passenger, and in menus. `W` walks on foot and accelerates when driving;
-`H` is the horn only when driving; `Ctrl` crouches only on foot. The mouse
-(camera, fire, aim) is the translation layer's and is not a control here.
+situation (on foot, driving, flying, as a passenger, in menus), with GTA
+V's PC layout as the default: `Space` jumps, `Shift` sprints, `E` is the
+context action on foot and the horn when driving. The mouse (camera, fire,
+aim) is the translation layer's and is not a control here. Every control,
+its default keys and its pad button are listed in [controls](controls.md);
+players change keys in `keybinds.txt` in the AmericanM folder.
 
-Players change keys in `keybinds.txt` in the AmericanM folder (written on
-the first start with every control and its default keys, commented out).
-The names are the controls scripts use:
+The game's phone (`phone`, `phone_select`, `phone_back`) is off by default;
+`SetGamePhoneEnabled(true)` turns it on for as long as the resource runs.
 
 | Situation | Controls (default keys) |
 |---|---|
-| On foot | `move_forward` W, `move_back` S, `move_left` A, `move_right` D, `sprint` Shift, `jump` Space, `reload` R, `cover` Q, `crouch` Ctrl |
-| Driving | `accelerate` W, `brake` S, `steer_left` A, `steer_right` D, `handbrake` Space, `horn` H, `vehicle_aim` (none) |
+| On foot | `move_forward` W, `move_back` S, `move_left` A, `move_right` D, `sprint` Shift, `jump` Space, `reload` R, `cover` Q, `crouch` Ctrl, `interact` E |
+| Driving | `accelerate` W, `brake` S, `steer_left` A, `steer_right` D, `handbrake` Space, `horn` E, `lean_forward` Shift, `lean_back` Ctrl, `vehicle_aim` (none) |
 | Flying | `throttle_up` W, `throttle_down` S, `yaw_left` A, `yaw_right` D, `pitch_down` Num8, `pitch_up` Num5, `roll_left` Num4, `roll_right` Num6 |
-| Playing | `enter_vehicle` F, `look_behind` C, `weapon_wheel` Tab, `interact` E, `phone` Up, `dpad_down` Down, `dpad_left` Left, `dpad_right` Right, `pause` Esc or P, `map` M |
+| Playing | `enter_vehicle` F, `look_behind` C, `weapon_wheel` Tab, `phone` Up, `phone_select` Enter, `phone_back` Backspace (the three off by default), `dpad_down` Down or Z, `dpad_left` Left, `dpad_right` Right, `pause` Esc or P, `map` M |
 | Menus | `menu_accept` Enter, `menu_back` Backspace or Esc, `menu_up`/`menu_down`/`menu_left`/`menu_right` arrows or WASD, `menu_tab_left` Q, `menu_tab_right` E, `menu_option` Space |
 | Anywhere | `push_to_talk` N (voice chat: read by AmericanM, not the game; works in menus too) |
 
