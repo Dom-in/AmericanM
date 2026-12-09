@@ -458,10 +458,79 @@ impl LaunchPlan {
     }
 }
 
+/// Removes the game's story saves from a multiplayer session's data folder
+/// ([`Paths::sandbox_data`]) and returns how many it removed.
+///
+/// A session is map and players only, but the game still autosaves its
+/// story progress there, and loads it at the next start. A story save from
+/// one session can then leave the next one in a story state, for example
+/// with the pause map locked. The game names these saves `SARC…`; its
+/// profile (`Player~…`: settings, language, controls) is kept. Only the
+/// sandbox folder is touched: the player's single-player saves live
+/// elsewhere ([`Paths::layer_data`]) and are never read here.
+pub fn clear_story_saves(sandbox: &Path) -> std::io::Result<usize> {
+    fn walk(dir: &Path, in_saves: bool, removed: &mut usize) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            // Never follow links out of the sandbox folder.
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            if in_saves
+                && name
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("SARC"))
+            {
+                std::fs::remove_dir_all(&path)?;
+                *removed += 1;
+            } else {
+                walk(
+                    &path,
+                    in_saves || name.eq_ignore_ascii_case("saves"),
+                    removed,
+                )?;
+            }
+        }
+        Ok(())
+    }
+    let mut removed = 0;
+    walk(sandbox, false, &mut removed)?;
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use am_gpu::Caps;
+
+    #[test]
+    fn story_saves_go_and_the_profile_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("7952987A/saves/0009000000000001/user");
+        let story = user.join("SARC0015~f3ad35e1a05a7da0/v398");
+        let profile = user.join("Player~333dc56ddffd8ea0/v3");
+        // A SARC-named folder outside `saves` is not a save.
+        let other = d.path().join("7952987A/temp/SARC-notes");
+        for p in [&story, &profile, &other] {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join("0"), b"x").unwrap();
+        }
+        assert_eq!(clear_story_saves(d.path()).unwrap(), 1);
+        assert!(!user.join("SARC0015~f3ad35e1a05a7da0").exists());
+        assert!(profile.join("0").exists());
+        assert!(other.join("0").exists());
+        // Nothing left to do, and a missing folder is fine.
+        assert_eq!(clear_story_saves(d.path()).unwrap(), 0);
+        assert_eq!(clear_story_saves(&d.path().join("none")).unwrap(), 0);
+    }
 
     fn rel(tag: &str, date: &str, pre: bool, asset: &str) -> Release {
         Release {
