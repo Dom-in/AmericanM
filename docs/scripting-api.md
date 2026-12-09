@@ -190,6 +190,8 @@ when it stops.
 | `GetHashKey(name)` | The name's hash (case-insensitive), signed 32-bit as in FiveM |
 | `IsDuplicityVersion()` | true on the server, false on a client |
 | `Citizen.CreateThread`, `Citizen.Wait`, `Citizen.SetTimeout`, `Citizen.Trace` | The same as `CreateThread`, `Wait`, `SetTimeout` and `print` |
+| `promise.new()`, `p:resolve(v)`, `p:reject(e)`, `p:next(onOk, onErr)` | A value that arrives later. `next` returns a new promise for what its callback returns (or the error it raises); resolving with a promise follows it. `promise.resolve(v)`, `promise.reject(e)` and `promise.all(list)` make settled or combined ones |
+| `Citizen.Await(p)`, `Await(p)` | Inside a thread: waits for `p` and returns its value, or raises its error. Outside a thread only a settled promise can be awaited |
 | `RegisterServerEvent(name)` | Server: the old name of `RegisterNetEvent` |
 | `TriggerLatentClientEvent(name, target, bps, ...)`, `TriggerLatentServerEvent(name, bps, ...)` | Sent at once, like `TriggerClientEvent` and `TriggerServerEvent`; `bps` is ignored |
 

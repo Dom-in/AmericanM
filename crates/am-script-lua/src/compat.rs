@@ -113,6 +113,78 @@ Citizen = {
     SetTimeout = function(...) return SetTimeout(...) end,
     Trace = function(text) print((tostring(text):gsub("\n$", ""))) end,
 }
+
+-- Promises: `promise.new()`, `p:resolve(v)`, `p:reject(e)`,
+-- `p:next(onOk, onErr)` and, inside a thread, `Citizen.Await(p)`.
+do
+    local Promise = {}
+    Promise.__index = Promise
+    local function new()
+        return setmetatable({ state = "pending", waiting = {} }, Promise)
+    end
+    local function is_promise(v)
+        return getmetatable(v) == Promise
+    end
+    local function settle(p, state, value)
+        if p.state ~= "pending" then return end
+        if state == "fulfilled" and is_promise(value) then
+            value:next(function(v) settle(p, "fulfilled", v) end,
+                       function(e) settle(p, "rejected", e) end)
+            return
+        end
+        p.state, p.value = state, value
+        local waiting = p.waiting
+        p.waiting = nil
+        for _, w in ipairs(waiting) do w() end
+    end
+    function Promise:resolve(v) settle(self, "fulfilled", v) end
+    function Promise:reject(e) settle(self, "rejected", e) end
+    function Promise:next(on_ok, on_err)
+        local out = new()
+        local function run()
+            local f = self.state == "fulfilled" and on_ok or on_err
+            if type(f) ~= "function" then
+                settle(out, self.state, self.value)
+                return
+            end
+            local ok, v = pcall(f, self.value)
+            settle(out, ok and "fulfilled" or "rejected", v)
+        end
+        if self.state == "pending" then
+            table.insert(self.waiting, run)
+        else
+            run()
+        end
+        return out
+    end
+    promise = {
+        new = new,
+        resolve = function(v) local p = new() p:resolve(v) return p end,
+        reject = function(e) local p = new() p:reject(e) return p end,
+        all = function(list)
+            local out, left, values = new(), #list, {}
+            if left == 0 then out:resolve(values) end
+            for i, p in ipairs(list) do
+                p:next(function(v)
+                    values[i] = v
+                    left = left - 1
+                    if left == 0 then out:resolve(values) end
+                end, function(e) out:reject(e) end)
+            end
+            return out
+        end,
+    }
+    function Citizen.Await(p)
+        if not is_promise(p) then return p end
+        if p.state == "pending" and not coroutine.isyieldable() then
+            error("Citizen.Await of a pending promise is only allowed inside CreateThread", 2)
+        end
+        while p.state == "pending" do Wait(0) end
+        if p.state == "rejected" then error(p.value, 2) end
+        return p.value
+    end
+    Await = Citizen.Await
+end
 function IsDuplicityVersion() return server end
 if server then
     -- The old name.
