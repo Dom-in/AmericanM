@@ -32,6 +32,8 @@ pub use am_script_lua::sched::MAX_THREADS;
 pub enum Error {
     #[error("lua: {0}")]
     Lua(#[from] mlua::Error),
+    #[error("js: {0}")]
+    Js(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -171,6 +173,8 @@ impl Shared {
 
 pub struct ClientScript {
     lua: Lua,
+    /// The resource's JavaScript, made with its first `.js` script.
+    js: Option<am_script_js::JsResource>,
     shared: Arc<Shared>,
     threads: am_script_lua::sched::Scheduler,
     state_handlers: mlua::RegistryKey,
@@ -217,6 +221,7 @@ impl ClientScript {
         let threads = am_script_lua::sched::Scheduler::install(&lua)?;
         let state_handlers = am_script_lua::store::install(&lua, store, false)?;
         let s = Self {
+            js: None,
             lua,
             shared,
             threads,
@@ -625,9 +630,25 @@ impl ClientScript {
         std::mem::take(&mut *self.shared.out.lock().unwrap())
     }
 
-    /// Runs one script file's top level (it typically starts threads).
+    /// Runs one script file's top level (it typically starts threads):
+    /// Lua, or JavaScript for `.js` files.
     pub fn exec(&mut self, chunk_name: &str, source: &str) -> Result<Vec<Output>> {
         self.arm();
+        let ext = chunk_name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "js" || ext == "mjs" {
+            if self.js.is_none() {
+                self.js =
+                    Some(am_script_js::JsResource::new(&self.lua).map_err(|e| Error::Js(e.0))?);
+            }
+            if let Some(js) = &self.js {
+                js.exec(chunk_name, source).map_err(|e| Error::Js(e.0))?;
+            }
+            return Ok(self.take());
+        }
         self.lua
             .load(source)
             .set_name(format!("@{}/{chunk_name}", self.shared.resource))
@@ -1089,6 +1110,36 @@ mod tests {
             players: vec![(3, "Me".into())],
             voice: VoiceView::default(),
         }
+    }
+
+    #[test]
+    fn javascript_client_scripts_use_the_same_api() {
+        let mut s = ClientScript::new("jshud").unwrap();
+        s.exec(
+            "client.js",
+            r#"
+            onNet("hud:show", (kmh) => SendNUIMessage({ kmh: kmh * 2 }));
+            setTick(() => { if (IsPlayerInVehicle()) emitNet("hud:driving", GetPlayerVehicleSeat()); });
+            "#,
+        )
+        .unwrap();
+        let out = s.server_event("hud:show", &[Value::Int(45)]);
+        let Some(Output::Ui(json)) = out.first() else {
+            panic!("{out:?}")
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["kmh"],
+            90
+        );
+        let t0 = Instant::now();
+        let mut sent = s.tick(t0, &driving());
+        sent.extend(s.tick(t0 + Duration::from_millis(20), &driving()));
+        assert!(
+            sent.iter()
+                .any(|o| matches!(o, Output::ServerEvent { name, args }
+                if name == "hud:driving" && args == &[Value::Str("driver".into())])),
+            "{sent:?}"
+        );
     }
 
     #[test]

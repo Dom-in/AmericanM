@@ -11,7 +11,7 @@
 //! | `on(name, fn)` / `addEventListener` / `AddEventHandler` | `AddEventHandler` |
 //! | `onNet(name, fn)` | `RegisterNetEvent` + `AddEventHandler` |
 //! | `emit(name, ...args)` | `TriggerEvent` |
-//! | `emitNet(name, target, ...args)` | `TriggerClientEvent` |
+//! | `emitNet(name, target, ...args)` (server), `emitNet(name, ...args)` (client) | `TriggerClientEvent` / `TriggerServerEvent` |
 //! | `setTimeout`, `setInterval`, `setImmediate`, `setTick` (and `clear...`) | `SetTimeout` |
 //! | `exports("name", fn)`, `exports.res.name(...)` | `exports` |
 //! | `source` | the Lua global `source` |
@@ -72,7 +72,12 @@ const PRELUDE: &str = r#"
     g.onNet = (name, fn) => { call("RegisterNetEvent", name); return call("AddEventHandler", name, fn); };
     g.addNetEventListener = g.onNet;
     g.emit = (name, ...args) => call("TriggerEvent", name, ...args);
-    g.emitNet = (name, target, ...args) => call("TriggerClientEvent", name, target, ...args);
+    let server = true;
+    try { server = call("IsDuplicityVersion") !== false; } catch (_) {}
+    // The server names a target player (-1: everyone); a client sends to the server.
+    g.emitNet = server
+        ? (name, target, ...args) => call("TriggerClientEvent", name, target, ...args)
+        : (name, ...args) => call("TriggerServerEvent", name, ...args);
     g.removeEventListener = () => { throw new Error("removeEventListener is not supported yet"); };
 
     const timers = new Map();

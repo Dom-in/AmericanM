@@ -86,6 +86,7 @@ name = "am-client-script"
 version = "0.1.0"
 dependencies = [
  "am-protocol",
+ "am-script-js",
  "am-script-lua",
  "mlua",
  "serde_json",
