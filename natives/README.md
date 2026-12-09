@@ -99,6 +99,8 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 ## PED
 
 - [GET_ENTITY_SPEED](PED/GET_ENTITY_SPEED.md) (client)
+- [IS_ENTITY_DEAD](PED/IS_ENTITY_DEAD.md) (client)
+- [IS_PED_DEAD_OR_DYING](PED/IS_PED_DEAD_OR_DYING.md) (client)
 - [IS_PED_IN_ANY_VEHICLE](PED/IS_PED_IN_ANY_VEHICLE.md) (client)
 - [PLAYER_PED_ID](PED/PLAYER_PED_ID.md) (client)
 - [SET_ENTITY_COORDS](PED/SET_ENTITY_COORDS.md) (client)
@@ -125,6 +127,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [GET_PLAYER_SPEED](PLAYER/GET_PLAYER_SPEED.md) (client)
 - [GET_PLAYER_VEHICLE_SEAT](PLAYER/GET_PLAYER_VEHICLE_SEAT.md) (client)
 - [IS_PLAYER_ACE_ALLOWED](PLAYER/IS_PLAYER_ACE_ALLOWED.md) (server)
+- [IS_PLAYER_DEAD](PLAYER/IS_PLAYER_DEAD.md) (client)
 - [IS_PLAYER_IN_VEHICLE](PLAYER/IS_PLAYER_IN_VEHICLE.md) (client)
 - [NETWORK_IS_PLAYER_ACTIVE](PLAYER/NETWORK_IS_PLAYER_ACTIVE.md) (client)
 - [PLAYER_ID](PLAYER/PLAYER_ID.md) (client)

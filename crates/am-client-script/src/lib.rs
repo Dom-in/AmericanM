@@ -66,6 +66,9 @@ pub struct GameView {
     /// Metres a second, from successive positions.
     pub speed: f32,
     pub seat: Option<Seat>,
+    /// The local player's character is dead: from the moment it dies until
+    /// the game brings it back.
+    pub dead: bool,
     /// Pause menu, front end or another full-screen menu is up.
     pub paused: bool,
     /// Controls (key actions) held at the last pad reading, by name.
@@ -347,6 +350,15 @@ impl ClientScript {
         g.set(
             "IsPlayerInVehicle",
             lua.create_function(move |_, ()| Ok(view(&s).seat.is_some()))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "IsPlayerDead",
+            // This player only (`PlayerId()`, -1 or no argument): other
+            // players' deaths are not known on this client.
+            lua.create_function(move |_, player: Option<i64>| {
+                Ok(matches!(player, None | Some(0 | -1)) && view(&s).dead)
+            })?,
         )?;
         let s = self.shared.clone();
         g.set(
@@ -909,6 +921,7 @@ const LOCAL_PED_LUA: &str = r#"
 local PED = 65536
 local coords, heading, speed = GetPlayerCoords, GetPlayerHeading, GetPlayerSpeed
 local in_vehicle, set_coords = IsPlayerInVehicle, SetPlayerCoords
+local dead = IsPlayerDead
 local function over(name, mine, none)
     local other = rawget(_G, name)
     _G[name] = function(id, ...)
@@ -933,6 +946,8 @@ over("GetEntityHeading", function() return math.deg(heading()) % 360 end)
 over("GetEntitySpeed", speed, 0.0)
 over("GetEntityType", function() return 1 end, 0)
 over("IsPedInAnyVehicle", in_vehicle, false)
+over("IsEntityDead", function() return dead() end, false)
+over("IsPedDeadOrDying", function() return dead() end, false)
 function SetEntityCoords(id, x, y, z)
     if id ~= PED then error("a client can only move its own ped (PlayerPedId())", 2) end
     set_coords(x, y, z)
@@ -1053,6 +1068,7 @@ mod tests {
             heading: 0.5,
             speed: 25.0,
             seat: Some(Seat::Driver),
+            dead: false,
             paused: false,
             pressed: vec!["horn".into()],
             players: vec![(3, "Me".into())],
@@ -1124,6 +1140,105 @@ mod tests {
         assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
         assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
         assert!(log(2).contains("false") && log(2).contains("own ped"));
+    }
+
+    #[test]
+    fn death_answers_for_the_local_ped_only() {
+        let mut s = ClientScript::new("deaths").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                while true do
+                    local ped = PlayerPedId()
+                    print(IsEntityDead(ped), IsPedDeadOrDying(ped, true), IsPlayerDead(PlayerId()),
+                          IsPlayerDead(), IsPlayerDead(4), IsEntityDead(5), IsPedDeadOrDying(5, true))
+                    Wait(0)
+                end
+            end)
+            "#,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let alive = s.tick(t0, &GameView::default());
+        assert_eq!(
+            alive,
+            [Output::Log(
+                "[deaths] false	false	false	false	false	false	false".into()
+            )]
+        );
+        let view = GameView {
+            dead: true,
+            ..Default::default()
+        };
+        let dead = s.tick(t0 + Duration::from_millis(20), &view);
+        assert_eq!(
+            dead,
+            [Output::Log(
+                "[deaths] true	true	true	true	false	false	false".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn example_baseevents_tells_each_death_once() {
+        let mut s = ClientScript::new("baseevents").unwrap();
+        s.exec(
+            "client.lua",
+            include_str!("../../../examples/resources/baseevents/client.lua"),
+        )
+        .unwrap();
+        let alive = GameView {
+            pos: Some([1.0, 2.0, 3.0]),
+            ..Default::default()
+        };
+        let dead = GameView {
+            dead: true,
+            ..alive.clone()
+        };
+        let deaths = |out: Vec<Output>| -> Vec<(bool, String, Vec<Value>)> {
+            out.into_iter()
+                .filter_map(|o| match o {
+                    Output::ServerEvent { name, args } => Some((true, name, args)),
+                    Output::LocalEvent { name, args } => Some((false, name, args)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut t = Instant::now();
+        assert!(deaths(s.tick(t, &alive)).is_empty());
+        let mut step = |v: &GameView| {
+            t += Duration::from_millis(110);
+            deaths(s.tick(t, v))
+        };
+        let at = Value::List(vec![
+            Value::Float(1.0),
+            Value::Float(2.0),
+            Value::Float(3.0),
+        ]);
+        let died = vec![
+            (
+                false,
+                "baseevents:onPlayerDied".to_owned(),
+                vec![Value::Int(-1), at.clone()],
+            ),
+            (
+                true,
+                "baseevents:onPlayerDied".to_owned(),
+                vec![Value::Int(-1), at.clone()],
+            ),
+            (
+                false,
+                "baseevents:onPlayerWasted".to_owned(),
+                vec![at.clone()],
+            ),
+            (true, "baseevents:onPlayerWasted".to_owned(), vec![at]),
+        ];
+        assert_eq!(step(&dead), died);
+        // Still dead: nothing more; alive again, then the next death.
+        assert!(step(&dead).is_empty());
+        assert!(step(&alive).is_empty());
+        assert_eq!(step(&dead), died);
     }
 
     #[test]
