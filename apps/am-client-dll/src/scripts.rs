@@ -104,6 +104,33 @@ pub fn index(files: &FileIndex, r: &ClientResource) {
     }
 }
 
+/// The client's view of resources for scripts: the running ones, and their
+/// downloaded files. Clients see no manifest metadata.
+struct Files {
+    cache: PathBuf,
+    files: FileIndex,
+}
+
+impl am_script_lua::ResourceHost for Files {
+    fn names(&self) -> Vec<String> {
+        let Ok(index) = self.files.read() else {
+            return Vec::new();
+        };
+        let names: std::collections::BTreeSet<_> = index.keys().map(|(r, _)| r.clone()).collect();
+        names.into_iter().collect()
+    }
+    fn started(&self, name: &str) -> Option<bool> {
+        let index = self.files.read().ok()?;
+        index.keys().any(|(r, _)| r == name).then_some(true)
+    }
+    fn metadata(&self, _name: &str, _key: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn read_file(&self, name: &str, path: &str) -> Option<Vec<u8>> {
+        Host::read(&self.cache, &self.files, name, path)
+    }
+}
+
 impl Host {
     pub fn new(cache: PathBuf) -> Self {
         Self::with_files(cache, FileIndex::default())
@@ -168,6 +195,13 @@ impl Host {
             && let Err(e) = script.install_entities(h.clone())
         {
             fx.push(Effect::Log(format!("[{}] entity functions: {e}", r.name)));
+        }
+        let files = Arc::new(Files {
+            cache: self.cache.clone(),
+            files: self.files.clone(),
+        });
+        if let Err(e) = script.install_resources(files) {
+            fx.push(Effect::Log(format!("[{}] resource functions: {e}", r.name)));
         }
         if let Err(e) = script.install_exports(self.exports.clone()) {
             fx.push(Effect::Log(format!("[{}] exports: {e}", r.name)));
@@ -493,6 +527,33 @@ mod tests {
         assert!(
             line.starts_with("[job] false") && line.contains("no export show"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn client_scripts_read_their_resource_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::new(dir.path().into());
+        let fx = host.start(&ClientResource {
+            name: "hud".into(),
+            version: "1".into(),
+            files: vec![
+                put(
+                    dir.path(),
+                    "client.lua",
+                    r#"print(LoadResourceFile("hud", "data.json"), LoadResourceFile("hud", "nope"),
+                             GetResourceState("hud"), GetResourceState("other"))"#,
+                ),
+                put(dir.path(), "data.json", "{\"a\":1}"),
+            ],
+            scripts: vec!["client.lua".into()],
+            ui_page: None,
+            loadscreen: None,
+            loadscreen_manual_shutdown: false,
+        });
+        assert!(
+            fx.contains(&Effect::Log("[hud] {\"a\":1}	nil	started	missing".into())),
+            "{fx:?}"
         );
     }
 

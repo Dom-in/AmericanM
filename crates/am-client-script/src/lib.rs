@@ -738,6 +738,12 @@ impl ClientScript {
     }
 
     /// `exports`, shared with this client's other resources.
+    /// The resource functions (`GetResourceState`, `LoadResourceFile`, ...),
+    /// backed by `host`.
+    pub fn install_resources(&self, host: Arc<dyn am_script_lua::ResourceHost>) -> Result<()> {
+        Ok(am_script_lua::install_resource_api(&self.lua, host)?)
+    }
+
     pub fn install_exports(&self, exports: am_script_lua::exports::SharedExports) -> Result<()> {
         let shared = self.shared.clone();
         let arm = std::sync::Arc::new(move || {
