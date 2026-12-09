@@ -399,6 +399,7 @@ after the call.
 | `AddEventHandler(name, fn(...))` | |
 | `SetControlEnabled(name, enabled)` | Turns a control (see [Controls](#controls)) off or back on. Off, its keys do nothing and its pad button is held back too; it comes back on when the resource stops |
 | `SetGamePhoneEnabled(enabled)` | The game's own phone on or off for this resource. Off by default (sandbox); back off when the resource stops. See [controls](controls.md#the-phone) |
+| `SetGameDeathScreenEnabled(enabled)` | The game's own death screen (its big word in the middle) on for this resource. Off by default (sandbox); back off when the resource stops. The red filter at death is not part of it |
 | `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
 | `DoesEntityExist(id)`, `GetEntityCoords(id)`, `GetEntityHeading(id)`, `GetEntityModel(id)`, `GetEntityType(id)`, `NetworkGetEntityOwner(id)` | As on the server, from this client's copy: positions are what the owner last sent. Clients cannot create, delete or move entities, or change buckets |

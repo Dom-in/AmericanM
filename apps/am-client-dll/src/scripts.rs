@@ -18,6 +18,11 @@ use am_protocol::{ClientResource, Value};
 /// Something the host must do for a script.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// A resource wants the game's own death screen (on) or no longer.
+    DeathScreen {
+        resource: String,
+        on: bool,
+    },
     OpenUi {
         resource: String,
         path: String,
@@ -389,6 +394,10 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             key,
         },
         Output::Voice(req) => Effect::Voice(req),
+        Output::DeathScreen(on) => Effect::DeathScreen {
+            resource: resource.to_owned(),
+            on,
+        },
     })
 }
 

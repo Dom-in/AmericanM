@@ -475,6 +475,9 @@ pub use crate::SessionEnd as End;
 
 /// Whether a session is up (the console sends server commands only then).
 pub static CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A server is being joined (connecting, downloading, loading): server
+/// commands typed now wait for the session.
+pub static JOINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Server commands typed in the console, for the session to send.
 pub static SERVER_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -570,7 +573,11 @@ fn console_line(line: &str) {
         Command::Clear => crate::console::clear(),
         Command::Help => push(Kind::Reply, crate::console::HELP),
         Command::Server(l) => {
-            if CONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
+            let joining = JOINING.load(std::sync::atomic::Ordering::Relaxed);
+            if CONNECTED.load(std::sync::atomic::Ordering::Relaxed) || joining {
+                if joining {
+                    push(Kind::Reply, "joining the server: this runs once you are in");
+                }
                 if let Ok(mut q) = SERVER_COMMANDS.lock() {
                     q.push(l);
                 }

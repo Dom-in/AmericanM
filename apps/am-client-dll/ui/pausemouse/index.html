@@ -21,7 +21,16 @@
   });
   // The pointer over an entry selects it: at most 10 a second, the last spot always.
   let at = null, timer = 0;
+  // The entries' rows, as the client lays them out (pausemouse.rs): a 3840 x
+  // 2160 layout scaled to the window, letter-boxed; the menu keeps two.
+  function onEntry(x, y) {
+    const k = Math.min(innerWidth / 3840, innerHeight / 2160);
+    const lx = (x - (innerWidth - 3840 * k) / 2) / k, ly = (y - (innerHeight - 2160 * k) / 2) / k;
+    const rel = ly - (448 - 24);
+    return lx >= 64 && lx < 64 + 960 && rel >= 0 && Math.floor(rel / 144) < 2;
+  }
   addEventListener("mousemove", (e) => {
+    document.body.style.cursor = onEntry(e.clientX, e.clientY) ? "pointer" : "default";
     at = { x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, hover: true };
     if (timer || !window.ipc) return;
     timer = setTimeout(() => { timer = 0; window.ipc.postMessage(JSON.stringify(at)); }, 100);

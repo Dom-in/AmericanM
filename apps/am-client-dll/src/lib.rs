@@ -561,13 +561,12 @@ fn install_input(log: &mut Log, base: usize) {
     let as_game = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
     let menu = !as_game("AMERICANM_PAUSE_MENU_AS_GAME");
     let map_only = !as_game("AMERICANM_MAP_AS_GAME");
-    if menu || map_only {
-        match pmhook::install(base, menu, map_only) {
-            Ok(n) => log.line(&format!(
-                "game screens trimmed: pause menu {menu}, map only {map_only} ({n} calls watched)"
-            )),
-            Err(e) => log.line(&format!("game screens as they are: {e}")),
-        }
+    // Also hides the game's death screen until a script wants it.
+    match pmhook::install(base, menu, map_only) {
+        Ok(n) => log.line(&format!(
+            "game screens trimmed: pause menu {menu}, map only {map_only}, no death screen ({n} calls watched)"
+        )),
+        Err(e) => log.line(&format!("game screens as they are: {e}")),
     }
     if let Some(home) = home.clone()
         && std::env::var_os("AMERICANM_PAD_TAPS").is_some_and(|v| v == "1")
@@ -996,6 +995,11 @@ fn front(log: &mut Log, image: Option<usize>, build: &str) {
             Err(e) => End::Failed(e.to_string()),
         };
         frontend::CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
+        frontend::JOINING.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Commands typed while joining a server that never let us in.
+        if let Ok(mut q) = frontend::SERVER_COMMANDS.lock() {
+            q.clear();
+        }
         log.line(&format!("session ended: {end:?}"));
         // Nobody left in the world from that server.
         remote::set(std::iter::empty());
@@ -1044,7 +1048,10 @@ fn session(
         .build()?;
     rt.block_on(async {
         #[cfg(windows)]
-        loading::step("server", format!("Connecting to {server}"));
+        {
+            frontend::JOINING.store(true, std::sync::atomic::Ordering::Relaxed);
+            loading::step("server", format!("Connecting to {server}"));
+        }
         let pinned = known.get(server);
         let mut s = am_client_core::join_with(
             &am_client_core::JoinOptions {
@@ -1305,6 +1312,7 @@ fn session(
         #[cfg(windows)]
         {
             frontend::CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            frontend::JOINING.store(false, std::sync::atomic::Ordering::Relaxed);
             frontend::with(|f| f.show(frontend::Screen::Hidden));
         }
         let cache = paths.resource_cache();
@@ -1705,8 +1713,17 @@ impl Overlay {
                 }
                 return;
             }
+            Effect::DeathScreen { resource, on } => {
+                pmhook::want_death_screen(resource, *on);
+                log.line(&format!(
+                    "{resource}: game death screen {}",
+                    if *on { "on" } else { "off" }
+                ));
+                return;
+            }
             Effect::ControlsReset { resource } => {
                 input::resource_stopped(resource);
+                pmhook::want_death_screen(resource, false);
                 frontend::set_script_focus(resource, false);
                 if let Ok(mut k) = frontend::KEY_MAPS.lock() {
                     k.remove_resource(resource);

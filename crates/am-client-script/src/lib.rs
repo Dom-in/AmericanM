@@ -149,6 +149,9 @@ pub enum Output {
     },
     /// A request to voice chat.
     Voice(VoiceRequest),
+    /// `SetGameDeathScreenEnabled`: the game's own death screen on (true)
+    /// or back off for this resource.
+    DeathScreen(bool),
 }
 
 struct Shared {
@@ -393,6 +396,14 @@ impl ClientScript {
                         enabled,
                     });
                 }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetGameDeathScreenEnabled",
+            lua.create_function(move |_, enabled: bool| {
+                s.push(Output::DeathScreen(enabled));
                 Ok(())
             })?,
         )?;
@@ -1604,6 +1615,13 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_death_screen_is_asked_for() {
+        let mut s = ClientScript::new("wasted").unwrap();
+        let out = s.exec("a.lua", "SetGameDeathScreenEnabled(true)").unwrap();
+        assert_eq!(out, [Output::DeathScreen(true)]);
     }
 
     #[test]
