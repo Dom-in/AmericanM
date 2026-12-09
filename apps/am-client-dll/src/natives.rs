@@ -53,16 +53,34 @@ pub static WATCH: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 /// (`AMERICANM_NATIVE_ARGS=hex,...`): which handlers take a given hash.
 pub static ARGS: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
 
-/// Whether any argument of the call at `ctx` is in [`ARGS`].
+/// Whether any argument of the call at `ctx` is in [`ARGS`], or is in the
+/// first 0x100 bytes behind an argument that points at something (popup
+/// natives take a struct with the text keys in it).
 fn has_arg(ctx: usize, set: &std::collections::HashSet<u32>) -> bool {
+    use am_memscan::Memory;
     // SAFETY: the context the interpreter built for this call.
-    unsafe {
+    let args: Vec<u64> = unsafe {
         let argv = (ctx as *const usize).read();
         let argc = ((ctx + 0x10) as *const i32).read().clamp(0, 16) as usize;
-        argv != 0
-            && (0..argc)
-                .any(|i| set.contains(&(((argv + i * 8) as *const u64).read_unaligned() as u32)))
-    }
+        if argv == 0 {
+            return false;
+        }
+        (0..argc)
+            .map(|i| ((argv + i * 8) as *const u64).read_unaligned())
+            .collect()
+    };
+    args.iter().any(|&a| {
+        if set.contains(&(a as u32)) {
+            return true;
+        }
+        let mut b = [0u8; 0x100];
+        (0x1_0000_0000..0x7fff_ffff_0000).contains(&a)
+            && am_memscan::SelfProcess.read(a as usize, &mut b)
+            && b.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|w| set.contains(&u32::from_le_bytes(*w)))
+    })
 }
 
 /// Arguments, and 0x100 bytes behind each that points at readable memory.
@@ -124,6 +142,14 @@ pub fn parse_force(text: &str) -> Vec<(usize, u64)> {
             Some((rva, num(v)?))
         })
         .collect()
+}
+/// Handlers left out when a game script calls them (see [`mute`]).
+static MUTED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// From now on the natives at `rvas` do nothing when a game script calls
+/// them, and the script gets 0 back. [`call`] still reaches them. Once.
+pub fn mute(rvas: Vec<usize>) {
+    let _ = MUTED.set(rvas);
 }
 static RECORDED: AtomicUsize = AtomicUsize::new(0);
 /// With `AMERICANM_NATIVE_LOG=new`: only the first call of each handler is
@@ -399,6 +425,19 @@ extern "C" fn on_native(ctx: usize, handler: usize) {
     if let Some(skip) = SKIP.get()
         && skip.contains(&rva)
     {
+        return;
+    }
+    if MUTED.get().is_some_and(|m| m.contains(&rva)) {
+        // SAFETY: the return slot the interpreter gave this call.
+        unsafe {
+            let r = ((ctx + 8) as *const usize).read() as *mut u64;
+            if !r.is_null() {
+                r.write_unaligned(0);
+            }
+        }
+        if PENDING.load(Ordering::Acquire) {
+            run_jobs();
+        }
         return;
     }
     // SAFETY: the call the interpreter was about to make.

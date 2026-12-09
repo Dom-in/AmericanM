@@ -63,6 +63,8 @@ mod natives;
 pub mod player;
 mod players;
 #[cfg(windows)]
+mod popups;
+#[cfg(windows)]
 mod probe;
 #[cfg(windows)]
 mod remote;
@@ -752,6 +754,13 @@ pub fn run() {
                                         log.line(&format!(
                                             "native experiment: {n} first arguments forced"
                                         ));
+                                    }
+                                    // No story messages and hints either
+                                    // (AMERICANM_GAME_POPUPS=1 keeps them).
+                                    if std::env::var_os("AMERICANM_GAME_POPUPS")
+                                        .is_none_or(|v| v != "1")
+                                    {
+                                        log.line(&popups::off());
                                     }
                                     // A sandbox shows the whole map, not the
                                     // story's explored part
