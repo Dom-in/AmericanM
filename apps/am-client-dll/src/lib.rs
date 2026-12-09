@@ -41,6 +41,8 @@ pub mod hook;
 #[cfg(windows)]
 mod horn_find;
 #[cfg(windows)]
+mod icons;
+#[cfg(windows)]
 pub mod input;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod interp;
@@ -616,6 +618,12 @@ pub fn run() {
                                                 std::thread::sleep(Duration::from_secs(3));
                                                 l.line(&map::open_all(base));
                                             });
+                                        // No game icons on it either: only
+                                        // the player and the waypoint.
+                                        let mut l = log.try_clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("americanm-map-icons".into())
+                                            .spawn(move || l.line(&icons::hide_all(base)));
                                     }
                                     if let Ok(spec) = std::env::var("AMERICANM_NATIVE_CALL") {
                                         let mut l = log.try_clone();
