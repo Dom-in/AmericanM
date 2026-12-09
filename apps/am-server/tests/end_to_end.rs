@@ -1537,3 +1537,26 @@ async fn javascript_resources_answer_net_events_and_use_timers_and_exports() {
         ]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_resource_templates_start() {
+    use am_server::template::{Lang, create};
+    let dir = tempfile::tempdir().unwrap();
+    create(&dir.path().join("resources"), "lua-ui", Lang::Lua, true).unwrap();
+    create(&dir.path().join("resources"), "js-ui", Lang::Js, true).unwrap();
+    create(&dir.path().join("resources"), "js-plain", Lang::Js, false).unwrap();
+    let cfg = ServerConfig {
+        name: "Templates".into(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["lua-ui".into(), "js-ui".into(), "js-plain".into()],
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let a = join(&opts(&h, "Tester"), &Identity::generate())
+        .await
+        .unwrap();
+    let mut names: Vec<&str> = a.resources.iter().map(|r| r.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["js-plain", "js-ui", "lua-ui"]);
+}

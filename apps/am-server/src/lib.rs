@@ -25,6 +25,7 @@ mod net;
 pub mod perms;
 pub mod rcon;
 mod sim;
+pub mod template;
 
 pub use config::ServerConfig;
 

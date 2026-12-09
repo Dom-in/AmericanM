@@ -23,6 +23,10 @@ ui_page = "html/index.html"  # an HTML page drawn over the game
 spawnpoint = ["-1820.5, -2004.5, 4.9"]   # a key holds a string or a list
 ```
 
+To start a new one, `americanm-server --new-resource myhud --lang js --ui`
+(or `--lang lua`, with or without `--ui`) writes a working resource with a
+chat command, a client event and a page.
+
 The server sends client scripts and files to players when they join, and
 again whenever the resource restarts. A full example is in
 [`examples/resources/carhud`](../examples/resources/carhud).
