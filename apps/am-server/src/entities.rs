@@ -9,9 +9,10 @@
 //!   With nobody there the entity is orphaned: deleted or kept without an
 //!   owner, per its [`Orphan`] mode. A kept one gets an owner again as soon
 //!   as a player comes in range.
-//! * A player sees (has in scope) the entities within the focus radius in
-//!   its own routing bucket. [`Scope`] turns each step's set into what
-//!   entered and what left, for create and remove messages.
+//! * A player sees (has in scope) the entities within range in its own
+//!   routing bucket. The range is the focus radius unless the entity has
+//!   its own. [`Scope`] turns each step's set into what entered and what
+//!   left, for create and remove messages.
 //!
 //! Platform-free and without I/O; the simulation loop drives it.
 
@@ -24,13 +25,36 @@ pub const FOCUS_RADIUS: f32 = 424.0;
 /// Most entities at once (ids 1..=MAX; 0 is never used).
 pub const MAX: usize = 8192;
 
-/// What happens to an entity nobody can own.
+/// What happens to an entity when it loses its owner. The numbers are
+/// FiveM's `SetEntityOrphanMode` ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orphan {
-    /// Deleted (what a player's own vehicle wants when they leave).
+    /// 0: deleted when its owner is gone and nobody else can take over.
     Delete,
-    /// Kept where it is until someone comes in range (script-made ones).
+    /// 1: deleted when its owner leaves the server; otherwise kept.
+    DeleteOnDisconnect,
+    /// 2: kept where it is until someone comes in range (the default for
+    /// script-made ones).
     Keep,
+}
+
+impl Orphan {
+    pub fn from_mode(mode: i64) -> Option<Self> {
+        match mode {
+            0 => Some(Self::Delete),
+            1 => Some(Self::DeleteOnDisconnect),
+            2 => Some(Self::Keep),
+            _ => None,
+        }
+    }
+
+    pub fn mode(self) -> u8 {
+        match self {
+            Self::Delete => 0,
+            Self::DeleteOnDisconnect => 1,
+            Self::Keep => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +65,16 @@ pub struct Entity {
     pub owner: Option<PlayerId>,
     pub bucket: u32,
     pub orphan: Orphan,
+    /// Its own scope and ownership range, in metres (`None`: the default).
+    pub radius: Option<f32>,
+}
+
+impl Entity {
+    /// Whether `v` may see it (and so own it): same bucket, in range.
+    fn reaches(&self, v: &Viewer, default_radius: f32) -> bool {
+        let r = self.radius.unwrap_or(default_radius);
+        v.bucket == self.bucket && dist2(v.pos, self.state.pos) <= r * r
+    }
 }
 
 /// A player, as ownership and scope see it.
@@ -54,7 +88,11 @@ pub struct Viewer {
 /// What changed for clients after a registry operation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
-    Owner(EntityId, Option<PlayerId>),
+    Owner {
+        id: EntityId,
+        owner: Option<PlayerId>,
+        old: Option<PlayerId>,
+    },
     Removed(EntityId),
 }
 
@@ -144,46 +182,86 @@ impl Registry {
             .is_some()
     }
 
-    /// The nearest of `viewers` that may own `e`, within `radius`.
+    pub fn set_orphan(&mut self, id: EntityId, orphan: Orphan) -> bool {
+        self.entities
+            .get_mut(&id)
+            .map(|e| e.orphan = orphan)
+            .is_some()
+    }
+
+    /// Gives an entity its own scope and ownership range (`None`: back to
+    /// the default). Checked at the next step.
+    pub fn set_radius(&mut self, id: EntityId, radius: Option<f32>) -> bool {
+        self.entities
+            .get_mut(&id)
+            .map(|e| e.radius = radius)
+            .is_some()
+    }
+
+    /// Deletes the entities `player` owned that go with their owner
+    /// ([`Orphan::DeleteOnDisconnect`]); the player left the server. Its
+    /// other entities hand over at the next [`Registry::rebalance`].
+    pub fn owner_left(&mut self, player: PlayerId) -> Vec<EntityId> {
+        let gone: Vec<EntityId> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.owner == Some(player) && e.orphan == Orphan::DeleteOnDisconnect)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &gone {
+            self.entities.remove(id);
+        }
+        gone
+    }
+
+    /// The nearest of `viewers` that may own `e`.
     fn nearest(e: &Entity, viewers: &[Viewer], radius: f32) -> Option<PlayerId> {
         viewers
             .iter()
-            .filter(|v| v.bucket == e.bucket)
+            .filter(|v| e.reaches(v, radius))
             .map(|v| (dist2(v.pos, e.state.pos), v.id))
-            .filter(|(d, _)| *d <= radius * radius)
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
             .map(|(_, id)| id)
     }
 
     /// Gives every entity a fitting owner: one that left (not in
-    /// `viewers`), is out of `radius` or in another bucket hands over to the
-    /// nearest that fits; an entity nobody can own is orphaned. Ownerless
-    /// kept entities get the nearest player that comes in range.
+    /// `viewers`), is out of range (the entity's own radius, or `radius`)
+    /// or in another bucket hands over to the nearest that fits; an entity
+    /// nobody can own is orphaned. Ownerless kept entities get the nearest
+    /// player that comes in range. A new owner counts its state's `seq`
+    /// from 0.
     pub fn rebalance(&mut self, viewers: &[Viewer], radius: f32) -> Vec<Change> {
         let mut changes = Vec::new();
         let mut gone = Vec::new();
         for (id, e) in &mut self.entities {
-            let fits = e.owner.is_some_and(|o| {
-                viewers.iter().any(|v| {
-                    v.id == o
-                        && v.bucket == e.bucket
-                        && dist2(v.pos, e.state.pos) <= radius * radius
-                })
-            });
+            let fits = e
+                .owner
+                .is_some_and(|o| viewers.iter().any(|v| v.id == o && e.reaches(v, radius)));
             if fits {
                 continue;
             }
+            let old = e.owner;
             match Self::nearest(e, viewers, radius) {
                 Some(n) => {
                     e.owner = Some(n);
-                    changes.push(Change::Owner(*id, Some(n)));
+                    e.state.seq = 0;
+                    changes.push(Change::Owner {
+                        id: *id,
+                        owner: Some(n),
+                        old,
+                    });
                 }
-                None if e.owner.is_none() => {}
+                None if old.is_none() => {}
                 None => match e.orphan {
                     Orphan::Delete => gone.push(*id),
-                    Orphan::Keep => {
+                    Orphan::DeleteOnDisconnect | Orphan::Keep => {
                         e.owner = None;
-                        changes.push(Change::Owner(*id, None));
+                        e.state.seq = 0;
+                        changes.push(Change::Owner {
+                            id: *id,
+                            owner: None,
+                            old,
+                        });
                     }
                 },
             }
@@ -195,11 +273,12 @@ impl Registry {
         changes
     }
 
-    /// The entities `v` sees: in its bucket, within `radius`.
+    /// The entities `v` sees: in its bucket, within the entity's own
+    /// radius or `radius`.
     pub fn in_scope(&self, v: &Viewer, radius: f32) -> HashSet<EntityId> {
         self.entities
             .iter()
-            .filter(|(_, e)| e.bucket == v.bucket && dist2(v.pos, e.state.pos) <= radius * radius)
+            .filter(|(_, e)| e.reaches(v, radius))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -257,8 +336,11 @@ impl Hub {
         self.buckets.insert(p, 0);
     }
 
-    pub fn left(&mut self, p: PlayerId) {
+    /// A player left: forgets its bucket and deletes the entities that go
+    /// with it (see [`Registry::owner_left`]).
+    pub fn left(&mut self, p: PlayerId) -> Vec<EntityId> {
         self.buckets.remove(&p);
+        self.registry.owner_left(p)
     }
 
     pub fn bucket(&self, p: PlayerId) -> u32 {
@@ -301,6 +383,7 @@ impl am_script_lua::EntityHost for Host {
             owner: None,
             bucket: 0,
             orphan: Orphan::Keep,
+            radius: None,
         })
     }
 
@@ -345,6 +428,18 @@ impl am_script_lua::EntityHost for Host {
             None => false,
         }
     }
+
+    fn orphan_mode(&self, id: EntityId) -> Option<u8> {
+        self.hub().registry.get(id).map(|e| e.orphan.mode())
+    }
+
+    fn set_orphan_mode(&self, id: EntityId, mode: u8) -> bool {
+        Orphan::from_mode(i64::from(mode)).is_some_and(|o| self.hub().registry.set_orphan(id, o))
+    }
+
+    fn set_culling_radius(&self, id: EntityId, radius: Option<f32>) -> bool {
+        self.hub().registry.set_radius(id, radius)
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +457,7 @@ mod tests {
             owner,
             bucket: 0,
             orphan,
+            radius: None,
         }
     }
 
@@ -411,6 +507,10 @@ mod tests {
         assert_eq!(r.get(id).unwrap().state.pos[0], 5.0);
     }
 
+    fn own(id: EntityId, owner: Option<PlayerId>, old: Option<PlayerId>) -> Change {
+        Change::Owner { id, owner, old }
+    }
+
     #[test]
     fn a_leaving_owner_hands_over_to_the_nearest_in_range() {
         let mut r = Registry::new();
@@ -419,7 +519,7 @@ mod tests {
         let v = [at(2, 100.0), at(3, -50.0), at(4, 1000.0)];
         assert_eq!(
             r.rebalance(&v, FOCUS_RADIUS),
-            vec![Change::Owner(id, Some(3))]
+            vec![own(id, Some(3), Some(1))]
         );
         // Nothing more to do while 3 stays.
         assert!(r.rebalance(&v, FOCUS_RADIUS).is_empty());
@@ -432,8 +532,50 @@ mod tests {
         let v = [at(1, 500.0), at(2, 10.0)];
         assert_eq!(
             r.rebalance(&v, FOCUS_RADIUS),
-            vec![Change::Owner(id, Some(2))]
+            vec![own(id, Some(2), Some(1))]
         );
+    }
+
+    #[test]
+    fn the_focus_radius_is_inclusive_and_ties_go_to_the_lower_id() {
+        let mut r = Registry::new();
+        let id = r.create(car([0.0; 3], Some(1), Orphan::Keep)).unwrap();
+        // Exactly 424 m away: still fits.
+        assert!(r.rebalance(&[at(1, 424.0)], FOCUS_RADIUS).is_empty());
+        // Half a metre more: 5 and 3 are both 10 m away; 3 wins.
+        let v = [at(1, 424.5), at(5, 10.0), at(3, -10.0)];
+        assert_eq!(
+            r.rebalance(&v, FOCUS_RADIUS),
+            vec![own(id, Some(3), Some(1))]
+        );
+    }
+
+    #[test]
+    fn an_owner_changing_bucket_hands_over_to_a_player_still_there() {
+        let mut r = Registry::new();
+        let id = r.create(car([0.0; 3], Some(1), Orphan::Delete)).unwrap();
+        let mut owner = at(1, 0.0);
+        owner.bucket = 3;
+        // 2 is further away but in the entity's bucket.
+        assert_eq!(
+            r.rebalance(&[owner, at(2, 300.0)], FOCUS_RADIUS),
+            vec![own(id, Some(2), Some(1))]
+        );
+    }
+
+    #[test]
+    fn a_new_owner_counts_state_from_zero() {
+        let mut r = Registry::new();
+        let id = r.create(car([0.0; 3], Some(1), Orphan::Keep)).unwrap();
+        let s = |seq| EntityState {
+            seq,
+            ..Default::default()
+        };
+        assert!(r.update(id, 1, s(500)));
+        r.rebalance(&[at(2, 5.0)], FOCUS_RADIUS);
+        assert_eq!(r.get(id).unwrap().owner, Some(2));
+        assert!(r.update(id, 2, s(1)), "the new owner's first update");
+        assert!(!r.update(id, 1, s(501)), "the old owner is ignored");
     }
 
     #[test]
@@ -441,20 +583,103 @@ mod tests {
         let mut r = Registry::new();
         let del = r.create(car([0.0; 3], Some(1), Orphan::Delete)).unwrap();
         let keep = r.create(car([0.0; 3], Some(1), Orphan::Keep)).unwrap();
-        let changes = r.rebalance(&[at(2, 2000.0)], FOCUS_RADIUS);
+        let on_dc = r
+            .create(car([0.0; 3], Some(1), Orphan::DeleteOnDisconnect))
+            .unwrap();
+        let changes = r.rebalance(&[at(1, 2000.0)], FOCUS_RADIUS);
         assert_eq!(
             changes,
-            vec![Change::Owner(keep, None), Change::Removed(del)]
+            vec![
+                own(keep, None, Some(1)),
+                own(on_dc, None, Some(1)),
+                Change::Removed(del)
+            ]
         );
         assert!(r.get(del).is_none());
         assert_eq!(r.get(keep).unwrap().owner, None);
         // Nobody near: nothing changes.
         assert!(r.rebalance(&[at(2, 2000.0)], FOCUS_RADIUS).is_empty());
-        // Someone comes in range: they own it.
+        // Someone comes in range: they own them.
         assert_eq!(
             r.rebalance(&[at(2, 20.0)], FOCUS_RADIUS),
-            vec![Change::Owner(keep, Some(2))]
+            vec![own(keep, Some(2), None), own(on_dc, Some(2), None)]
         );
+    }
+
+    #[test]
+    fn delete_mode_waits_for_a_first_owner() {
+        let mut r = Registry::new();
+        let id = r.create(car([0.0; 3], None, Orphan::Delete)).unwrap();
+        assert!(r.rebalance(&[at(2, 2000.0)], FOCUS_RADIUS).is_empty());
+        assert!(r.get(id).is_some());
+        r.rebalance(&[at(2, 10.0)], FOCUS_RADIUS);
+        assert_eq!(
+            r.rebalance(&[at(2, 2000.0)], FOCUS_RADIUS),
+            vec![Change::Removed(id)]
+        );
+    }
+
+    #[test]
+    fn delete_on_disconnect_goes_with_its_owner_only() {
+        let mut h = Hub::default();
+        h.joined(1);
+        h.joined(2);
+        let mine = h
+            .registry
+            .create(car([0.0; 3], Some(1), Orphan::DeleteOnDisconnect))
+            .unwrap();
+        let theirs = h
+            .registry
+            .create(car([0.0; 3], Some(2), Orphan::DeleteOnDisconnect))
+            .unwrap();
+        let kept = h
+            .registry
+            .create(car([0.0; 3], Some(1), Orphan::Keep))
+            .unwrap();
+        // 2 is right there, but the entity still goes with 1.
+        assert_eq!(h.left(1), vec![mine]);
+        assert!(h.registry.get(mine).is_none());
+        assert_eq!(h.bucket(1), 0);
+        assert!(!h.buckets.contains_key(&1));
+        // The rest hand over as usual.
+        assert_eq!(
+            h.registry.rebalance(&[at(2, 0.0)], FOCUS_RADIUS),
+            vec![own(kept, Some(2), Some(1))]
+        );
+        assert!(h.registry.get(theirs).is_some());
+    }
+
+    #[test]
+    fn orphan_modes_use_fivem_numbers() {
+        for m in 0..3 {
+            assert_eq!(Orphan::from_mode(m).unwrap().mode(), m as u8);
+        }
+        assert_eq!(Orphan::from_mode(0), Some(Orphan::Delete));
+        assert_eq!(Orphan::from_mode(2), Some(Orphan::Keep));
+        assert_eq!(Orphan::from_mode(3), None);
+        assert_eq!(Orphan::from_mode(-1), None);
+    }
+
+    #[test]
+    fn an_entity_radius_sets_its_scope_and_ownership_range() {
+        let mut r = Registry::new();
+        let id = r.create(car([0.0; 3], Some(1), Orphan::Keep)).unwrap();
+        assert!(r.set_radius(id, Some(50.0)));
+        assert!(!r.set_radius(99, Some(50.0)));
+        // 1 at 100 m no longer sees or owns it; 2 at 40 m does.
+        assert!(r.in_scope(&at(1, 100.0), FOCUS_RADIUS).is_empty());
+        assert!(r.in_scope(&at(2, 40.0), FOCUS_RADIUS).contains(&id));
+        assert_eq!(
+            r.rebalance(&[at(1, 100.0), at(2, 40.0)], FOCUS_RADIUS),
+            vec![own(id, Some(2), Some(1))]
+        );
+        // Larger than the default: seen from 1000 m.
+        r.set_radius(id, Some(2000.0));
+        assert!(r.in_scope(&at(3, 1000.0), FOCUS_RADIUS).contains(&id));
+        // Back to the default.
+        r.set_radius(id, None);
+        assert!(r.in_scope(&at(3, 1000.0), FOCUS_RADIUS).is_empty());
+        assert!(r.in_scope(&at(3, 400.0), FOCUS_RADIUS).contains(&id));
     }
 
     #[test]
@@ -469,14 +694,14 @@ mod tests {
         owner.bucket = 7;
         assert_eq!(
             r.rebalance(&[owner, other], FOCUS_RADIUS),
-            vec![Change::Owner(id, None)]
+            vec![own(id, None, Some(1))]
         );
         // The entity follows them into bucket 7.
         r.set_bucket(id, 7);
         assert!(r.in_scope(&other, FOCUS_RADIUS).contains(&id));
         assert_eq!(
             r.rebalance(&[owner, other], FOCUS_RADIUS),
-            vec![Change::Owner(id, Some(1))]
+            vec![own(id, Some(1), None)]
         );
     }
 

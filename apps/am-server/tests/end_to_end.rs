@@ -996,3 +996,129 @@ async fn player_connecting_refuses_and_defers() {
         .unwrap();
     assert_eq!(a.players.len(), 2);
 }
+
+/// Reads chat lines until every one of `want` came, in any order.
+async fn chats(s: &mut Session, want: &[String]) {
+    let mut left: Vec<&String> = want.iter().collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !left.is_empty() {
+            if let ServerMsg::Chat { text, .. } = s.next().await.unwrap().expect("session ended") {
+                left.retain(|w| **w != text);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never got {left:?}"));
+}
+
+/// Ownership moving when the owner leaves, orphan modes, the owner change
+/// event and an entity's own culling radius.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entity_owners_migrate_orphan_modes_and_culling_radius() {
+    use am_protocol::EntityState;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/cars/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/cars/s.lua",
+        r#"
+        RegisterCommand("spawn", function(src)
+            KEEP = CreateVehicle("adder", 0.0, 0.0, 10.0)
+            GONE = CreateVehicle("adder", 5.0, 0.0, 10.0)
+            SetEntityOrphanMode(GONE, 1)
+            SendChatMessage(src, "modes " .. GetEntityOrphanMode(KEEP) .. " " .. GetEntityOrphanMode(GONE)
+                .. " " .. tostring(pcall(SetEntityOrphanMode, KEEP, 7)) .. " " .. tostring(SetEntityOrphanMode(999, 0)))
+        end)
+        RegisterCommand("far", function(src)
+            FAR = CreateObject("prop_bench", 2000.0, 0.0, 10.0)
+            SendChatMessage(src, "far " .. tostring(SetEntityDistanceCullingRadius(FAR, 5000.0))
+                .. " " .. tostring(pcall(SetEntityDistanceCullingRadius, FAR, -1)))
+        end)
+        RegisterCommand("cull", function(src)
+            SetEntityDistanceCullingRadius(FAR, 0)
+        end)
+        RegisterCommand("where", function(src)
+            local x, y, z = GetEntityCoords(KEEP)
+            SendChatMessage(src, string.format("%.0f %.0f %.0f owner %s cars %d", x, y, z,
+                tostring(NetworkGetEntityOwner(KEEP)), #GetAllVehicles()))
+        end)
+        AddEventHandler("entityOwnerChanged", function(id, owner, old)
+            SendChatMessage(-1, "owner " .. id .. " " .. tostring(owner) .. " " .. tostring(old))
+        end)
+        AddEventHandler("entityRemoved", function(id) SendChatMessage(-1, "removed " .. id) end)
+        "#,
+    );
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["cars".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let mut b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
+    let (alice, bob) = (a.player_id, b.player_id);
+    for _ in 0..3 {
+        a.send_state([0.0, 0.0, 10.0], [0.0; 3], 0.0);
+        b.send_state([100.0, 0.0, 10.0], [0.0; 3], 0.0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let cmd = |line: &str| ClientMsg::Command { line: line.into() };
+
+    // Alice, the nearest, owns both cars; every change is an event.
+    a.send(&cmd("spawn")).await.unwrap();
+    chats(&mut a, &["modes 2 1 false false".into()]).await;
+    chats(
+        &mut b,
+        &[
+            format!("owner 1 {alice} nil"),
+            format!("owner 2 {alice} nil"),
+        ],
+    )
+    .await;
+    // Alice drives the first car far into its sequence.
+    for seq in 48..=50 {
+        let s = EntityState {
+            seq,
+            pos: [1.0, 0.0, 10.0],
+            ..Default::default()
+        };
+        a.state_sender().send_entity(1, s);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // An object 2 km away, seen from 5 km: Bob, the nearer, gets and owns it.
+    a.send(&cmd("far")).await.unwrap();
+    chats(&mut a, &["far true false".into()]).await;
+    chats(&mut b, &[format!("owner 3 {bob} nil")]).await;
+    // Back to the default radius: out of everyone's range and ownerless.
+    a.send(&cmd("cull")).await.unwrap();
+    chats(&mut b, &[format!("owner 3 nil {bob}")]).await;
+
+    // Alice leaves: her mode-1 car goes with her, Bob takes the other.
+    a.close("bye").await;
+    chats(
+        &mut b,
+        &["removed 2".into(), format!("owner 1 {bob} {alice}")],
+    )
+    .await;
+    // Bob's first states count, though Alice's sequence was higher.
+    for seq in 1..=3 {
+        let s = EntityState {
+            seq,
+            pos: [7.0, 0.0, 10.0],
+            ..Default::default()
+        };
+        b.state_sender().send_entity(1, s);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    b.send(&cmd("where")).await.unwrap();
+    chats(&mut b, &[format!("7 0 10 owner {bob} cars 1")]).await;
+}

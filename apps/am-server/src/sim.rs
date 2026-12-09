@@ -592,6 +592,8 @@ impl Sim {
         self.shared.info.write().unwrap().players = self.players.len() as u16;
         info!(id, name = %p.name, reason, "player left");
         self.store.lock().unwrap().drop_bag(&format!("player:{id}"));
+        // Entities that go with their owner are deleted now; the next step
+        // tells clients and scripts, and hands the rest over.
         self.hub().left(id);
         for other in self.players.values_mut() {
             other.seen.remove(&id);
@@ -873,13 +875,15 @@ impl Sim {
             })
             .collect();
         let mut msgs: Vec<(PlayerId, ServerMsg)> = Vec::new();
+        let mut owner_events = Vec::new();
         for c in hub.registry.rebalance(&viewers, entities::FOCUS_RADIUS) {
-            if let entities::Change::Owner(id, owner) = c {
+            if let entities::Change::Owner { id, owner, old } = c {
                 for (pid, p) in &self.players {
                     if p.scope.knows(id) {
                         msgs.push((*pid, ServerMsg::EntityOwner { id, owner }));
                     }
                 }
+                owner_events.push((id, owner, old));
             }
         }
         let mut datagrams = Vec::new();
@@ -926,6 +930,15 @@ impl Sim {
             if let Some(p) = self.players.get(&id) {
                 let _ = p.out.try_send(Out::Datagram(d));
             }
+        }
+        let player = |p: Option<PlayerId>| p.map_or(Value::Nil, |p| Value::Int(i64::from(p)));
+        for (id, owner, old) in owner_events {
+            self.emit(
+                "entityOwnerChanged",
+                None,
+                vec![Value::Int(i64::from(id)), player(owner), player(old)],
+                false,
+            );
         }
     }
 

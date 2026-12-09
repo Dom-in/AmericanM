@@ -236,11 +236,18 @@ the players that can see it.
 - **Ownership.** A new entity has no owner until a player is within 424 m
   in its routing bucket; then the nearest one owns it. When the owner
   leaves, goes out of range or changes bucket, the nearest fitting player
-  takes over. Script-made entities nobody can own are kept where they
-  are, without an owner.
+  takes over (ties go to the lower player id). `entityOwnerChanged`
+  tells server scripts. A new owner's state updates count from 0 again.
+- **Orphans.** What happens when the owner is gone and nobody else is in
+  range is the entity's orphan mode (`SetEntityOrphanMode`, FiveM's
+  numbers): `2` (the default for script-made entities) keeps it where it
+  is without an owner until a player comes in range; `0` deletes it (one
+  that never had an owner waits for its first); `1` keeps it, but deletes
+  it as soon as its owner leaves the server, even if others are near.
 - **Scope.** A player sees the entities within 424 m in its own routing
   bucket. Entering and leaving that range creates and removes them on
-  that client.
+  that client. `SetEntityDistanceCullingRadius` gives one entity its own
+  range, for seeing and owning it.
 - **Routing buckets.** Players and entities only see others in the same
   bucket (0 by default).
 - **Players.** A player gets the positions of the players in its bucket
@@ -262,6 +269,8 @@ the players that can see it.
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
 | `SetEntityRoutingBucket(id, bucket)`, `GetEntityRoutingBucket(id)` | |
 | `SetPlayerRoutingBucket(id, bucket)`, `GetPlayerRoutingBucket(id)` | |
+| `SetEntityOrphanMode(id, mode)`, `GetEntityOrphanMode(id)` | `mode`: 0 delete when nobody can own it, 1 delete when its owner leaves, 2 keep. Other modes raise an error. The setter returns true if the entity exists; the getter nil if not |
+| `SetEntityDistanceCullingRadius(id, radius)` | Metres within which players see (and may own) it; 0 goes back to 424. Negative or not finite raises an error. True if the entity exists |
 
 The registry and its network messages work, and client scripts can read
 the entities in their scope. The game client does not yet make these
@@ -414,6 +423,7 @@ Built-in server events:
 | `chatMessage(name, text)` | |
 | `onResourceStart(name)`, `onResourceStop(name)` | |
 | `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
+| `entityOwnerChanged(id, owner, previous)` | An entity got a new owner; `owner` is nil when it was orphaned and kept, `previous` nil when it had none. Not for deleted entities (`entityRemoved` covers them) |
 | `playerEnteredScope(data)`, `playerLeftScope(data)` | `data.player` came into (or left) the scope of `data["for"]` (see [Entities and routing buckets](#entities-and-routing-buckets)); both are ids as strings, as in FiveM. A player who disconnects leaves no `playerLeftScope`; `playerDropped` covers it |
 
 ### Joining
