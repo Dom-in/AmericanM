@@ -33,7 +33,7 @@ One page per function, FiveM-style, is in [natives/](../natives/README.md).
 
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
 - [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports, JSON and other FiveM names
-- [Server functions](#server-functions)
+- [Server functions](#server-functions): resource KVP, permissions, entities and routing buckets
 - [Client functions](#client-functions): loading screen, controls
 - [Events](#events)
 - [Values](#values)
@@ -47,9 +47,13 @@ another's globals.
 **Libraries available:** `string` (without `string.dump`), `table`, `math`,
 `utf8` and `coroutine`.
 
-**Removed:** `io`, `os`, `package`/`require`, `debug`, `load`,
+**Server only:** `os.time`, `os.date`, `os.clock` and `os.difftime` (see
+[Server functions](#server-functions)); the rest of `os` is not there.
+
+**Removed:** `io`, the rest of `os`, `package`/`require`, `debug`, `load`,
 `loadstring`, `dofile`, `loadfile`, `collectgarbage` and loading bytecode. So
-a script cannot touch files, start programs or load native code.
+a script cannot touch files (other than its resource's, through
+`SaveResourceFile`), start programs or load native code.
 
 | Limit | Server | Client | What happens past it |
 |---|---|---|---|
@@ -111,6 +115,8 @@ game_mode = "race"
 |---|---|---|
 | `GetConvar(name, default?)` | both | The value as text, or `default` (or `""`). Clients see replicated ConVars only |
 | `GetConvarInt(name, default?)` | both | The value as an integer, or `default` (or 0) when unset or not a number |
+| `GetConvarFloat(name, default?)` | both | The value as a number, or `default` (or 0.0) when unset or not a finite number |
+| `GetConvarBool(name, default?)` | both | `true` for `true`, `1`, `yes` or `on`, `false` for `false`, `0`, `no` or `off` (any case); otherwise `default` (or false) |
 | `SetConvar(name, value)` | server | Server only |
 | `SetConvarReplicated(name, value)` | server | Also sent to every client, now and when they join |
 
@@ -178,6 +184,7 @@ local balance = exports.bank:deposit(source, 25)
 |---|---|
 | `exports(name, fn)` | Makes `fn` callable from other resources as `name`; again with the same name replaces it |
 | `exports.res:name(...)`, `exports["res"].name(...)` | Calls it and returns its results. An error in it, a missing resource or a missing export raises a Lua error in the caller (catch it with `pcall`) |
+| `GetInvokingResource()` | Inside a function another resource called through `exports`: that resource's name. Anywhere else nil (events do not say which resource sent them) |
 
 The called function runs with its own resource's time limit. Exports
 that call each other can nest up to 16 deep. A resource's exports go away
@@ -225,6 +232,69 @@ Nesting in JSON is limited to 32 levels.
 | `GetNumResourceMetadata(name, key)`, `GetResourceMetadata(name, key, i)` | A resource's `[metadata]` values (`i` from 0), as FiveM's map resources use them |
 | `LoadResourceFile(name, path)` | A file of a resource as a string, or nil. The path is relative and cannot leave the resource's folder; files over 16 MiB give nil |
 | `PerformHttpRequest(url, cb, method?, data?, headers?)` | Calls a web service (http or https) off the server's thread; `cb(status, body, headers, errorData)` runs on a later tick. A 2xx or 3xx answer gives its body; others give nil and the body as `errorData`; no answer gives status 0 and the reason. Header names in `headers` are lowercase. Up to 32 requests in flight per resource, 30 s timeout, bodies up to 16 MiB |
+| `SaveResourceFile(name, path, data, length?)` | Writes `data` (its first `length` bytes, if given) to a file of the calling resource, replacing it whole; missing folders are made. Only the resource's own folder: another resource's `name`, a path that leaves the folder (also through a link), `resource.toml` or more than 16 MiB give false and a line in the log. Client files written this way reach clients when the resource restarts |
+| `GetResourcePath(name)` | The resource's folder on the server's disk, as a full path, or nil |
+| `IsPlayerAceAllowed(id, permission)` | Whether the player holds `permission` (see [Permissions](#permissions)); false for no such player |
+| `IsAceAllowed(permission)` | Whether this resource (principal `resource.<name>`) holds `permission` |
+| `GetGameName()` | `"gta6"`: the game AmericanM runs |
+| `os.time(t?)`, `os.date(format?, t?)`, `os.difftime(a, b)` | Lua's own, in UTC (a leading `!` changes nothing). `os.date` knows `*t` and the usual `%` codes (`%Y %m %d %H %M %S %p %A %B %j %F %T %c` and more); an unknown code is an error. `os.time(t)` rolls over out-of-range fields, as Lua does |
+| `os.clock()` | Seconds since the resource's Lua state was made, with a fraction: for measuring how long something takes |
+
+### Resource KVP
+
+Keys and values a resource keeps across restarts, as FiveM's resource KVP.
+Each resource has its own store, saved to `data/kvp/<resource>.json` in
+the server's folder when something changed (once a tick) and when the
+resource stops. Keys are 1 to 256 bytes; a string value at most 64 KiB;
+all of one resource's keys and values together at most 8 MiB.
+
+| Function | Notes |
+|---|---|
+| `SetResourceKvp(key, text)`, `SetResourceKvpInt(key, n)`, `SetResourceKvpFloat(key, x)` | Stores a value (replacing any value of the key). Past a limit, or a float that is not finite, raises an error |
+| `GetResourceKvpString(key)` | The text, or nil. A number is given as text |
+| `GetResourceKvpInt(key)`, `GetResourceKvpFloat(key)` | The number, or 0 when missing. Text is read as a number when it is one |
+| `DeleteResourceKvp(key)` | |
+| `StartFindKvp(prefix)`, `FindKvp(handle)`, `EndFindKvp(handle)` | Walk the keys starting with `prefix`, in sorted order: `FindKvp` gives the next key, then nil |
+| `GetResourceKvpKeys(prefix?)` | AmericanM's own: the same keys as a list |
+
+```lua
+local visits = GetResourceKvpInt("visits") + 1
+SetResourceKvpInt("visits", visits)
+
+local h = StartFindKvp("cash:")
+repeat
+    local key = FindKvp(h)
+    if key then print(key, GetResourceKvpInt(key)) end
+until not key
+EndFindKvp(h)
+```
+
+### Permissions
+
+Players and resources (principals) belong to groups, and groups are
+granted dotted permission names; a grant covers the names below it
+(`command` covers `command.kick`). They are set in `server.toml`
+(`[permissions.principals]` and `[permissions.groups]`) and, while the
+server runs, with these console lines (FiveM's names, also from
+`ExecuteCommand`):
+
+| Line | Notes |
+|---|---|
+| `add_ace <who> <permission> allow` | `who` is `group.<name>`, a player (`identifier.key:<hex>` or `key:<hex>`) or `resource.<name>` |
+| `remove_ace <who> <permission>` | Takes a grant back |
+| `add_principal <player or resource> group.<name>` | Puts it in the group |
+| `remove_principal <player or resource> group.<name>` | |
+
+Changes from the console last until the server stops. Only grants exist:
+`deny` is refused, and groups cannot be put inside groups.
+
+```lua
+local player = source
+ExecuteCommand("add_ace group.mod command.kick allow")
+ExecuteCommand("add_principal identifier." .. GetPlayerIdentifier(player) .. " group.mod")
+-- The lines run after this call, so ask later:
+SetTimeout(0, function() print(IsPlayerAceAllowed(player, "command.kick")) end)  -- true
+```
 
 ### Entities and routing buckets
 
@@ -421,7 +491,9 @@ Built-in server events:
 | `playerJoining` | `source` is the new player |
 | `playerDropped(reason)` | `source` is the player who left |
 | `chatMessage(name, text)` | |
+| `onResourceStarting(name)` | Before a resource starts (it is not running yet, so it does not hear its own). `CancelEvent()` in a handler keeps it from starting |
 | `onResourceStart(name)`, `onResourceStop(name)` | |
+| `onServerResourceStart(name)`, `onServerResourceStop(name)` | Right after `onResourceStart` and `onResourceStop`, with the same name |
 | `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
 | `entityOwnerChanged(id, owner, previous)` | An entity got a new owner; `owner` is nil when it was orphaned and kept, `previous` nil when it had none. Not for deleted entities (`entityRemoved` covers them) |
 | `playerEnteredScope(data)`, `playerLeftScope(data)` | `data.player` came into (or left) the scope of `data["for"]` (see [Entities and routing buckets](#entities-and-routing-buckets)); both are ids as strings, as in FiveM. A player who disconnects leaves no `playerLeftScope`; `playerDropped` covers it |

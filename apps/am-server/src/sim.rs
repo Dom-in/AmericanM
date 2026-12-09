@@ -124,6 +124,9 @@ pub struct Sim {
     command_depth: u32,
     /// The server resources' `exports`.
     exports: am_script_lua::exports::SharedExports,
+    /// Who may do what: the config's permissions and what the console
+    /// added since (`add_ace`, `add_principal`).
+    permissions: perms::SharedPermissions,
 }
 
 /// Every known resource's metadata and which are started, shared with the
@@ -187,6 +190,32 @@ impl am_script_lua::ResourceHost for ResourceIndex {
         // Clone out so a slow disk read does not hold the lock.
         let r = self.0.read().unwrap().resources.get(name).cloned()?;
         r.read_file(path)
+    }
+    fn path(&self, name: &str) -> Option<String> {
+        let d = self.0.read().unwrap();
+        let dir = &d.resources.get(name)?.dir;
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
+        Some(dir.to_string_lossy().into_owned())
+    }
+    fn write_file(&self, name: &str, path: &str, data: &[u8]) -> Result<(), String> {
+        let r = self
+            .0
+            .read()
+            .unwrap()
+            .resources
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("no resource named {name}"))?;
+        r.write_file(path, data)
+    }
+}
+
+/// The scripts' ACE checks, on the server's permissions.
+struct PermissionCheck(perms::SharedPermissions);
+
+impl am_script_lua::PermissionHost for PermissionCheck {
+    fn allowed(&self, principal: &str, permission: &str) -> bool {
+        perms::allowed(&self.0.read().unwrap(), Some(principal), permission)
     }
 }
 
@@ -258,6 +287,7 @@ impl Sim {
             cfg.world.minute_ms,
             cfg.world.weather.clone(),
         );
+        let permissions = Arc::new(std::sync::RwLock::new(cfg.permissions.clone()));
         Ok(Self {
             cfg,
             dir,
@@ -288,6 +318,7 @@ impl Sim {
             resource_index: ResourceIndex::default(),
             command_depth: 0,
             exports: Default::default(),
+            permissions,
         })
     }
 
@@ -1223,7 +1254,7 @@ impl Sim {
             .map(|p| p.principal.clone());
         if restricted
             && !perms::allowed(
-                &self.cfg.permissions,
+                &self.permissions.read().unwrap(),
                 principal.as_deref(),
                 &format!("command.{name}"),
             )
@@ -1272,6 +1303,9 @@ impl Sim {
     }
 
     fn start_one(&mut self, name: &str) -> Result<(), String> {
+        if !self.resource_starting(name) {
+            return Err("a resource cancelled its start (onResourceStarting)".into());
+        }
         // Started for the scripts from the moment they run.
         self.resource_index.set_started(name, true);
         let r = self.start_scripts(name);
@@ -1293,6 +1327,8 @@ impl Sim {
         lua.install_resources(Arc::new(self.resource_index.clone()))
             .map_err(|e| e.to_string())?;
         lua.install_exports(self.exports.clone())
+            .map_err(|e| e.to_string())?;
+        lua.install_permissions(Arc::new(PermissionCheck(self.permissions.clone())))
             .map_err(|e| e.to_string())?;
         lua.open_kvp(
             self.dir
@@ -1333,13 +1369,42 @@ impl Sim {
         for (n, s, a, f) in self.apply(actions) {
             self.emit(&n, s, a, f);
         }
-        self.emit(
-            "onResourceStart",
-            None,
-            vec![Value::Str(name.into())],
-            false,
-        );
+        for event in ["onResourceStart", "onServerResourceStart"] {
+            self.emit(event, None, vec![Value::Str(name.into())], false);
+        }
         Ok(())
+    }
+
+    /// `onResourceStarting(name)` to the running resources; false when one
+    /// of them called `CancelEvent`.
+    fn resource_starting(&mut self, name: &str) -> bool {
+        let args = [Value::Str(name.into())];
+        let world = self.world();
+        let mut actions = Vec::new();
+        let mut cancelled = false;
+        for r in &self.order {
+            let res = &self.running[r];
+            if !res.lua.has_handlers("onResourceStarting") {
+                continue;
+            }
+            res.lua.set_world(world.clone());
+            let (acts, errs, c) = res.lua.dispatch_cancellable("onResourceStarting", &args);
+            for e in errs {
+                warn!(resource = %r, event = "onResourceStarting", "script error: {e}");
+            }
+            if c {
+                info!(resource = %r, "cancelled the start of {name}");
+            }
+            cancelled |= c;
+            actions.extend(acts);
+        }
+        for r in &self.order {
+            actions.extend(self.running[r].lua.take_pending());
+        }
+        for (n, s, a, f) in self.apply(actions) {
+            self.emit(&n, s, a, f);
+        }
+        !cancelled
     }
 
     /// Stops `name` and, first, everything running that depends on it.
@@ -1368,7 +1433,9 @@ impl Sim {
     }
 
     fn stop_one(&mut self, name: &str) {
-        self.emit("onResourceStop", None, vec![Value::Str(name.into())], false);
+        for event in ["onResourceStop", "onServerResourceStop"] {
+            self.emit(event, None, vec![Value::Str(name.into())], false);
+        }
         self.exports.remove(name);
         if let Some(r) = self.running.remove(name)
             && let Err(e) = r.lua.flush_kvp()
@@ -1403,7 +1470,7 @@ impl Sim {
             "" => {}
             "help" => info!(
                 "commands: status, players, time [HH[:MM]], timescale <ms>, weather <name>, say <text>, kick <id> [reason], ban <id> [reason], unban <key:...>, \
-                 set|setr <convar> <value>, convars, state,                  resources, start|stop|restart|ensure <resource>, refresh, perf, quit; anything else runs a resource command"
+                 set|setr <convar> <value>, convars, state,                  resources, start|stop|restart|ensure <resource>, refresh, add_ace|remove_ace <who> <permission> allow, add_principal|remove_principal <who> group.<name>, perf, quit; anything else runs a resource command"
             ),
             "set" | "setr" => {
                 let r = self
@@ -1580,6 +1647,14 @@ impl Sim {
                 }
             }
             "refresh" => self.refresh(),
+            "add_ace" | "remove_ace" | "add_principal" | "remove_principal" => {
+                let r = perms::console(&mut self.permissions.write().unwrap(), &cmd, &args);
+                match r {
+                    Some(Ok(text)) => info!("{text}"),
+                    Some(Err(e)) => warn!("{cmd}: {e}"),
+                    None => {}
+                }
+            }
             "perf" => {
                 let s = &self.stats;
                 let secs = s.since.map_or(1.0, |t| t.elapsed().as_secs_f64()).max(1e-3);

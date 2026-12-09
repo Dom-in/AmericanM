@@ -274,6 +274,27 @@ pub fn install(
             Ok(v.or(default).unwrap_or(0))
         })?,
     )?;
+    let s = store.clone();
+    g.set(
+        "GetConvarFloat",
+        lua.create_function(move |_, (name, default): (String, Option<f64>)| {
+            let v = s
+                .lock()
+                .unwrap()
+                .convar(&name)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|f| f.is_finite());
+            Ok(v.or(default).unwrap_or(0.0))
+        })?,
+    )?;
+    let s = store.clone();
+    g.set(
+        "GetConvarBool",
+        lua.create_function(move |_, (name, default): (String, Option<bool>)| {
+            let v = s.lock().unwrap().convar(&name).and_then(convar_bool);
+            Ok(v.or(default).unwrap_or(false))
+        })?,
+    )?;
     if writable {
         for (fname, replicated) in [("SetConvar", false), ("SetConvarReplicated", true)] {
             let s = store.clone();
@@ -301,6 +322,16 @@ pub fn install(
         }
     }
     lua.create_registry_value(notify)
+}
+
+/// A ConVar read as a switch: `true`/`1`/`yes`/`on` or
+/// `false`/`0`/`no`/`off` (any case); anything else is no answer.
+fn convar_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// Runs the state bag change handlers `install` set up for one change.
@@ -334,6 +365,30 @@ mod tests {
         assert!(s.replicated().is_empty());
         assert_eq!(s.convar("sv_hostname"), Some("Mine"));
         assert!(s.set_convar("bad name", "x", false).is_err());
+    }
+
+    #[test]
+    fn convars_read_as_floats_and_switches() {
+        let store = SharedStore::default();
+        {
+            let mut s = store.lock().unwrap();
+            s.set_convar("rate", " 1.5 ", false).unwrap();
+            s.set_convar("big", "inf", false).unwrap();
+            s.set_convar("pvp", "TRUE", false).unwrap();
+            s.set_convar("debug", "0", false).unwrap();
+            s.set_convar("odd", "maybe", false).unwrap();
+        }
+        let lua = mlua::Lua::new();
+        install(&lua, store, true).unwrap();
+        let v: (f64, f64, f64, f64, bool, bool, bool, bool, bool) = lua
+            .load(
+                r#"return GetConvarFloat("rate"), GetConvarFloat("big", 2.5), GetConvarFloat("none"),
+                          GetConvarFloat("pvp", -1), GetConvarBool("pvp"), GetConvarBool("debug", true),
+                          GetConvarBool("odd", true), GetConvarBool("none"), GetConvarBool("none", true)"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(v, (1.5, 2.5, 0.0, -1.0, true, false, true, false, true));
     }
 
     #[test]

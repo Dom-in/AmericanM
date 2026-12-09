@@ -36,6 +36,8 @@ struct Entry {
 pub struct Exports {
     entries: Mutex<HashMap<String, Entry>>,
     depth: AtomicUsize,
+    /// The export calls in progress, innermost last: (callee, caller).
+    calls: Mutex<Vec<(String, String)>>,
 }
 
 pub type SharedExports = Arc<Exports>;
@@ -77,8 +79,25 @@ impl Exports {
         Ok(())
     }
 
-    /// Calls `resource`'s export `name` with `args`, from another resource.
-    pub fn call(&self, resource: &str, name: &str, args: Vec<Value>) -> mlua::Result<Vec<Value>> {
+    /// The resource whose export call is running `resource` now, if the
+    /// innermost call in progress is one into `resource`
+    /// (`GetInvokingResource`).
+    pub fn invoker(&self, resource: &str) -> Option<String> {
+        let calls = self.calls.lock().unwrap();
+        calls
+            .last()
+            .filter(|(callee, _)| callee == resource)
+            .map(|(_, caller)| caller.clone())
+    }
+
+    /// Calls `resource`'s export `name` with `args`, from `caller`.
+    pub fn call(
+        &self,
+        caller: &str,
+        resource: &str,
+        name: &str,
+        args: Vec<Value>,
+    ) -> mlua::Result<Vec<Value>> {
         let (lua, f, arm) = {
             let m = self.entries.lock().unwrap();
             let e = m.get(resource).ok_or_else(|| no_export(resource, name))?;
@@ -95,12 +114,17 @@ impl Exports {
             return Err(mlua::Error::runtime("exports call each other too deeply"));
         }
         arm();
+        self.calls
+            .lock()
+            .unwrap()
+            .push((resource.to_owned(), caller.to_owned()));
         let r = args
             .iter()
             .map(|v| crate::from_value(&lua, v))
             .collect::<mlua::Result<MultiValue>>()
             .and_then(|a| f.call::<MultiValue>(a))
             .and_then(|out| out.iter().map(|v| crate::to_value(v, 0)).collect());
+        self.calls.lock().unwrap().pop();
         self.depth.fetch_sub(1, Ordering::SeqCst);
         r.map_err(|e| mlua::Error::runtime(format!("export {resource}.{name}: {}", message(&e))))
     }
@@ -177,6 +201,12 @@ pub fn install(
     arm: Arc<dyn Fn() + Send + Sync>,
 ) -> mlua::Result<()> {
     let (res, ex) = (resource.to_owned(), exports.clone());
+    let (me, ex2) = (resource.to_owned(), exports.clone());
+    lua.globals().set(
+        "GetInvokingResource",
+        lua.create_function(move |_, ()| Ok(ex2.invoker(&me)))?,
+    )?;
+    let caller = resource.to_owned();
     let add = lua.create_function(move |lua, (name, f): (String, Function)| {
         if name.is_empty() || name.len() > 64 {
             return Err(mlua::Error::runtime("export names are 1-64 bytes"));
@@ -189,7 +219,7 @@ pub fn install(
                 .iter()
                 .map(|v| crate::to_value(v, 0))
                 .collect::<mlua::Result<Vec<_>>>()
-                .and_then(|args| exports.call(&target, &name, args))
+                .and_then(|args| exports.call(&caller, &target, &name, args))
                 .and_then(|out| {
                     out.iter()
                         .map(|v| crate::from_value(lua, v))
@@ -259,6 +289,43 @@ mod tests {
         assert!(ex.has("bank", "pay"));
         ex.remove("bank");
         assert!(err("exports.bank:balance(3)").contains("no export"));
+    }
+
+    #[test]
+    fn the_callee_knows_who_called() {
+        let ex = SharedExports::default();
+        let bank = lua_with(&ex, "bank");
+        let shop = lua_with(&ex, "shop");
+        let audit = lua_with(&ex, "audit");
+        audit
+            .load(r#"exports("who", function() return GetInvokingResource() end)"#)
+            .exec()
+            .unwrap();
+        bank.load(
+            r#"
+            exports("who", function() return GetInvokingResource() end)
+            exports("nested", function()
+                local inner = exports.audit:who()
+                return inner, GetInvokingResource()
+            end)
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let (direct, inner, after, outside): (String, String, String, Option<String>) = shop
+            .load(
+                r#"local d = exports.bank:who()
+                   local i, a = exports.bank:nested()
+                   return d, i, a, GetInvokingResource()"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(
+            (direct.as_str(), inner.as_str(), after.as_str()),
+            ("shop", "bank", "shop")
+        );
+        assert_eq!(outside, None);
+        assert_eq!(ex.invoker("bank"), None);
     }
 
     #[test]

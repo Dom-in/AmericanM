@@ -1122,3 +1122,84 @@ async fn entity_owners_migrate_orphan_modes_and_culling_radius() {
     b.send(&cmd("where")).await.unwrap();
     chats(&mut b, &[format!("7 0 10 owner {bob} cars 1")]).await;
 }
+
+/// What FiveM resources port with: `onResourceStarting` (cancelled),
+/// `onServerResourceStart`, `SaveResourceFile`, `GetResourcePath`,
+/// `add_ace` / `add_principal` and the ACE checks.
+#[tokio::test]
+async fn ported_resources_guard_starts_save_files_and_check_aces() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["blocked", "extra"] {
+        write(
+            dir.path(),
+            &format!("resources/{name}/resource.toml"),
+            "[server]\nscripts=[\"s.lua\"]\n",
+        );
+        write(dir.path(), &format!("resources/{name}/s.lua"), "");
+    }
+    write(
+        dir.path(),
+        "resources/guard/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/guard/s.lua",
+        r#"
+        local started = {}
+        AddEventHandler("onResourceStarting", function(name)
+            if name == "blocked" then CancelEvent() end
+        end)
+        AddEventHandler("onServerResourceStart", function(name) started[#started + 1] = name end)
+        RegisterCommand("setup", function(src)
+            local saved = SaveResourceFile("guard", "saves/note.txt", "kept!", 4)
+            local escaped = SaveResourceFile("guard", "../note.txt", "no")
+            ExecuteCommand("add_ace resource.guard bank.pay allow")
+            ExecuteCommand("add_ace group.vip lounge allow")
+            ExecuteCommand("add_principal identifier." .. GetPlayerIdentifier(src) .. " group.vip")
+            StartResource("blocked")
+            StartResource("extra")
+            SendChatMessage(src, tostring(saved) .. " " .. tostring(escaped) .. " "
+                .. tostring(IsAceAllowed("bank.pay")) .. " " .. tostring(IsPlayerAceAllowed(src, "lounge")))
+        end)
+        RegisterCommand("check", function(src)
+            local path = GetResourcePath("guard"):gsub("\\", "/")
+            SendChatMessage(src, LoadResourceFile("guard", "saves/note.txt") .. " "
+                .. tostring(path:find("/resources/guard$") ~= nil) .. " "
+                .. GetResourceState("blocked") .. " " .. table.concat(started, ",") .. " "
+                .. tostring(IsAceAllowed("bank.pay")) .. " " .. tostring(IsPlayerAceAllowed(src, "lounge"))
+                .. " " .. GetGameName())
+        end)
+        "#,
+    );
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["guard".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    for (line, want) in [
+        ("setup", "true false false false"),
+        ("check", "kept true stopped guard,extra true true gta6"),
+    ] {
+        a.send(&ClientMsg::Command { line: line.into() })
+            .await
+            .unwrap();
+        let ServerMsg::Chat { text, .. } =
+            wait_for(&mut a, |m| matches!(m, ServerMsg::Chat { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(text, want);
+    }
+    assert!(!dir.path().join("resources/note.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("resources/guard/saves/note.txt")).unwrap(),
+        "kept"
+    );
+}
