@@ -72,6 +72,8 @@ const CONNECT_HOLD: Duration = Duration::from_secs(600);
 
 struct Running {
     lua: LuaResource,
+    /// The resource's JavaScript, if it has `.js` scripts.
+    js: Option<am_script_js::JsResource>,
     view: ClientResource,
 }
 
@@ -1429,9 +1431,11 @@ impl Sim {
         .map_err(|e| e.to_string())?;
         lua.set_world(self.world());
         let mut actions = Vec::new();
+        let mut js: Option<am_script_js::JsResource> = None;
         for script in res.server_scripts() {
-            match language_of(script) {
-                Some(Language::Lua) => {}
+            let language = language_of(script);
+            match language {
+                Some(Language::Lua | Language::JavaScript) => {}
                 Some(other) => {
                     return Err(format!("{script}: {other:?} scripts are not supported yet"));
                 }
@@ -1439,16 +1443,30 @@ impl Sim {
             }
             let src = std::fs::read_to_string(res.dir.join(script))
                 .map_err(|e| format!("{script}: {e}"))?;
-            actions.extend(
-                lua.exec(script, &src)
-                    .map_err(|e| format!("{script}: {e}"))?,
-            );
+            if language == Some(Language::JavaScript) {
+                if js.is_none() {
+                    js = Some(
+                        am_script_js::JsResource::new(lua.lua())
+                            .map_err(|e| format!("{script}: {e}"))?,
+                    );
+                }
+                if let Some(j) = &js {
+                    j.exec(script, &src).map_err(|e| e.to_string())?;
+                }
+                actions.extend(lua.take_pending());
+            } else {
+                actions.extend(
+                    lua.exec(script, &src)
+                        .map_err(|e| format!("{script}: {e}"))?,
+                );
+            }
         }
         let view = res.client_view().map_err(|e| e.to_string())?;
         self.running.insert(
             name.to_owned(),
             Running {
                 lua,
+                js,
                 view: view.clone(),
             },
         );
@@ -1763,12 +1781,18 @@ impl Sim {
                     0.0
                 };
                 let lua_mb: usize = self.running.values().map(|r| r.lua.memory_used()).sum();
+                let js_mb: usize = self
+                    .running
+                    .values()
+                    .filter_map(|r| r.js.as_ref().map(am_script_js::JsResource::memory_used))
+                    .sum();
                 info!(
-                    "ticks {} | tick avg {avg:.3} ms, max {:.3} ms | inbound {:.1}/s | lua memory {:.1} MiB",
+                    "ticks {} | tick avg {avg:.3} ms, max {:.3} ms | inbound {:.1}/s | lua memory {:.1} MiB | js memory {:.1} MiB",
                     s.ticks,
                     s.tick_max.as_secs_f64() * 1e3,
                     s.inbound as f64 / secs,
-                    lua_mb as f64 / (1 << 20) as f64
+                    lua_mb as f64 / (1 << 20) as f64,
+                    js_mb as f64 / (1 << 20) as f64
                 );
                 self.stats = Stats {
                     since: Some(Instant::now()),

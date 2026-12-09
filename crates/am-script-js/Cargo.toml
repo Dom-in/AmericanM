@@ -1,0 +1,17 @@
+[package]
+name = "am-script-js"
+description = "AmericanM: JavaScript resources (QuickJS) over the Lua script API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlua.workspace = true
+rquickjs.workspace = true
+
+[dev-dependencies]
+am-script-lua.workspace = true
+
+[lints]
+workspace = true

@@ -36,6 +36,7 @@ One page per function, FiveM-style, is in [natives/](../natives/README.md).
 - [Server functions](#server-functions): resource KVP, permissions, entities and routing buckets
 - [Client functions](#client-functions): loading screen, controls, voice chat
 - [Events](#events)
+- [JavaScript (server)](#javascript-server)
 - [Values](#values)
 - [Not available yet](#not-available-yet)
 
@@ -601,6 +602,44 @@ Built-in client events:
 | `chatMessage(author, color, text)` | A chat line: a player's (from the `americanm` console's chat), or the server's `SendChatMessage` with an empty `author`; `color` is `{ 255, 255, 255 }`. Server resources can send the same with `TriggerClientEvent("chatMessage", …)` once the client calls `RegisterNetEvent("chatMessage")` |
 
 Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM (or, if the game keeps them still at a place of its own within 12 m for 10 s, there; after 70 s wherever they are); on the server `spawn:playerSpawned(player, x, y, z)`. It sends the player back to a spawn point on `americanm:gameRespawned`.
+
+## JavaScript (server)
+
+Server scripts can also be JavaScript: list `.js` files under `[server]`
+next to or instead of Lua ones. They run in QuickJS, one context per
+resource. Every function on this page is a JavaScript global of the same
+name (`GetPlayerName`, `TriggerClientEvent`, `GetConvar`...), and FiveM's
+JavaScript names work too:
+
+```js
+// resources/hello/server.js
+onNet("hello:ping", (text) => {
+    const player = source;
+    setTimeout(() => emitNet("hello:pong", player, `${text}!`), 100);
+});
+exports("greet", (name) => `hi ${name}`);
+const money = exports.bank.balance(1);   // another resource's export
+console.log(GetPlayerName(1));
+```
+
+| JavaScript | Same as |
+|---|---|
+| `on(name, fn)`, `addEventListener` | `AddEventHandler` |
+| `onNet(name, fn)`, `addNetEventListener` | `RegisterNetEvent` + `AddEventHandler` |
+| `emit(name, ...args)` | `TriggerEvent` |
+| `emitNet(name, target, ...args)` | `TriggerClientEvent` |
+| `setTimeout`, `setInterval`, `setImmediate`, `setTick` and their `clear...` | `SetTimeout` / `ClearTimeout` |
+| `exports("name", fn)`, `exports.res.name(...)` | `exports` |
+| `source` | `source` |
+| `console.log` | `print` |
+
+Promises and `async` functions work. Each entry into JavaScript (a
+script, an event, a timer) may run for 250 ms, and a resource's
+JavaScript may use 64 MiB. A JavaScript resource also has the Lua
+resource's own limits, because the calls go through it.
+
+Not yet: client-side JavaScript, `removeEventListener`, and Node.js
+modules (`require`, `fs`).
 
 ## Values
 

@@ -1053,6 +1053,11 @@ impl LuaResource {
         )?)
     }
 
+    /// The resource's Lua state (the JavaScript bridge runs over it).
+    pub fn lua(&self) -> &Lua {
+        &self.lua
+    }
+
     /// What the resource's calls queued outside its own events and threads
     /// (another resource called its exports).
     pub fn take_pending(&self) -> Vec<Action> {
