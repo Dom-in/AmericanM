@@ -10,7 +10,7 @@ apiset: client
 local dead = IsEntityDead(ped)
 ```
 
-Whether this player's character is dead: true from the moment it dies (a
+Whether this player's character is dead: true from a second after it dies (a
 lethal fall, for example) until the game brings it back, about ten seconds
 later. Other entities always answer false.
 

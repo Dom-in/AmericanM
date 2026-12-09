@@ -83,6 +83,39 @@ pub fn dead(mem: &dyn Memory, image: usize) -> Option<bool> {
     Some(read::<1>(mem, comp + DEAD_FLAG)?[0] != 0)
 }
 
+/// How long the flag must stay set to count as a death: while the title
+/// (re)loads the world it can read 1 for a moment (seen once, after a
+/// language change reloaded the world), and a real death lasts seconds.
+const DEAD_CONFIRM: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The dead flag as read 20 times a second, made steady: dead once the
+/// flag has stayed set for [`DEAD_CONFIRM`], alive as soon as it clears.
+#[derive(Debug, Default)]
+pub struct Debounce {
+    dead: bool,
+    set_since: Option<std::time::Instant>,
+}
+
+impl Debounce {
+    /// A reading of the flag now; the new state when it changes.
+    pub fn update(&mut self, flag: bool, now: std::time::Instant) -> Option<bool> {
+        if !flag {
+            self.set_since = None;
+            if self.dead {
+                self.dead = false;
+                return Some(false);
+            }
+            return None;
+        }
+        let since = *self.set_since.get_or_insert(now);
+        if !self.dead && now.saturating_duration_since(since) >= DEAD_CONFIRM {
+            self.dead = true;
+            return Some(true);
+        }
+        None
+    }
+}
+
 /// A sign that the title brought the local player back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sign {
@@ -138,6 +171,24 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_moment_of_the_flag_is_no_death() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut d = Debounce::default();
+        // A blip while the world reloads.
+        assert_eq!(d.update(true, ms(0)), None);
+        assert_eq!(d.update(true, ms(500)), None);
+        assert_eq!(d.update(false, ms(550)), None);
+        // A death: confirmed after a second, over as soon as it clears.
+        assert_eq!(d.update(true, ms(1000)), None);
+        assert_eq!(d.update(true, ms(1950)), None);
+        assert_eq!(d.update(true, ms(2000)), Some(true));
+        assert_eq!(d.update(true, ms(9000)), None);
+        assert_eq!(d.update(false, ms(9050)), Some(false));
+        assert_eq!(d.update(false, ms(9100)), None);
+    }
 
     #[test]
     fn both_signs_of_one_respawn_count_once() {

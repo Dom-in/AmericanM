@@ -183,6 +183,12 @@ fn boot_watch(log: &mut Log, image: usize) {
                 t0.elapsed().as_secs_f32()
             ));
         }
+        if let Some([x, y, z]) = boot::take_pinned() {
+            log.line(&format!(
+                "boot {:.1} s: the title keeps the player at ({x:.1}, {y:.1}, {z:.1}), off the resource's spot: they stay there",
+                t0.elapsed().as_secs_f32()
+            ));
+        }
         if boot::pads_paired() != paired {
             paired = boot::pads_paired();
             log.line(&format!(
@@ -1766,6 +1772,7 @@ fn sync(
     let mut seat = None;
     let mut speed = 0.0f32;
     let mut dead = false;
+    let mut dead_flag = death::Debounce::default();
     let mut sent = 0u64;
     while !sender.closed() {
         let now = Instant::now();
@@ -1789,8 +1796,8 @@ fn sync(
             seat = now_seat;
             log.line(&format!("vehicle seat: {seat:?}"));
         }
-        let now_dead = reading.is_some_and(|_| death::dead(mem, image).unwrap_or(false));
-        if now_dead != dead {
+        let flag = reading.is_some_and(|_| death::dead(mem, image).unwrap_or(false));
+        if let Some(now_dead) = dead_flag.update(flag, now) {
             dead = now_dead;
             match reading.filter(|_| dead) {
                 Some(r) => log.line(&format!(

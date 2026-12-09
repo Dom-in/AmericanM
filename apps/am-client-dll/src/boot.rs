@@ -792,6 +792,7 @@ fn hold_spawn(image: usize, start: bool) {
         let mut near_since = NEAR_SINCE.lock().unwrap_or_else(|e| e.into_inner());
         if d2 <= near * near && !falling {
             near_since.get_or_insert_with(std::time::Instant::now);
+            *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         } else {
             *near_since = None;
         }
@@ -804,6 +805,33 @@ fn hold_spawn(image: usize, start: bool) {
             SPOT_DONE.store(true, Ordering::Relaxed);
             fade_back();
             return;
+        }
+        // The title keeping the player at one place near a resource's spot,
+        // re-put after re-put (seen for a whole minute at its own start,
+        // 5 m from the spot): the player stays there instead, so the screen
+        // and the loading screen don't wait for a spot that can't be had.
+        if spot.is_some() && !start && !falling && d2 > near * near && due {
+            let mut pin = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+            let same = pin.is_some_and(|(p, _)| {
+                (0..3).map(|i| (here[i] - p[i]).powi(2)).sum::<f32>() <= PIN_SAME * PIN_SAME
+            });
+            if !same {
+                *pin = Some((here, std::time::Instant::now()));
+            }
+            let pinned_long = pin.is_some_and(|(_, t)| t.elapsed() >= PIN_GIVE_UP);
+            if pinned_long && d2 <= NEAR_SPAWN * NEAR_SPAWN {
+                *pin = None;
+                PINNED_AT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(here);
+                *near_since = None;
+                *until = None;
+                SPOT_HELD.store(true, Ordering::Relaxed);
+                SPOT_DONE.store(true, Ordering::Relaxed);
+                fade_back();
+                return;
+            }
         }
         // A falling player goes back up at once, so they wait at the spot
         // instead of dropping out of the world.
@@ -863,6 +891,7 @@ fn hold_at(p: [f32; 3]) {
     }
     *SCRIPT_SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
     SPOT_HELD.store(false, Ordering::Relaxed);
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let end = std::time::Instant::now() + SPOT_HOLD;
     let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
     *until = Some(until.map_or(end, |t| t.max(end)));
@@ -902,6 +931,23 @@ fn fade_back() {
             f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(800, &black, FADE_LAYER, 0)
         };
     }
+}
+
+/// How long the title may keep the player at one place off a resource's
+/// spot before the hold gives the spot up.
+const PIN_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(10);
+/// Found within this (m) of where the last re-put found them: the same place.
+const PIN_SAME: f32 = 1.0;
+/// Where the hold last found the player, re-putting them, and since when.
+static PINNED: std::sync::Mutex<Option<([f32; 3], std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+/// Where the hold gave a spot up because the title kept the player there.
+static PINNED_AT: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+
+/// Where the spawn hold last gave up a resource's spot (the title kept the
+/// player elsewhere); taken once.
+pub fn take_pinned() -> Option<[f32; 3]> {
+    PINNED_AT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// How long the player must stay at a resource's spot to end the hold.

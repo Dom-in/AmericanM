@@ -374,7 +374,7 @@ after the call.
 | `GetPlayerSpeed()` | Metres a second |
 | `IsPlayerInVehicle()` | |
 | `GetPlayerVehicleSeat()` | `"driver"`, `"passenger"`, `"pilot"` or nil |
-| `IsPlayerDead(player?)` | This player (`PlayerId()`, -1 or no argument) is dead: true from the moment the character dies until the game brings it back (about ten seconds later, see `americanm:gameRespawned`). Other players answer false. There is no health value yet |
+| `IsPlayerDead(player?)` | This player (`PlayerId()`, -1 or no argument) is dead: true from a second after the character dies (a shorter blip of the game's flag is not a death) until the game brings it back (about ten seconds later, see `americanm:gameRespawned`). Other players answer false. There is no health value yet |
 | `SetPlayerCoords(x, y, z)` | Moves this player there once the game has loaded the player; an error for points off the map |
 | `IsPauseMenuActive()` | The pause menu or another full-screen menu is up |
 | `GetGameTimer()` | Milliseconds since the resource started |
@@ -439,7 +439,7 @@ restricted `respawn` command; `examples/resources/freeroam` is the default
 game type (it sets `SetGameType("Freeroam")` and the running map's
 `map_name` metadata as the map name); `examples/resources/baseevents` sends
 `baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat),
-and at the moment the player dies `baseevents:onPlayerDied(-1, { x, y, z })`
+and a second after the player dies `baseevents:onPlayerDied(-1, { x, y, z })`
 and `baseevents:onPlayerWasted({ x, y, z })`, to the server and this
 client's resources (the killer is not known, so `onPlayerKilled` is not
 sent); `examples/resources/chat` is a text chat (`T` to type,
@@ -600,7 +600,7 @@ Built-in client events:
 | `americanm:gameRespawned({ x, y, z })` | The player died (or fell out of the world) and the game brought them back at a place of its own, given here. The screen fades back in 1.5 s later; a resource that moves the player meanwhile keeps it black until they stand at the new spot |
 | `chatMessage(author, color, text)` | A chat line: a player's (from the `americanm` console's chat), or the server's `SendChatMessage` with an empty `author`; `color` is `{ 255, 255, 255 }`. Server resources can send the same with `TriggerClientEvent("chatMessage", …)` once the client calls `RegisterNetEvent("chatMessage")` |
 
-Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM; on the server `spawn:playerSpawned(player, x, y, z)`. It sends the player back to a spawn point on `americanm:gameRespawned`.
+Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM (or, if the game keeps them still at a place of its own within 12 m for 10 s, there; after 70 s wherever they are); on the server `spawn:playerSpawned(player, x, y, z)`. It sends the player back to a spawn point on `americanm:gameRespawned`.
 
 ## Values
 

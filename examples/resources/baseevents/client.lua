@@ -32,7 +32,7 @@ CreateThread(function()
     end
 end)
 
--- The local player's death: once per death, at the moment it happens.
+-- The local player's death: once per death, a second after it happens.
 CreateThread(function()
     local dead = false
     while true do
