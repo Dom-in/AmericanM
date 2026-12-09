@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -130,6 +130,10 @@ pub struct ClientResource {
     /// A page shown full-screen while the game loads (a path among `files`).
     #[serde(default)]
     pub loadscreen: Option<String>,
+    /// The page stays after the player is placed, until a client script
+    /// shuts it (`ShutdownLoadingScreenNui`).
+    #[serde(default)]
+    pub loadscreen_manual_shutdown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

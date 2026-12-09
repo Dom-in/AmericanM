@@ -912,7 +912,7 @@ fn session(
                 .find_map(|r| Some((r, r.loadscreen.as_ref()?)))
             {
                 log.line(&format!("loading screen from resource {}", r.name));
-                loading::use_page(&r.name, page);
+                loading::use_page(&r.name, page, r.loadscreen_manual_shutdown);
             }
             // The first connect starts the world, under the server's loading
             // screen; the session goes on once it is ready.
@@ -1335,6 +1335,15 @@ impl Overlay {
             #[cfg(windows)]
             Effect::Teleport(p) => {
                 boot::request_teleport(*p);
+                return;
+            }
+            Effect::LoadingShutdown => {
+                loading::shutdown();
+                return;
+            }
+            Effect::LoadingMessage(json) => {
+                // Dropped once the page is gone, as FiveM does.
+                loading::send_to_page(json.clone());
                 return;
             }
             _ => {}

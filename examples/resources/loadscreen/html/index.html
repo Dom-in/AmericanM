@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Loading</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d10; color: #e8e6e3;
+    font: 16px/1.4 system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column; justify-content: flex-end;
+    padding: 0 6vw 7vh; box-sizing: border-box; transition: opacity .8s; }
+  body.done { opacity: 0; }
+  h1 { margin: 0 0 .2em; font-size: 2.6rem; font-weight: 600; }
+  #step { color: #a9a49c; min-height: 1.4em; }
+  #bar { margin-top: 1.2em; height: 3px; background: #23272d; }
+  #fill { height: 100%; width: 0; background: #e8e6e3; transition: width .4s; }
+  #tip { margin-top: 1em; color: #7d786f; font-size: .9rem; min-height: 1.3em; }
+</style>
+</head>
+<body>
+  <h1 id="server">Loading</h1>
+  <div id="step"></div>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="tip"></div>
+<script>
+  // The client's stages in order, and roughly how much of the load each is.
+  const GROUPS = [
+    [8, ["layer", "game", "graphics"]],
+    [30, ["pipelines", "pipelines-done"]],
+    [17, ["session"]],
+    [10, ["server", "resources"]],
+    [30, ["world", "ready"]],
+    [5, ["spawn"]],
+  ];
+  window.addEventListener("message", (e) => {
+    const d = e.data || {};
+    if (d.tip) document.getElementById("tip").textContent = d.tip;
+    if (d.type !== "americanm:loading") return;
+    if (d.server) document.getElementById("server").textContent = d.server;
+    const last = d.steps[d.steps.length - 1];
+    if (last) document.getElementById("step").textContent = last.text;
+    const at = last ? GROUPS.findIndex(([, s]) => s.includes(last.stage)) : -1;
+    let done = 0;
+    GROUPS.forEach(([w], i) => { if (i < at) done += w; });
+    const pct = d.done ? 100 : Math.min(99, done);
+    document.getElementById("fill").style.width = pct + "%";
+    if (d.done) document.body.classList.add("done");
+  });
+</script>
+</body>
+</html>

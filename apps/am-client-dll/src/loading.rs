@@ -33,6 +33,12 @@ struct State {
     server: Option<String>,
     ready: bool,
     changed: bool,
+    /// The page stays until a script shuts it ([`shutdown`]).
+    manual: bool,
+    /// A script asked for the page to close.
+    shut: bool,
+    /// Scripts' messages for the page (`SendLoadingScreenMessage`).
+    to_page: Vec<String>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -42,6 +48,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     server: None,
     ready: false,
     changed: false,
+    manual: false,
+    shut: false,
+    to_page: Vec::new(),
 });
 
 /// How long the page stays after the world is ready (it may fade out).
@@ -51,6 +60,9 @@ const LONGEST: Duration = Duration::from_secs(600);
 /// How long the page waits for the player to be placed after the world is
 /// ready, at most (the spawn hold ends within a minute).
 const PLACING_LONGEST: Duration = Duration::from_secs(75);
+/// How long a page with a manual shutdown may stay after the player is
+/// placed, at most (a script that never shuts it does not lock the game).
+const MANUAL_LONGEST: Duration = Duration::from_secs(120);
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.lock().ok().map(|mut s| f(&mut s))
@@ -80,13 +92,45 @@ pub fn server(name: &str) {
     });
 }
 
-/// Shows a resource's page instead of the built-in one.
-pub fn use_page(resource: &str, path: &str) {
+/// Shows a resource's page instead of the built-in one; with `manual` it
+/// stays after the player is placed, until a script calls [`shutdown`].
+pub fn use_page(resource: &str, path: &str, manual: bool) {
     with(|s| {
         s.page = Some((resource.to_owned(), path.to_owned()));
+        s.manual = manual;
         s.changed = true;
     });
 }
+
+/// A script is done with the loading screen (`ShutdownLoadingScreenNui`).
+/// It closes once the player is placed; before that it would show the
+/// world still streaming in.
+pub fn shutdown() {
+    with(|s| {
+        s.shut = true;
+        s.changed = true;
+    });
+}
+
+/// Most messages kept for the page between two sends.
+const TO_PAGE_MAX: usize = 64;
+
+/// A script's message for the loading page (`SendLoadingScreenMessage`):
+/// false once the page is gone or too many wait.
+pub fn send_to_page(json: String) -> bool {
+    with(|s| {
+        let open = s.started.is_some() && !CLOSED.load(std::sync::atomic::Ordering::Acquire);
+        if !open || s.to_page.len() >= TO_PAGE_MAX {
+            return false;
+        }
+        s.to_page.push(json);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// The loading page was closed.
+static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the world was ready (the boot is over).
 pub fn is_ready() -> bool {
@@ -195,11 +239,12 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
     let mut last_send = t0;
     let mut ready_at = None;
     let mut ready_seen: Option<Instant> = None;
+    let mut placed_at: Option<Instant> = None;
     let shown_at = Instant::now();
     log.line("loading screen shown");
     loop {
         pull();
-        let Some((page, steps, server, ready, changed)) = with(|s| {
+        let Some((page, steps, server, ready, changed, (manual, shut), to_page)) = with(|s| {
             let changed = std::mem::take(&mut s.changed);
             (
                 s.page.clone(),
@@ -207,6 +252,8 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
                 s.server.clone(),
                 s.ready,
                 changed,
+                (s.manual, s.shut),
+                std::mem::take(&mut s.to_page),
             )
         }) else {
             return;
@@ -233,14 +280,25 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
         }
         let placed =
             !crate::boot::placing() || ready_seen.is_some_and(|t| t.elapsed() >= PLACING_LONGEST);
+        if ready && placed && placed_at.is_none() {
+            placed_at = Some(Instant::now());
+        }
+        // A page with a manual shutdown waits for its script (a while).
+        let released = !manual || shut || placed_at.is_some_and(|t| t.elapsed() >= MANUAL_LONGEST);
         let mut done_now = false;
         if ready && ready_at.is_none() {
-            if placed {
+            if placed && released {
                 ready_at = Some(Instant::now());
                 done_now = true;
-            } else {
+            } else if !placed {
                 step("spawn", "Placing you in the world");
             }
+        }
+        for json in to_page {
+            crate::ui::send(Command::Message {
+                resource: want.0.clone(),
+                json,
+            });
         }
         if changed || done_now || last_send.elapsed() >= Duration::from_secs(1) {
             last_send = Instant::now();
@@ -256,6 +314,7 @@ pub fn run(log: &mut Log, data_dir: std::path::PathBuf, can_show: impl Fn() -> b
         }
         if ready_at.is_some_and(|t| t.elapsed() >= LINGER) || shown_at.elapsed() >= LONGEST {
             crate::ui::send(Command::Close { resource: want.0 });
+            CLOSED.store(true, std::sync::atomic::Ordering::Release);
             log.line(&format!(
                 "loading screen closed after {:.1} s",
                 t0.elapsed().as_secs_f32()

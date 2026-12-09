@@ -1,0 +1,10 @@
+version = "1.0.0"
+description = "A server loading screen: the server's name, progress and tips, until the player has spawned"
+author = "AmericanM"
+
+[client]
+scripts = ["client.lua"]
+files = ["html/index.html"]
+loadscreen = "html/index.html"
+# Stays up after the player is placed, until client.lua shuts it.
+loadscreen_manual_shutdown = true
