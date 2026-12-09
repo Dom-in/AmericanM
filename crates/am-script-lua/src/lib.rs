@@ -381,6 +381,20 @@ impl LuaResource {
         )?;
         let s = self.shared.clone();
         g.set(
+            "GetNumPlayerIndices",
+            lua.create_function(move |_, ()| Ok(s.world().players.len()))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerFromIndex",
+            lua.create_function(move |_, i: i64| {
+                Ok(usize::try_from(i)
+                    .ok()
+                    .and_then(|i| s.world().players.get(i).map(|p| p.id)))
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
             "GetPlayerName",
             lua.create_function(move |_, id: PlayerId| Ok(s.player(id).map(|p| p.name)))?,
         )?;
@@ -1705,7 +1719,7 @@ mod tests {
             }],
             connecting: vec![],
         }));
-        let acts = b.exec("b.lua", "local x, y, z = GetPlayerPosition(1) print(#GetPlayers(), GetPlayerName(1), x, GetPlayerPosition(9)) print(GetPlayerPing(1), GetPlayerPing(9))").unwrap();
+        let acts = b.exec("b.lua", "local x, y, z = GetPlayerPosition(1) print(#GetPlayers(), GetPlayerName(1), x, GetPlayerPosition(9)) print(GetPlayerPing(1), GetPlayerPing(9), GetNumPlayerIndices(), GetPlayerFromIndex(0), GetPlayerFromIndex(1))").unwrap();
         assert_eq!(
             acts,
             [
@@ -1715,7 +1729,7 @@ mod tests {
                 },
                 Action::Log {
                     resource: "b".into(),
-                    text: "42\t0".into()
+                    text: "42\t0\t1\t1\tnil".into()
                 }
             ]
         );

@@ -209,6 +209,7 @@ Nesting in JSON is limited to 32 levels.
 | `SendChatMessage(target, text)` | `target` as above; at most 256 bytes |
 | `DropPlayer(id, reason)` | |
 | `GetPlayers()` | Ids of connected players |
+| `GetNumPlayerIndices()`, `GetPlayerFromIndex(i)` | How many players are connected, and the id of the `i`th (from 0), as numbers |
 | `GetPlayerName(id)` | |
 | `GetPlayerPing(id)` | Round-trip time to the player in ms (updated every second), or 0 for no such player |
 | `GetPlayerIdentifier(id, i?)` | `key:<16 hex>`, the same for a player across sessions. A player has one identifier, so `i` (from 0) above 0 gives nil |
