@@ -27,6 +27,8 @@ The server sends client scripts and files to players when they join, and
 again whenever the resource restarts. A full example is in
 [`examples/resources/carhud`](../examples/resources/carhud).
 
+One page per function, FiveM-style, is in [natives/](../natives/README.md).
+
 ## Contents
 
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
