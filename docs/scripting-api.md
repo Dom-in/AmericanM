@@ -350,12 +350,12 @@ the entities in their scope.
 registers it as an entity they own (model, position, rotation, velocity;
 at most 8 per player, deleted when they leave) and sends its state 20
 times a second; server scripts see it with `entityCreated`,
-`GetAllVehicles` and the functions above. Other clients make a car for
-each vehicle entity in their scope and move it to follow the owner's
-states (experimental, build b99f876b): a model not loaded in their game
-is shown as a common one for now, and the driver is not seated (their
-character is hidden while they drive). `americanm bot <server> --around
-x,y,z --car adder` emulates a second player driving a car.
+`GetAllVehicles` and the functions above, and client scripts through
+their entity copy. Showing those cars in other players' games is not
+done yet: making a car in the game still crashes it, so it is off
+unless `AMERICANM_VEHICLE_CREATE=1` (for development). `americanm bot
+<server> --around x,y,z --car adder` emulates a second player driving a
+car.
 
 ## Client functions
 

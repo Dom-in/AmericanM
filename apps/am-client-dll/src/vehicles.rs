@@ -656,9 +656,11 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
             None => {
                 let near = here.is_some_and(|h| car::dist(h, state.pos) < NEAR);
                 let tries = n.tries.entry(id).or_insert(0);
-                // AMERICANM_VEHICLE_CREATE=0: no cars are made (if making them
-                // fails on some setup).
-                let off = std::env::var_os("AMERICANM_VEHICLE_CREATE").is_some_and(|v| v == "0");
+                // Making a car from the copied block still takes the game down
+                // (a read of null+0xc at 0xf3f7ec, in the step that applies
+                // the block's parts): only with AMERICANM_VEHICLE_CREATE=1,
+                // for working on it.
+                let off = std::env::var_os("AMERICANM_VEHICLE_CREATE").is_none_or(|v| v != "1");
                 if off || !settled || !near || *tries >= MAX_TRIES || !have_template() {
                     continue;
                 }
