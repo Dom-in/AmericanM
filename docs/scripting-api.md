@@ -224,6 +224,11 @@ after the call.
 | `IsPauseMenuActive()` | The pause menu or another full-screen menu is up |
 | `GetGameTimer()` | Milliseconds since the resource started |
 | `SendNUIMessage(table)` | To the resource's `ui_page` as JSON; the page gets it as a `message` event (`event.data`) |
+| `SetNuiFocus(focus, cursor?)` | `true` hands keyboard and mouse to the resource's `ui_page` (the game stops reading them) until `SetNuiFocus(false)` or the resource stops. The F8 console and the pause menu still come first |
+| `RegisterNUICallback(name, fn(data, cb))` | Answers the page's `fetch("https://<resource>/<name>", { method: "POST", body: JSON.stringify(data) })`. Call `cb(value)` once; the page's promise resolves to `value` as JSON. A call with no handler resolves to `null` |
+| `GetParentResourceName()` | This resource's name; pages have the same function |
+| `RegisterKeyMapping(command, description, "keyboard", key)` | The key (a `keybinds.txt` name: `T`, `F5`, `Num4`, `Enter`, …) runs the console command while the game has the keyboard (not while a page, the menu or the console has it). A `+name` command also runs `-name` when the key comes up. Other mappers than `"keyboard"` are ignored; the keys go when the resource stops |
+| `ExecuteCommand(line)` | Runs a console line as if typed in F8: a client resource's command, or else the server's |
 | `SendLoadingScreenMessage(json)` | A JSON string or a table for the loading page (see [Loading screen](#loading-screen)); dropped once that page has closed |
 | `ShutdownLoadingScreenNui()`, `ShutdownLoadingScreen()` | Lets a page with `loadscreen_manual_shutdown` close |
 | `TriggerServerEvent(name, ...)` | Delivered only if a server resource called `RegisterNetEvent(name)` |
@@ -247,6 +252,26 @@ CreateThread(function()
 end)
 ```
 
+A page that talks back:
+
+```lua
+-- client.lua
+RegisterCommand("note", function() SetNuiFocus(true, true) end)
+RegisterNUICallback("close", function(data, cb)
+    SetNuiFocus(false, false)
+    print("note: " .. tostring(data.text))
+    cb({ ok = true })
+end)
+```
+
+```js
+// html/index.html
+fetch(`https://${GetParentResourceName()}/close`, {
+  method: "POST",
+  body: JSON.stringify({ text: input.value }),
+}).then((r) => r.json()).then((reply) => console.log(reply.ok));
+```
+
 The repository ships small resources to start from, written for
 AmericanM: `examples/resources/spawn` sends each player to one of the
 points in the `spawn_points` ConVar (`"x,y,z; x,y,z"`) and in started map
@@ -254,7 +279,9 @@ resources' `spawnpoint` metadata (`examples/resources/map-start`), in turn, when
 they join, and on `TriggerEvent("spawn:respawn", player)` or the
 restricted `respawn` command; `examples/resources/baseevents` sends
 `baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat)
-to the server.
+to the server; `examples/resources/chat` is a text chat (`T` to type,
+`Enter` to send, lines starting with `/` run commands) built on
+`SetNuiFocus`, `RegisterNUICallback` and `RegisterKeyMapping`.
 
 ### Loading screen
 
@@ -318,11 +345,12 @@ Built-in server events:
 | `onResourceStart(name)`, `onResourceStop(name)` | |
 | `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
 
-Built-in client event:
+Built-in client events:
 
 | Event | Notes |
 |---|---|
 | `americanm:gameRespawned({ x, y, z })` | The player died (or fell out of the world) and the game brought them back at a place of its own, given here. The screen fades back in 1.5 s later; a resource that moves the player meanwhile keeps it black until they stand at the new spot |
+| `chatMessage(author, color, text)` | A chat line: a player's (from the `americanm` console's chat), or the server's `SendChatMessage` with an empty `author`; `color` is `{ 255, 255, 255 }`. Server resources can send the same with `TriggerClientEvent("chatMessage", …)` once the client calls `RegisterNetEvent("chatMessage")` |
 
 Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM; on the server `spawn:playerSpawned(player, x, y, z)`. It sends the player back to a spawn point on `americanm:gameRespawned`.
 

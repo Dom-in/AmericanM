@@ -28,7 +28,7 @@ use wry::http::{
 };
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
-use crate::{Command, Files, Inbox, Target, message_script, mime, split_request};
+use crate::{Command, Files, Inbox, Target, message_script, mime, page_shim, split_request};
 
 /// How often the window follows the game.
 const FOLLOW: Duration = Duration::from_millis(100);
@@ -233,6 +233,7 @@ fn run(
                         }
                         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
                     })
+                    .with_initialization_script(page_shim(&resource))
                     .with_ipc_handler(move |req| inbox(&from, req.into_body()))
                     .with_url(url)
                     .build_as_child(&window);

@@ -97,6 +97,23 @@ pub enum Output {
     LoadingMessage(String),
     /// `ShutdownLoadingScreenNui`: the loading page may close.
     LoadingShutdown,
+    /// `SetNuiFocus`: the resource's page takes the keyboard and mouse
+    /// (true) or gives them back to the game.
+    Focus(bool),
+    /// `RegisterKeyMapping`: a key that runs a console command (`+name`
+    /// commands also get `-name` when the key comes up).
+    KeyMapping {
+        command: String,
+        key: String,
+    },
+    /// `ExecuteCommand`: a console line, run as if typed in F8.
+    Command(String),
+    /// The answer to the page's call `id` (`RegisterNUICallback`'s `cb`),
+    /// as JSON.
+    NuiReply {
+        id: u64,
+        json: String,
+    },
 }
 
 struct Shared {
@@ -109,6 +126,8 @@ struct Shared {
     net_events: Mutex<HashSet<String>>,
     /// `RegisterCommand`: console commands, by lowercase name.
     commands: Mutex<HashMap<String, mlua::RegistryKey>>,
+    /// `RegisterNUICallback`: what the resource's page may call, by name.
+    nui_callbacks: Mutex<HashMap<String, mlua::RegistryKey>>,
 }
 
 impl Shared {
@@ -145,6 +164,7 @@ impl ClientScript {
             handlers: Mutex::new(HashMap::new()),
             net_events: Mutex::new(HashSet::new()),
             commands: Mutex::new(HashMap::new()),
+            nui_callbacks: Mutex::new(HashMap::new()),
         });
         {
             let s = shared.clone();
@@ -253,6 +273,39 @@ impl ClientScript {
         )?;
         let s = self.shared.clone();
         g.set(
+            "RegisterKeyMapping",
+            lua.create_function(
+                move |_, (command, _description, mapper, key): (String, String, String, String)| {
+                    if command.is_empty()
+                        || command.len() > 64
+                        || command.contains(char::is_whitespace)
+                    {
+                        return Err(mlua::Error::runtime(
+                            "command names are 1-64 bytes, no spaces",
+                        ));
+                    }
+                    // Only the keyboard: pads have their own buttons in the game.
+                    if mapper.eq_ignore_ascii_case("keyboard") && key.len() <= 32 {
+                        s.push(Output::KeyMapping { command, key });
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "ExecuteCommand",
+            lua.create_function(move |_, line: String| {
+                let line = line.trim();
+                if line.is_empty() || line.len() > 256 {
+                    return Err(mlua::Error::runtime("command lines are 1-256 bytes"));
+                }
+                s.push(Output::Command(line.to_owned()));
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
             "SetPlayerCoords",
             lua.create_function(move |_, (x, y, z): (f32, f32, f32)| {
                 if !on_the_map([x, y, z]) {
@@ -328,6 +381,33 @@ impl ClientScript {
                 s.push(Output::LoadingMessage(json));
                 Ok(true)
             })?,
+        )?;
+        // The resource's own page (`ui_page`): keyboard and mouse, and the
+        // calls it makes back (`fetch("https://<resource>/<name>", …)`).
+        let s = self.shared.clone();
+        g.set(
+            "SetNuiFocus",
+            lua.create_function(move |_, (focus, _cursor): (bool, Option<bool>)| {
+                s.push(Output::Focus(focus));
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "RegisterNUICallback",
+            lua.create_function(move |lua, (name, f): (String, Function)| {
+                if name.is_empty() || name.len() > 64 {
+                    return Err(mlua::Error::runtime("callback names are 1-64 bytes"));
+                }
+                let key = lua.create_registry_value(f)?;
+                s.nui_callbacks.lock().unwrap().insert(name, key);
+                Ok(())
+            })?,
+        )?;
+        let res = self.shared.resource.clone();
+        g.set(
+            "GetParentResourceName",
+            lua.create_function(move |_, ()| Ok(res.clone()))?,
         )?;
         for name in ["ShutdownLoadingScreen", "ShutdownLoadingScreenNui"] {
             let s = self.shared.clone();
@@ -493,6 +573,58 @@ impl ClientScript {
         self.take()
     }
 
+    /// The resource's page called `name` with `data` (JSON): runs its
+    /// `RegisterNUICallback` handler as `fn(data, cb)`; `cb(result)` answers
+    /// call `id`. With no such handler, or a handler that fails, the page
+    /// gets `null` so its call does not hang.
+    pub fn nui_callback(&mut self, name: &str, data: &str, id: u64) -> Vec<Output> {
+        let f: Option<Function> = self
+            .shared
+            .nui_callbacks
+            .lock()
+            .unwrap()
+            .get(name)
+            .and_then(|k| self.lua.registry_value(k).ok());
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(f) = f {
+            self.arm();
+            let run = || -> mlua::Result<()> {
+                let json: serde_json::Value =
+                    serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+                let arg = from_json(&self.lua, &json, 0)?;
+                let (s, done) = (self.shared.clone(), answered.clone());
+                let cb = self.lua.create_function(move |_, v: mlua::Value| {
+                    if !done.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let json = to_json(&v, 0)?.to_string();
+                        if json.len() > UI_MESSAGE_MAX {
+                            return Err(mlua::Error::runtime("callback result too large"));
+                        }
+                        s.push(Output::NuiReply { id, json });
+                    }
+                    Ok(())
+                })?;
+                f.call::<()>((arg, cb))
+            };
+            if let Err(e) = run() {
+                self.shared.push(Output::Log(format!(
+                    "[{}] NUI callback {name}: {e}",
+                    self.shared.resource
+                )));
+            }
+        }
+        // A handler may answer later (from a thread); none at all answers
+        // now.
+        if !self.shared.nui_callbacks.lock().unwrap().contains_key(name)
+            && !answered.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.shared.push(Output::NuiReply {
+                id,
+                json: "null".into(),
+            });
+        }
+        self.take()
+    }
+
     /// Runs the handlers of an event from this client (`TriggerEvent`, in
     /// this resource or another).
     pub fn local_event(&mut self, name: &str, args: &[Value]) -> Vec<Output> {
@@ -613,6 +745,37 @@ fn display(v: &mlua::Value) -> String {
         mlua::Value::String(s) => s.to_string_lossy(),
         other => format!("<{}>", other.type_name()),
     }
+}
+
+/// JSON from a page to Lua: arrays become lists (1..n), objects tables.
+pub fn from_json(lua: &Lua, v: &serde_json::Value, depth: usize) -> mlua::Result<mlua::Value> {
+    use serde_json::Value as J;
+    if depth > 16 {
+        return Err(mlua::Error::runtime("page data nested too deep"));
+    }
+    Ok(match v {
+        J::Null => mlua::Value::Nil,
+        J::Bool(b) => mlua::Value::Boolean(*b),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => mlua::Value::Integer(i),
+            None => mlua::Value::Number(n.as_f64().unwrap_or(0.0)),
+        },
+        J::String(s) => mlua::Value::String(lua.create_string(s)?),
+        J::Array(a) => {
+            let t = lua.create_table_with_capacity(a.len(), 0)?;
+            for (i, x) in a.iter().enumerate() {
+                t.raw_set(i + 1, from_json(lua, x, depth + 1)?)?;
+            }
+            mlua::Value::Table(t)
+        }
+        J::Object(o) => {
+            let t = lua.create_table_with_capacity(0, o.len())?;
+            for (k, x) in o {
+                t.raw_set(k.as_str(), from_json(lua, x, depth + 1)?)?;
+            }
+            mlua::Value::Table(t)
+        }
+    })
 }
 
 /// Lua to JSON for UI messages: a table with keys exactly 1..n is an array,
@@ -756,6 +919,60 @@ mod tests {
         assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
         assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
         assert!(log(2).contains("false") && log(2).contains("own ped"));
+    }
+
+    #[test]
+    fn nui_callbacks_answer_the_page_and_focus_is_asked_for() {
+        let mut s = ClientScript::new("chat").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                r#"
+                RegisterNUICallback("send", function(data, cb)
+                    print(data.text, #data.tags, data.tags[2])
+                    cb({ ok = true, n = 2 })
+                    cb("twice is ignored")
+                end)
+                RegisterNUICallback("later", function(data, cb)
+                    CreateThread(function() Wait(0) cb(data) end)
+                end)
+                SetNuiFocus(true, true)
+                print(GetParentResourceName())
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out[0], Output::Focus(true));
+        assert_eq!(out[1], Output::Log("[chat] chat".into()));
+        let out = s.nui_callback("send", r#"{"text":"hi","tags":["a","b"]}"#, 7);
+        assert_eq!(out[0], Output::Log("[chat] hi\t2\tb".into()));
+        let Output::NuiReply { id: 7, json } = &out[1] else {
+            panic!("{out:?}")
+        };
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(v, serde_json::json!({ "ok": true, "n": 2 }));
+        assert_eq!(out.len(), 2);
+        // No handler: the page still gets an answer.
+        assert_eq!(
+            s.nui_callback("nope", "{}", 8),
+            [Output::NuiReply {
+                id: 8,
+                json: "null".into()
+            }]
+        );
+        // An answer from a thread comes on a later tick.
+        assert!(s.nui_callback("later", "5", 9).is_empty());
+        let mut out = s.tick(Instant::now(), &GameView::default());
+        out.extend(s.tick(
+            Instant::now() + Duration::from_millis(50),
+            &GameView::default(),
+        ));
+        assert_eq!(
+            out,
+            [Output::NuiReply {
+                id: 9,
+                json: "5".into()
+            }]
+        );
     }
 
     #[test]
@@ -943,6 +1160,32 @@ mod tests {
                 name: "hud:ready".into(),
                 args: vec![Value::Int(1), Value::Str("two".into())]
             }]
+        );
+    }
+
+    #[test]
+    fn key_mappings_are_asked_for_keyboard_only() {
+        let mut s = ClientScript::new("chat").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                r#"RegisterKeyMapping("openchat", "Open the chat", "keyboard", "t")
+                   RegisterKeyMapping("pad", "Pad only", "PAD_DIGITALBUTTON", "LUP_INDEX")"#,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![Output::KeyMapping {
+                command: "openchat".into(),
+                key: "t".into()
+            }]
+        );
+        assert!(
+            s.exec(
+                "b.lua",
+                r#"RegisterKeyMapping("two words", "", "keyboard", "t")"#
+            )
+            .is_err()
         );
     }
 
