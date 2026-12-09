@@ -1213,6 +1213,9 @@ enum ToScripts {
     PlayerLeft(am_protocol::PlayerId),
 }
 
+/// Client `TriggerEvent`s carried to the next tick, at most.
+const LOCAL_EVENTS_MAX: usize = 256;
+
 /// Ticks every resource's scripts about 100 times a second and carries out
 /// what they ask for; ends when the session does.
 fn script_loop(
@@ -1226,9 +1229,15 @@ fn script_loop(
     use std::sync::mpsc::TryRecvError;
     const PERIOD: Duration = Duration::from_millis(10);
     let mut ui = Overlay::new(ui_dir);
+    // Client `TriggerEvent`s, run a tick later (a handler triggering its own
+    // event cannot loop within one tick).
+    let mut local_events: Vec<(String, Vec<am_protocol::Value>)> = Vec::new();
     loop {
         let now = Instant::now();
         let mut fx = Vec::new();
+        for (name, args) in std::mem::take(&mut local_events) {
+            fx.extend(host.local_event(&name, &args));
+        }
         loop {
             match inbox.try_recv() {
                 Ok(ToScripts::Start(r)) => fx.extend(host.start(&r)),
@@ -1263,6 +1272,13 @@ fn script_loop(
                         log.line(&format!("event {name}: arguments too large, not sent"));
                     } else if outbox.send(ClientMsg::Event { name, args }).is_err() {
                         return;
+                    }
+                }
+                Effect::LocalEvent { name, args } => {
+                    if local_events.len() < LOCAL_EVENTS_MAX {
+                        local_events.push((name, args));
+                    } else {
+                        log.line(&format!("event {name}: too many events this tick, dropped"));
                     }
                 }
                 Effect::Log(text) => log.line(&text),

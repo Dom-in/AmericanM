@@ -61,7 +61,10 @@ AddEventHandler("spawn:respawn", function(player)
     send_to_spawn(player)
 end)
 
-RegisterNetEvent("spawn:spawned")
+-- The player stands at the spawn point: for other server resources.
+RegisterNetEvent("spawn:spawned", function(x, y, z)
+    TriggerEvent("spawn:playerSpawned", source, x, y, z)
+end)
 
 RegisterCommand("respawn", function(source, args)
     local target = tonumber(args[1]) or source

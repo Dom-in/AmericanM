@@ -225,6 +225,7 @@ after the call.
 | `GetGameTimer()` | Milliseconds since the resource started |
 | `SendNUIMessage(table)` | To the resource's `ui_page` as JSON; the page gets it as a `message` event (`event.data`) |
 | `TriggerServerEvent(name, ...)` | Delivered only if a server resource called `RegisterNetEvent(name)` |
+| `TriggerEvent(name, ...)` | To every client resource's `AddEventHandler(name, …)` on this client, on the next tick |
 | `RegisterNetEvent(name, fn?)` | Lets the server's `TriggerClientEvent(name, …)` reach this script |
 | `AddEventHandler(name, fn(...))` | |
 | `SetControlEnabled(name, enabled)` | Turns a control (see [Controls](#controls)) off or back on. Off, its keys do nothing and its pad button is held back too; it comes back on when the resource stops |
@@ -288,6 +289,8 @@ Built-in server events:
 | `chatMessage(name, text)` | |
 | `onResourceStart(name)`, `onResourceStop(name)` | |
 | `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
+
+Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM; on the server `spawn:playerSpawned(player, x, y, z)`.
 
 ## Values
 
