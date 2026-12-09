@@ -71,6 +71,9 @@ pub struct GameView {
     /// The local player's character is dead: from a second after it dies until
     /// the game brings it back.
     pub dead: bool,
+    /// The local player's health as the game keeps it (130 for a player at
+    /// full health, 0 dead), once there is a player.
+    pub health: Option<f32>,
     /// Pause menu, front end or another full-screen menu is up.
     pub paused: bool,
     /// Controls (key actions) held at the last pad reading, by name.
@@ -149,6 +152,8 @@ pub enum Output {
     },
     /// A request to voice chat.
     Voice(VoiceRequest),
+    /// `SetEntityHealth(PlayerPedId(), h)`: the local player's health.
+    Health(f32),
     /// `SetGameDeathScreenEnabled`: the game's own death screen on (true)
     /// or back off for this resource.
     DeathScreen(bool),
@@ -358,6 +363,27 @@ impl ClientScript {
         g.set(
             "IsPlayerInVehicle",
             lua.create_function(move |_, ()| Ok(view(&s).seat.is_some()))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerHealth",
+            // This player only, as `IsPlayerDead`; nil before there is one.
+            lua.create_function(move |_, player: Option<i64>| {
+                Ok(matches!(player, None | Some(0 | -1))
+                    .then(|| view(&s).health.map(|h| h.round() as i64))
+                    .flatten())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetPlayerHealth",
+            lua.create_function(move |_, health: f64| {
+                if !health.is_finite() || !(0.0..=10_000.0).contains(&health) {
+                    return Err(mlua::Error::runtime("health is 0 to 10000"));
+                }
+                s.push(Output::Health(health as f32));
+                Ok(())
+            })?,
         )?;
         let s = self.shared.clone();
         g.set(
@@ -969,6 +995,7 @@ local PED = 65536
 local coords, heading, speed = GetPlayerCoords, GetPlayerHeading, GetPlayerSpeed
 local in_vehicle, set_coords = IsPlayerInVehicle, SetPlayerCoords
 local dead = IsPlayerDead
+local health, set_health = GetPlayerHealth, SetPlayerHealth
 local function over(name, mine, none)
     local other = rawget(_G, name)
     _G[name] = function(id, ...)
@@ -995,6 +1022,11 @@ over("GetEntityType", function() return 1 end, 0)
 over("IsPedInAnyVehicle", in_vehicle, false)
 over("IsEntityDead", function() return dead() end, false)
 over("IsPedDeadOrDying", function() return dead() end, false)
+over("GetEntityHealth", function() return health() or 0 end, 0)
+function SetEntityHealth(id, h)
+    if id ~= PED then error("a client can only set its own ped's health (PlayerPedId())", 2) end
+    set_health(h)
+end
 function SetEntityCoords(id, x, y, z)
     if id ~= PED then error("a client can only move its own ped (PlayerPedId())", 2) end
     set_coords(x, y, z)
@@ -1116,6 +1148,7 @@ mod tests {
             speed: 25.0,
             seat: Some(Seat::Driver),
             dead: false,
+            health: Some(130.0),
             paused: false,
             pressed: vec!["horn".into()],
             players: vec![(3, "Me".into())],
@@ -1614,6 +1647,35 @@ mod tests {
                 r#"RegisterKeyMapping("two words", "", "keyboard", "t")"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn the_local_ped_has_health() {
+        let mut s = ClientScript::new("hp").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                print(GetEntityHealth(PlayerPedId()), GetEntityHealth(5))
+                SetEntityHealth(PlayerPedId(), 50)
+            end)
+            "#,
+        )
+        .unwrap();
+        let view = GameView {
+            health: Some(129.6),
+            ..Default::default()
+        };
+        let out = s.tick(Instant::now(), &view);
+        assert_eq!(
+            out,
+            [Output::Log("[hp] 130	0".into()), Output::Health(50.0)]
+        );
+        assert!(s.exec("b.lua", "SetEntityHealth(5, 50)").is_err());
+        assert!(
+            s.exec("c.lua", "SetEntityHealth(PlayerPedId(), -1)")
+                .is_err()
         );
     }
 

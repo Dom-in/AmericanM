@@ -41,6 +41,8 @@ mod debug;
 mod frontend;
 pub mod game_state;
 #[cfg(windows)]
+mod health;
+#[cfg(windows)]
 pub mod hook;
 #[cfg(windows)]
 mod horn_find;
@@ -1715,6 +1717,10 @@ impl Overlay {
                 }
                 return;
             }
+            Effect::Health(h) => {
+                health::set(*h);
+                return;
+            }
             Effect::DeathScreen { resource, on } => {
                 pmhook::want_death_screen(resource, *on);
                 log.line(&format!(
@@ -1874,6 +1880,7 @@ fn sync(
     let mut dead = false;
     let mut dead_flag = death::Debounce::default();
     let mut sent = 0u64;
+    let mut health_seen: Option<f32> = None;
     while !sender.closed() {
         let now = Instant::now();
         let reading = player::read(mem, image, layout);
@@ -1889,6 +1896,13 @@ fn sync(
                 }
                 .as_str(),
             );
+        }
+        let health = health::get();
+        if std::env::var_os("AMERICANM_HEALTH_LOG").is_some()
+            && health.map(|h| (h * 10.0).round()) != health_seen.map(|h| (h * 10.0).round())
+        {
+            log.line(&format!("health {health_seen:?} -> {health:?}"));
+            health_seen = health;
         }
         let paused = game_state::paused(mem, image);
         let now_seat = reading.and_then(|_| game_state::seat(mem, image));
@@ -1978,6 +1992,7 @@ fn sync(
             v.speed = speed;
             v.paused = paused;
             v.dead = dead;
+            v.health = health;
             v.seat = seat.map(|s| match s {
                 game_state::Seat::Driver => am_client_script::Seat::Driver,
                 game_state::Seat::Pilot => am_client_script::Seat::Pilot,

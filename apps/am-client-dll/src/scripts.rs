@@ -18,6 +18,8 @@ use am_protocol::{ClientResource, Value};
 /// Something the host must do for a script.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// The local player's health, set by a script.
+    Health(f32),
     /// A resource wants the game's own death screen (on) or no longer.
     DeathScreen {
         resource: String,
@@ -394,6 +396,7 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             key,
         },
         Output::Voice(req) => Effect::Voice(req),
+        Output::Health(h) => Effect::Health(h),
         Output::DeathScreen(on) => Effect::DeathScreen {
             resource: resource.to_owned(),
             on,
