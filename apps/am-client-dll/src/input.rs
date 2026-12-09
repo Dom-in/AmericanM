@@ -774,6 +774,11 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     if let Ok(mut q) = TAPS.lock() {
         state.buttons |= q.step(now);
     }
+    // These open the map's category lists and its other tabs, which are
+    // not there.
+    if MAP_OPEN.load(Ordering::Relaxed) && crate::pmhook::map_only() {
+        state.buttons &= !(UP | DOWN | LEFT | RIGHT | LB | RB);
+    }
     map_mouse_step(state, keys_on);
     ok
 }

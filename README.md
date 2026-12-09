@@ -67,7 +67,8 @@ sets the game's setting for AmericanM sessions; see
 [docs/language-and-profile.md](docs/language-and-profile.md).
 
 The pause map is fully open from the start: no fog over unexplored areas and
-no story chapter border (`AMERICANM_MAP_AS_GAME=1` keeps the game's own map).
+no story chapter border, no place categories or story tabs
+(`AMERICANM_MAP_AS_GAME=1` keeps the game's own map).
 
 The game's own pause menu (Esc or P) shows only the map and the settings; the
 story entries (game, store, help, photo studio) are left out

@@ -553,13 +553,18 @@ fn install_input(log: &mut Log, base: usize) {
             .spawn(move || hud_dump(home, base));
     }
     // The game's pause menu with the map and settings entries only
-    // (AMERICANM_PAUSE_MENU_AS_GAME=1 keeps all of the game's entries).
-    if std::env::var_os("AMERICANM_PAUSE_MENU_AS_GAME").is_none_or(|v| v != "1") {
-        match pmhook::install(base) {
+    // (AMERICANM_PAUSE_MENU_AS_GAME=1 keeps all of the game's entries), the
+    // map without its place categories and story tabs
+    // (AMERICANM_MAP_AS_GAME=1 keeps them).
+    let as_game = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    let menu = !as_game("AMERICANM_PAUSE_MENU_AS_GAME");
+    let map_only = !as_game("AMERICANM_MAP_AS_GAME");
+    if menu || map_only {
+        match pmhook::install(base, menu, map_only) {
             Ok(n) => log.line(&format!(
-                "pause menu: map and settings only ({n} slots watched)"
+                "game screens trimmed: pause menu {menu}, map only {map_only} ({n} calls watched)"
             )),
-            Err(e) => log.line(&format!("pause menu as the game's: {e}")),
+            Err(e) => log.line(&format!("game screens as they are: {e}")),
         }
     }
     if let Some(home) = home.clone()
