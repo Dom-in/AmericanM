@@ -83,10 +83,81 @@ pub fn dead(mem: &dyn Memory, image: usize) -> Option<bool> {
     Some(read::<1>(mem, comp + DEAD_FLAG)?[0] != 0)
 }
 
+/// A sign that the title brought the local player back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sign {
+    /// It asked for its story program (after a death or a fall out of the
+    /// world; not after every death).
+    Story,
+    /// The dead flag went back to 0.
+    Revived,
+}
+
+/// The two signs of one respawn come within a few seconds of each other,
+/// in either order, and either may be missing.
+const SAME_RESPAWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Counts the title's respawns of the local player from both signs, once
+/// each.
+#[derive(Debug, Default)]
+pub struct Respawns {
+    count: usize,
+    last: Option<(Sign, std::time::Instant)>,
+}
+
+impl Respawns {
+    pub const fn new() -> Self {
+        Respawns {
+            count: 0,
+            last: None,
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// A sign now; true if it is a new respawn (not the other sign of the
+    /// last one).
+    pub fn seen(&mut self, sign: Sign, now: std::time::Instant) -> bool {
+        if let Some((s, at)) = self.last
+            && s != sign
+            && now.saturating_duration_since(at) < SAME_RESPAWN
+        {
+            self.last = None;
+            return false;
+        }
+        self.last = Some((sign, now));
+        self.count += 1;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn both_signs_of_one_respawn_count_once() {
+        let t = Instant::now();
+        let s = |secs: u64| t + Duration::from_secs(secs);
+        let mut r = Respawns::new();
+        // Death: the flag clears, the story request follows.
+        assert!(r.seen(Sign::Revived, s(0)));
+        assert!(!r.seen(Sign::Story, s(2)));
+        // A death the title doesn't ask the story for.
+        assert!(r.seen(Sign::Revived, s(100)));
+        // A fall out of the world: no death, only the story request.
+        assert!(r.seen(Sign::Story, s(200)));
+        // The other order, then a late sign that is a new respawn.
+        assert!(r.seen(Sign::Story, s(300)));
+        assert!(!r.seen(Sign::Revived, s(301)));
+        assert!(r.seen(Sign::Revived, s(400)));
+        assert!(r.seen(Sign::Story, s(420)));
+        assert_eq!(r.count(), 6);
+    }
 
     /// Sparse memory: unwritten bytes are unreadable.
     #[derive(Default)]
