@@ -1,21 +1,36 @@
 -- spawn (server): picks spawn points for players.
 --
--- Spawn points come from the `spawn_points` ConVar: "x,y,z; x,y,z; ...".
--- Without it, players stay where the game put them.
+-- Spawn points come from the `spawn_points` ConVar ("x,y,z; x,y,z; ...")
+-- and from every started resource's `spawnpoint` metadata (a map
+-- resource: `[metadata] spawnpoint = ["x,y,z", ...]` in its resource.toml).
+-- Without any, players stay where the game put them.
 -- Other resources can send a player back with
 -- TriggerEvent("spawn:respawn", playerId).
 
 local points = {}
 local next_point = 1
 
-local function load_points()
+local function add_point(text, from)
+    local x, y, z = string.match(text, "^%s*(-?[%d.]+)%s*,%s*(-?[%d.]+)%s*,%s*(-?[%d.]+)%s*$")
+    if x then
+        points[#points + 1] = { tonumber(x), tonumber(y), tonumber(z) }
+    else
+        print("spawn: ignored spawn point '" .. text .. "' from " .. from .. " (want x,y,z)")
+    end
+end
+
+-- `leaving`: a resource that is stopping (still listed as started).
+local function load_points(leaving)
     points = {}
     for part in string.gmatch(GetConvar("spawn_points", ""), "[^;]+") do
-        local x, y, z = string.match(part, "^%s*(-?[%d.]+)%s*,%s*(-?[%d.]+)%s*,%s*(-?[%d.]+)%s*$")
-        if x then
-            points[#points + 1] = { tonumber(x), tonumber(y), tonumber(z) }
-        else
-            print("spawn: ignored spawn point '" .. part .. "' (want x,y,z)")
+        add_point(part, "spawn_points")
+    end
+    for i = 0, GetNumResources() - 1 do
+        local name = GetResourceByFindIndex(i)
+        if name ~= leaving and GetResourceState(name) == "started" then
+            for j = 0, GetNumResourceMetadata(name, "spawnpoint") - 1 do
+                add_point(GetResourceMetadata(name, "spawnpoint", j), name)
+            end
         end
     end
     print("spawn: " .. #points .. " spawn point(s)")
@@ -56,3 +71,16 @@ RegisterCommand("respawn", function(source, args)
     end
     send_to_spawn(target)
 end, true)
+
+-- Map resources coming and going change the spawn points.
+AddEventHandler("onResourceStart", function(name)
+    if name ~= GetCurrentResourceName() and GetNumResourceMetadata(name, "spawnpoint") > 0 then
+        load_points()
+    end
+end)
+
+AddEventHandler("onResourceStop", function(name)
+    if GetNumResourceMetadata(name, "spawnpoint") > 0 then
+        load_points(name)
+    end
+end)

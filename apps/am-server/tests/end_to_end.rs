@@ -531,9 +531,15 @@ async fn example_spawn_resource_sends_players_to_spawn_points() {
             &std::fs::read_to_string(example.join(f)).unwrap(),
         );
     }
+    let map = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/resources/map-start");
+    write(
+        dir.path(),
+        "resources/map-start/resource.toml",
+        &std::fs::read_to_string(map.join("resource.toml")).unwrap(),
+    );
     let mut cfg = ServerConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
-        ensure: vec!["spawn".into()],
+        ensure: vec!["map-start".into(), "spawn".into()],
         tick_rate: 30,
         ..Default::default()
     };
@@ -547,7 +553,7 @@ async fn example_spawn_resource_sends_players_to_spawn_points() {
         .await
         .unwrap();
     let mut spawned_at = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..6 {
         a.send(&ClientMsg::Event {
             name: "spawn:request".into(),
             args: encode_list(&[]),
@@ -573,9 +579,13 @@ async fn example_spawn_resource_sends_players_to_spawn_points() {
     assert_eq!(
         spawned_at,
         [
+            // The ConVar's points, then the map resource's, round robin.
             [-1820.5, -2004.5, 4.9],
             [100.0, 200.25, 30.0],
-            [-1820.5, -2004.5, 4.9]
+            [-1820.5, -2004.5, 4.9],
+            [-1825.5, -2004.5, 4.9],
+            [-1830.5, -2004.5, 4.9],
+            [-1820.5, -2004.5, 4.9],
         ]
     );
 }

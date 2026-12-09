@@ -664,6 +664,74 @@ pub trait EntityHost: Send + Sync {
     }
 }
 
+/// What scripts may know about the server's resources (FiveM's resource
+/// functions).
+pub trait ResourceHost: Send + Sync {
+    /// Every resource the server knows, in a stable order.
+    fn names(&self) -> Vec<String>;
+    /// Whether `name` is running; `None` when there is no such resource.
+    fn started(&self, name: &str) -> Option<bool>;
+    /// The values of a resource's metadata key (empty when absent).
+    fn metadata(&self, name: &str, key: &str) -> Vec<String>;
+}
+
+impl LuaResource {
+    /// The resource functions, backed by `host` (see [`install_resource_api`]).
+    pub fn install_resources(&self, host: Arc<dyn ResourceHost>) -> Result<()> {
+        Ok(install_resource_api(&self.lua, host)?)
+    }
+}
+
+/// `GetNumResources`, `GetResourceByFindIndex` (from 0),
+/// `GetResourceState` ("started", "stopped" or "missing"),
+/// `GetNumResourceMetadata` and `GetResourceMetadata` (index from 0).
+pub fn install_resource_api(lua: &Lua, host: Arc<dyn ResourceHost>) -> mlua::Result<()> {
+    let g = lua.globals();
+    let h = host.clone();
+    g.set(
+        "GetNumResources",
+        lua.create_function(move |_, ()| Ok(h.names().len()))?,
+    )?;
+    let h = host.clone();
+    g.set(
+        "GetResourceByFindIndex",
+        lua.create_function(move |_, i: i64| {
+            Ok(usize::try_from(i)
+                .ok()
+                .and_then(|i| h.names().into_iter().nth(i)))
+        })?,
+    )?;
+    let h = host.clone();
+    g.set(
+        "GetResourceState",
+        lua.create_function(move |_, name: String| {
+            Ok(match h.started(&name) {
+                Some(true) => "started",
+                Some(false) => "stopped",
+                None => "missing",
+            })
+        })?,
+    )?;
+    let h = host.clone();
+    g.set(
+        "GetNumResourceMetadata",
+        lua.create_function(move |_, (name, key): (String, String)| {
+            Ok(h.metadata(&name, &key).len())
+        })?,
+    )?;
+    let h = host;
+    g.set(
+        "GetResourceMetadata",
+        lua.create_function(move |_, (name, key, i): (String, String, Option<i64>)| {
+            let i = i.unwrap_or(0);
+            Ok(usize::try_from(i)
+                .ok()
+                .and_then(|i| h.metadata(&name, &key).into_iter().nth(i)))
+        })?,
+    )?;
+    Ok(())
+}
+
 /// A model given by name (hashed) or by hash.
 fn model_of(v: mlua::Value) -> mlua::Result<u32> {
     match v {
@@ -1050,6 +1118,56 @@ mod tests {
             })
             .collect();
         assert_eq!(lines, ["1.0\t3.0\t99\t2\t2", "true\ttrue\ttrue"]);
+    }
+
+    struct TwoResources;
+    impl ResourceHost for TwoResources {
+        fn names(&self) -> Vec<String> {
+            vec!["map".into(), "spawn".into()]
+        }
+        fn started(&self, name: &str) -> Option<bool> {
+            match name {
+                "map" => Some(true),
+                "spawn" => Some(false),
+                _ => None,
+            }
+        }
+        fn metadata(&self, name: &str, key: &str) -> Vec<String> {
+            match (name, key) {
+                ("map", "spawnpoint") => vec!["1,2,3".into(), "4,5,6".into()],
+                _ => vec![],
+            }
+        }
+    }
+
+    #[test]
+    fn resource_functions_list_states_and_metadata() {
+        let r = LuaResource::new("look").unwrap();
+        r.install_resources(Arc::new(TwoResources)).unwrap();
+        let actions = r
+            .exec(
+                "server.lua",
+                r#"print(GetNumResources(), GetResourceByFindIndex(1), GetResourceByFindIndex(2))
+                print(GetResourceState("map"), GetResourceState("spawn"), GetResourceState("x"))
+                print(GetNumResourceMetadata("map", "spawnpoint"), GetResourceMetadata("map", "spawnpoint", 1),
+                      GetResourceMetadata("map", "spawnpoint", 2), GetNumResourceMetadata("spawn", "spawnpoint"))"#,
+            )
+            .unwrap();
+        let lines: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Log { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "2\tspawn\tnil",
+                "started\tstopped\tmissing",
+                "2\t4,5,6\tnil\t0"
+            ]
+        );
     }
 
     #[test]
