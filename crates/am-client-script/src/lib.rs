@@ -70,6 +70,8 @@ pub struct GameView {
     pub paused: bool,
     /// Controls (key actions) held at the last pad reading, by name.
     pub pressed: Vec<String>,
+    /// This player first, then the players in its scope: server id, name.
+    pub players: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,9 +228,71 @@ impl ClientScript {
         // Game reads.
         let view = |s: &Arc<Shared>| s.view.lock().unwrap().clone();
         let s = self.shared.clone();
+        // Players as FiveM's client sees them: `PlayerId()` is 0, the others
+        // are known by their server ids; only those in scope are active.
+        let player = |v: &GameView, index: Option<i64>| -> Option<(u32, String)> {
+            let me = v.players.first().filter(|(id, _)| *id == v.server_id);
+            match index {
+                None | Some(0) | Some(-1) => me
+                    .cloned()
+                    .or_else(|| Some((v.server_id, String::new())).filter(|(id, _)| *id != 0)),
+                Some(i) => v
+                    .players
+                    .iter()
+                    .find(|(id, _)| i64::from(*id) == i && *id != v.server_id)
+                    .cloned(),
+            }
+        };
         g.set(
             "GetPlayerServerId",
-            lua.create_function(move |_, ()| Ok(view(&s).server_id))?,
+            lua.create_function(move |_, index: Option<i64>| {
+                Ok(player(&view(&s), index).map_or(0, |(id, _)| id))
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerName",
+            lua.create_function(move |_, index: Option<i64>| {
+                Ok(player(&view(&s), index).map_or_else(|| "**Invalid**".into(), |(_, n)| n))
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "NetworkIsPlayerActive",
+            lua.create_function(move |_, index: Option<i64>| {
+                Ok(player(&view(&s), index).is_some())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetActivePlayers",
+            lua.create_function(move |_, ()| {
+                let v = view(&s);
+                Ok(v.players
+                    .iter()
+                    .map(|(id, _)| {
+                        if *id == v.server_id {
+                            0
+                        } else {
+                            i64::from(*id)
+                        }
+                    })
+                    .collect::<Vec<i64>>())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetPlayerFromServerId",
+            lua.create_function(move |_, server_id: i64| {
+                let v = view(&s);
+                Ok(if server_id == i64::from(v.server_id) && server_id != 0 {
+                    0
+                } else if v.players.iter().any(|(id, _)| i64::from(*id) == server_id) {
+                    server_id
+                } else {
+                    -1
+                })
+            })?,
         )?;
         let s = self.shared.clone();
         g.set(
@@ -852,6 +916,7 @@ mod tests {
             seat: Some(Seat::Driver),
             paused: false,
             pressed: vec!["horn".into()],
+            players: vec![(3, "Me".into())],
         }
     }
 
@@ -919,6 +984,37 @@ mod tests {
         assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
         assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
         assert!(log(2).contains("false") && log(2).contains("own ped"));
+    }
+
+    #[test]
+    fn players_in_scope_as_fivem_numbers_them() {
+        let mut s = ClientScript::new("board").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                local names = {}
+                for _, p in ipairs(GetActivePlayers()) do
+                    names[#names + 1] = p .. "=" .. GetPlayerServerId(p) .. ":" .. GetPlayerName(p)
+                end
+                print(table.concat(names, " "), GetPlayerFromServerId(3), GetPlayerFromServerId(7),
+                      GetPlayerFromServerId(9), NetworkIsPlayerActive(9), GetPlayerName(9))
+            end)
+            "#,
+        )
+        .unwrap();
+        let view = GameView {
+            server_id: 3,
+            players: vec![(3, "Me".into()), (7, "Ann".into())],
+            ..Default::default()
+        };
+        let out = s.tick(Instant::now(), &view);
+        assert_eq!(
+            out,
+            [Output::Log(
+                "[board] 0=3:Me 7=7:Ann\t0\t7\t-1\tfalse\t**Invalid**".into()
+            )]
+        );
     }
 
     #[test]

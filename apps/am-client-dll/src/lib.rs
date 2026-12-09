@@ -51,6 +51,7 @@ mod map;
 #[cfg(windows)]
 mod natives;
 pub mod player;
+mod players;
 #[cfg(windows)]
 mod probe;
 #[cfg(windows)]
@@ -953,6 +954,7 @@ fn session(
                     }
                     _ => continue,
                 };
+                players::seen(players.iter().map(|(id, _)| *id));
                 #[cfg(windows)]
                 {
                     remote::set(players.iter().filter(|(id, _)| *id != me).map(|(id, st)| {
@@ -1013,9 +1015,11 @@ fn session(
         for r in &s.resources {
             let _ = to_scripts.send(ToScripts::Start(r.clone()));
         }
-        // Names for chat lines: who was here on joining, then who joins.
-        let mut names: std::collections::HashMap<am_protocol::PlayerId, String> =
-            s.players.iter().map(|p| (p.id, p.name.clone())).collect();
+        // Who is on the server: who was here on joining, then who joins.
+        players::reset(
+            s.player_id,
+            s.players.iter().map(|p| (p.id, p.name.clone())),
+        );
         let ctl = s.control_sender();
         tokio::spawn(async move {
             while let Some(m) = outgoing.recv().await {
@@ -1132,10 +1136,10 @@ fn session(
                 }
                 ServerMsg::PlayerJoined(p) => {
                     log.line(&format!("player {} joined: {}", p.id, p.name));
-                    names.insert(p.id, p.name);
+                    players::joined(p.id, p.name);
                 }
                 ServerMsg::Chat { from, text } => {
-                    let author = from.and_then(|id| names.get(&id).cloned()).unwrap_or_default();
+                    let author = from.and_then(players::name).unwrap_or_default();
                     log.line(&format!("chat {author}: {text}"));
                     let _ = to_scripts.send(ToScripts::Local {
                         name: "chatMessage".into(),
@@ -1143,7 +1147,7 @@ fn session(
                     });
                 }
                 ServerMsg::PlayerLeft { id, reason } => {
-                    names.remove(&id);
+                    players::left(id);
                     log.line(&format!("player {id} left: {reason}"));
                     let _ = to_scripts.send(ToScripts::PlayerLeft(id));
                 }
@@ -1355,9 +1359,12 @@ fn script_loop(
                 }
             }
         }
-        #[cfg(windows)]
         if let Ok(mut v) = view.lock() {
-            v.pressed = input::pressed().into_iter().map(str::to_owned).collect();
+            #[cfg(windows)]
+            {
+                v.pressed = input::pressed().into_iter().map(str::to_owned).collect();
+            }
+            v.players = players::active(Instant::now());
         }
         let v = view.lock().map(|v| v.clone()).unwrap_or_default();
         fx.extend(host.tick(now, &v));
