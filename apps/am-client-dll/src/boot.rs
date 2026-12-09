@@ -326,8 +326,11 @@ extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
         new
     });
     if first && LOAD_ENDED.load(Ordering::Relaxed) && !SPOT_DONE.load(Ordering::Relaxed) {
-        *HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(std::time::Instant::now() + HOLD);
+        // Only ever longer: a resource's spot hold (a minute) must not be
+        // cut to this one's 20 s.
+        let end = std::time::Instant::now() + HOLD;
+        let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+        *until = Some(until.map_or(end, |t| t.max(end)));
     }
     // SAFETY: the original, with the caller's two arguments.
     unsafe { f::<extern "C" fn(u32, usize) -> u32>(CREATE_THREAD)(hash, params) }
@@ -629,9 +632,31 @@ fn hold_spawn(image: usize, start: bool) {
             return;
         };
         let here = here.pos;
+        let before = LAST_HERE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(here);
         // A resource's spot, or this player's spot on the spawn.
         let spot = *SCRIPT_SPOT.lock().unwrap_or_else(|e| e.into_inner());
         let want = spot.unwrap_or_else(spawn_point);
+        // The player stood at the spot and sees the world again: from now
+        // until the hold ends only the title's jumps back are undone (a
+        // walk away is the player's own).
+        if spot.is_some() && SPOT_HELD.load(Ordering::Relaxed) {
+            let jump = before.is_some_and(|b| {
+                (0..3).map(|i| (here[i] - b[i]).powi(2)).sum::<f32>() > JUMP * JUMP
+            });
+            if jump {
+                let pos = Pos([want[0], want[1], want[2], 0.0]);
+                f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                SPAWNS.fetch_add(1, Ordering::Relaxed);
+                LAST_HERE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(want);
+            }
+            return;
+        }
         // Measured from the spawn itself, not this player's spot on it: the
         // title may push a player off a spot it finds blocked, and putting
         // them back there every second would never end.
@@ -657,8 +682,11 @@ fn hold_spawn(image: usize, start: bool) {
             *near_since = None;
         }
         if spot.is_some() && !start && near_since.is_some_and(|t| t.elapsed() >= SPOT_STUCK) {
+            // Placed: the screen comes back, but the title can still pull
+            // the player back to its start for a while after loading, so
+            // the hold goes on (see above) until it ends.
             *near_since = None;
-            *until = None;
+            SPOT_HELD.store(true, Ordering::Relaxed);
             SPOT_DONE.store(true, Ordering::Relaxed);
             fade_back();
             return;
@@ -720,6 +748,7 @@ fn hold_at(p: [f32; 3]) {
         };
     }
     *SCRIPT_SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    SPOT_HELD.store(false, Ordering::Relaxed);
     let end = std::time::Instant::now() + SPOT_HOLD;
     let mut until = HOLD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
     *until = Some(until.map_or(end, |t| t.max(end)));
@@ -746,6 +775,13 @@ static NEAR_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mut
 /// A resource's spot held: title scripts starting later no longer bring
 /// the spawn hold back.
 static SPOT_DONE: AtomicBool = AtomicBool::new(false);
+/// The player has stood at the current spot: the rest of its hold only
+/// undoes the title's jumps back ([`JUMP`]).
+static SPOT_HELD: AtomicBool = AtomicBool::new(false);
+/// Farther than this between two frames is not the player's own move.
+const JUMP: f32 = 4.0;
+/// Where the player was at the hold's last look.
+static LAST_HERE: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
 
 /// Where a resource last put the local player: the spawn hold keeps it
 /// there instead of at the spawn.
