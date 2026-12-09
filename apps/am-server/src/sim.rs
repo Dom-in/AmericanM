@@ -690,6 +690,11 @@ impl Sim {
             );
         }
         for id in removed {
+            // Its state bag goes with it, for everyone: the id is reused.
+            self.store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_bag(&format!("entity:{id}"));
             self.emit(
                 "entityRemoved",
                 None,

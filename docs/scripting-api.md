@@ -120,6 +120,9 @@ and [values](#values):
 - `GlobalState`: one bag for the whole server.
 - `Player(id).state`: one bag per player, removed when they leave.
 - `LocalPlayer.state`: on a client, its own player's bag (nil before joining).
+- `Entity(id).state`: one bag per networked entity (see
+  [Entities and routing buckets](#entities-and-routing-buckets)), emptied
+  for everyone when the entity is deleted, since its id is reused.
 
 The server writes and clients only read. A client that tries to write gets
 an error, and should ask the server with an event instead.
@@ -139,7 +142,8 @@ print(GlobalState.round, LocalPlayer.state.job and LocalPlayer.state.job.name)
 | `GlobalState.key`, `GlobalState.key = value` | read: both; write: server | |
 | `Player(id).state.key`, `Player(id).state:set(key, value)` | read: both; write: server | |
 | `LocalPlayer.state.key` | client | |
-| `AddStateBagChangeHandler(key, bag, fn(bag, key, value))` | both | `key` or `bag` nil matches any. `bag` is `"global"` or `"player:<id>"`. Runs for every change, after it is made. Returns an id |
+| `Entity(id).state.key`, `Entity(id).state:set(key, value)` | read: both; write: server | |
+| `AddStateBagChangeHandler(key, bag, fn(bag, key, value))` | both | `key` or `bag` nil matches any. `bag` is `"global"`, `"player:<id>"` or `"entity:<id>"`. Runs for every change, after it is made. Returns an id |
 | `RemoveStateBagChangeHandler(id)` | both | |
 
 Every change reaches all clients. A client that joins later gets every

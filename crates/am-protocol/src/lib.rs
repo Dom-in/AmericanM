@@ -460,12 +460,19 @@ pub fn valid_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// A state bag's name: `global` or `player:<id>`.
+/// A state bag's name: `global`, `player:<id>` or `entity:<id>`.
 pub fn valid_bag(bag: &str) -> Result<()> {
-    match bag.strip_prefix("player:") {
-        _ if bag == "global" => Ok(()),
-        Some(id) if id.parse::<PlayerId>().is_ok_and(|i| i > 0) => Ok(()),
-        _ => Err(Error::Invalid("state bag name")),
+    let ok = bag == "global"
+        || bag
+            .strip_prefix("player:")
+            .is_some_and(|id| id.parse::<PlayerId>().is_ok_and(|i| i > 0) && !id.starts_with('+'))
+        || bag
+            .strip_prefix("entity:")
+            .is_some_and(|id| id.parse::<EntityId>().is_ok_and(|i| i > 0) && !id.starts_with('+'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Invalid("state bag name"))
     }
 }
 
