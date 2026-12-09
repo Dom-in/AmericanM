@@ -42,6 +42,9 @@ pub struct Answer {
     pub max: u16,
     pub locked: bool,
     pub ping_ms: u32,
+    /// `SetGameType` / `SetMapName` of the server's scripts ("" if unset).
+    pub game_type: String,
+    pub map_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -377,9 +380,11 @@ impl Front {
                 );
                 match answer {
                     Some((_, Some(a))) => row += &format!(
-                        ",\"online\":true,\"name\":{},\"description\":{},\"players\":{},\"max\":{},\"locked\":{},\"ping\":{}}}",
+                        ",\"online\":true,\"name\":{},\"description\":{},\"gametype\":{},\"mapname\":{},\"players\":{},\"max\":{},\"locked\":{},\"ping\":{}}}",
                         json_str(&a.name),
                         json_str(&a.description),
+                        json_str(&a.game_type),
+                        json_str(&a.map_name),
                         a.players,
                         a.max,
                         a.locked,
@@ -515,6 +520,8 @@ async fn query(addr: &str) -> Option<Answer> {
         max: info.max_players,
         locked: info.locked,
         ping_ms: rtt.as_millis().min(9999) as u32,
+        game_type: info.game_type,
+        map_name: info.map_name,
     })
 }
 
@@ -931,6 +938,8 @@ mod tests {
                 max: 32,
                 locked: false,
                 ping_ms: 3,
+                game_type: "Freeroam".into(),
+                map_name: String::new(),
             }),
         );
         f.answered("9.9.9.9:1", None);
@@ -941,6 +950,8 @@ mod tests {
         assert_eq!(v["screen"], "menu");
         assert_eq!(v["servers"][0]["name"], "Mine \"1\"");
         assert_eq!(v["servers"][0]["online"], true);
+        assert_eq!(v["servers"][0]["gametype"], "Freeroam");
+        assert_eq!(v["servers"][0]["mapname"], "");
         assert_eq!(v["popup"]["text"], "The server stopped responding.");
         f.request(Request::DismissPopup);
         let v: serde_json::Value = serde_json::from_str(&f.message("0.1.0")).unwrap();

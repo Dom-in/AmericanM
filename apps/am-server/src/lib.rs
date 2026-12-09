@@ -33,7 +33,8 @@ pub enum JoinReply {
     /// Still joining: a resource holds the join and says why.
     Wait(String),
     /// Joined (the id and the welcome), or refused and why.
-    Done(Result<(PlayerId, ServerMsg), String>),
+    /// The welcome is boxed: it is far larger than a reason.
+    Done(Result<(PlayerId, Box<ServerMsg>), String>),
 }
 
 pub enum Inbound {
@@ -141,6 +142,8 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
             players: 0,
             locked: cfg.password.is_some(),
             server_version: am_shared::VERSION.into(),
+            game_type: String::new(),
+            map_name: String::new(),
         }),
         files: RwLock::new(HashMap::new()),
         password: cfg.password.clone(),

@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -108,6 +108,10 @@ pub struct ServerInfo {
     pub players: u16,
     pub locked: bool,
     pub server_version: String,
+    /// What a script set with `SetGameType` ("" until then).
+    pub game_type: String,
+    /// What a script set with `SetMapName` ("" until then).
+    pub map_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

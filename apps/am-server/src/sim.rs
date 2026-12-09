@@ -507,7 +507,8 @@ impl Sim {
             return;
         }
         let reply = c.reply.clone();
-        let r = self.join(id, c);
+        let (id, welcome) = self.join(id, c);
+        let r = (id, Box::new(welcome));
         // The connection may have gone meanwhile.
         if reply.send(crate::JoinReply::Done(Ok(r))).is_err() {
             self.leave(id, "left during handshake");
@@ -1215,6 +1216,14 @@ impl Sim {
                     self.connecting_op(player, op);
                     joins.push(player);
                 }
+                Action::GameType(text) => {
+                    info!(game_type = %text, "game type set");
+                    self.shared.info.write().unwrap().game_type = text;
+                }
+                Action::MapName(text) => {
+                    info!(map_name = %text, "map name set");
+                    self.shared.info.write().unwrap().map_name = text;
+                }
             }
         }
         // After the whole batch: `update` then `defer` from one call holds.
@@ -1503,8 +1512,17 @@ impl Sim {
             }
             "status" => {
                 let i = self.shared.info.read().unwrap().clone();
+                let mut game = [i.game_type.as_str(), i.map_name.as_str()]
+                    .iter()
+                    .filter(|t| !t.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" on ");
+                if !game.is_empty() {
+                    game = format!(" | {game}");
+                }
                 info!(
-                    "{} | {}/{} players | {} resources running | tick {}",
+                    "{} | {}/{} players{game} | {} resources running | tick {}",
                     i.name,
                     i.players,
                     i.max_players,

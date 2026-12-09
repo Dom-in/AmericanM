@@ -245,7 +245,7 @@
       const b = document.createElement("b");
       b.textContent = s.name || s.addr;
       const small = document.createElement("small");
-      small.textContent = s.online === false ? s.addr + " · not answering" : (s.description ? s.description + " · " : "") + s.addr;
+      small.textContent = s.online === false ? s.addr + " · not answering" : (s.gametype ? s.gametype + " · " : "") + (s.description ? s.description + " · " : "") + s.addr;
       if (s.lan && !s.local) small.textContent = "LAN · " + small.textContent;
       name.append(b, small);
       const players = document.createElement("span");
@@ -273,6 +273,8 @@
     $("pick-meta").innerHTML = "";
     const add = (label, value) => { const d = document.createElement("span"); d.textContent = label + " "; const b = document.createElement("b"); b.textContent = value; d.append(b); $("pick-meta").append(d); };
     if (s.online) { add("Players", `${s.players}/${s.max}`); add("Ping", s.ping + " ms"); }
+    if (s.online && s.gametype) add("Mode", s.gametype);
+    if (s.online && s.mapname) add("Map", s.mapname);
     else add("Status", s.online === false ? "not answering" : "asking…");
   }
 
