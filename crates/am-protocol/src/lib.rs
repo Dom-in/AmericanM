@@ -47,6 +47,11 @@ pub mod limits {
     pub const CONVAR_VALUE_MAX: usize = 256;
     /// A state bag value, encoded.
     pub const STATE_VALUE_MAX: usize = 16 << 10;
+    /// One voice frame (20 ms of Opus): speech at our bitrates is well
+    /// under 200 bytes; this leaves room and keeps a datagram small.
+    pub const VOICE_FRAME_MAX: usize = 512;
+    /// Farthest a player can be heard, in metres, whatever its client asks.
+    pub const VOICE_RANGE_MAX: f32 = 500.0;
 }
 
 /// The game's name hash (Jenkins one-at-a-time over the lower-cased name):
@@ -381,6 +386,53 @@ pub enum ClientDatagram {
     State(PlayerState),
     /// The state of an entity the sender owns.
     Entity(EntityId, EntityState),
+    /// 20 ms of the sender's voice, and who should hear it. Sent only
+    /// while the player talks (push-to-talk held or open mic).
+    Voice {
+        target: VoiceTarget,
+        frame: VoiceFrame,
+    },
+}
+
+/// 20 ms of one player's voice: Opus, 48 kHz mono.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceFrame {
+    /// Increases by one per frame while the player talks; a gap is a lost
+    /// frame (the receiver conceals it).
+    pub seq: u32,
+    pub data: Vec<u8>,
+}
+
+impl VoiceFrame {
+    pub fn valid(&self) -> bool {
+        !self.data.is_empty() && self.data.len() <= limits::VOICE_FRAME_MAX
+    }
+}
+
+/// Who hears a voice frame. Only proximity exists now; radio and phone
+/// calls (channels a server script puts players in, heard without
+/// distance) become further variants: an old peer drops what it cannot
+/// decode rather than misreading it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum VoiceTarget {
+    /// Every player within `range` metres, in the same routing bucket.
+    Proximity { range: f32 },
+}
+
+impl VoiceTarget {
+    /// The same target with what a client may ask for enforced: the range
+    /// a finite number in `0..=max`.
+    pub fn clamped(self, max: f32) -> Self {
+        match self {
+            VoiceTarget::Proximity { range } => VoiceTarget::Proximity {
+                range: if range.is_finite() {
+                    range.clamp(0.0, max)
+                } else {
+                    0.0
+                },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -394,6 +446,14 @@ pub enum ServerDatagram {
     Entities {
         tick: u32,
         entities: Vec<(EntityId, EntityState)>,
+    },
+    /// Another player's voice, relayed because the receiver is a target
+    /// (for proximity: near enough, same bucket). The receiver sets the
+    /// volume from the distance itself.
+    Voice {
+        from: PlayerId,
+        target: VoiceTarget,
+        frame: VoiceFrame,
     },
 }
 
@@ -605,6 +665,58 @@ mod tests {
         });
         assert_eq!(decode::<ClientDatagram>(&encode(&d)).unwrap(), d);
         assert!(encode(&d).len() <= 34);
+    }
+
+    #[test]
+    fn voice_frames_fit_a_datagram_and_ranges_are_clamped() {
+        let d = ClientDatagram::Voice {
+            target: VoiceTarget::Proximity { range: 15.0 },
+            frame: VoiceFrame {
+                seq: 70_000,
+                data: vec![0x55; limits::VOICE_FRAME_MAX],
+            },
+        };
+        let bytes = encode(&d);
+        // Opus bytes go as they are (one byte each), plus a few for the rest.
+        assert!(
+            bytes.len() <= limits::VOICE_FRAME_MAX + 16,
+            "{}",
+            bytes.len()
+        );
+        assert_eq!(decode::<ClientDatagram>(&bytes).unwrap(), d);
+        let relayed = ServerDatagram::Voice {
+            from: 3,
+            target: VoiceTarget::Proximity { range: 15.0 },
+            frame: VoiceFrame {
+                seq: 1,
+                data: vec![1; 80],
+            },
+        };
+        assert_eq!(
+            decode::<ServerDatagram>(&encode(&relayed)).unwrap(),
+            relayed
+        );
+        let clamp = |r: f32| match (VoiceTarget::Proximity { range: r }).clamped(100.0) {
+            VoiceTarget::Proximity { range } => range,
+        };
+        assert_eq!(
+            (clamp(1e9), clamp(-5.0), clamp(f32::NAN), clamp(8.0)),
+            (100.0, 0.0, 0.0, 8.0)
+        );
+        assert!(
+            !VoiceFrame {
+                seq: 1,
+                data: vec![]
+            }
+            .valid()
+        );
+        assert!(
+            !VoiceFrame {
+                seq: 1,
+                data: vec![0; limits::VOICE_FRAME_MAX + 1]
+            }
+            .valid()
+        );
     }
 
     #[test]

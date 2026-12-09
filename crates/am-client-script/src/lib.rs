@@ -72,6 +72,32 @@ pub struct GameView {
     pub pressed: Vec<String>,
     /// This player first, then the players in its scope: server id, name.
     pub players: Vec<(u32, String)>,
+    pub voice: VoiceView,
+}
+
+/// Voice chat as scripts see it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoiceView {
+    /// Voice runs: on for this client and the server, with a microphone or
+    /// speakers to use.
+    pub connected: bool,
+    /// How far this player is heard, in metres.
+    pub proximity: f32,
+    /// Server ids of the players talking now, this player included while
+    /// it transmits.
+    pub talking: Vec<u32>,
+}
+
+/// What a script asks of voice chat.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceRequest {
+    /// How far this player is heard, in metres (`NetworkSetTalkerProximity`).
+    Proximity(f32),
+    /// Voice on or off for this client (`NetworkSetVoiceActive`).
+    Active(bool),
+    /// Another player's volume, 0-1 (`MumbleSetVolumeOverrideByServerId`);
+    /// `None` gives it back to the distance.
+    Volume { player: u32, volume: Option<f32> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +142,8 @@ pub enum Output {
         id: u64,
         json: String,
     },
+    /// A request to voice chat.
+    Voice(VoiceRequest),
 }
 
 struct Shared {
@@ -409,6 +437,7 @@ impl ClientScript {
         .set_name("=localplayer")
         .exec()?;
         self.install_local_ped()?;
+        self.install_voice()?;
 
         // UI.
         let s = self.shared.clone();
@@ -776,6 +805,95 @@ impl ClientScript {
         Ok(())
     }
 
+    /// Voice chat (FiveM's names where they mean the same). Players are
+    /// given as elsewhere: 0 (or nothing) is this player, others by their
+    /// server id.
+    fn install_voice(&self) -> Result<()> {
+        let lua = &self.lua;
+        let g = lua.globals();
+        let who = |v: &GameView, index: Option<i64>| -> u32 {
+            match index {
+                None | Some(0) | Some(-1) => v.server_id,
+                Some(i) => u32::try_from(i).unwrap_or(u32::MAX),
+            }
+        };
+        for name in ["NetworkIsPlayerTalking", "MumbleIsPlayerTalking"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, index: Option<i64>| {
+                    let v = s.view.lock().unwrap();
+                    let id = who(&v, index);
+                    Ok(id != 0 && v.voice.talking.contains(&id))
+                })?,
+            )?;
+        }
+        for name in [
+            "NetworkSetTalkerProximity",
+            "MumbleSetTalkerProximity",
+            "MumbleSetAudioInputDistance",
+        ] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, distance: f32| {
+                    if !distance.is_finite() || distance < 0.0 {
+                        return Err(mlua::Error::runtime("distance must be 0 or more"));
+                    }
+                    let d = distance.min(am_protocol::limits::VOICE_RANGE_MAX);
+                    s.view.lock().unwrap().voice.proximity = d;
+                    s.push(Output::Voice(VoiceRequest::Proximity(d)));
+                    Ok(())
+                })?,
+            )?;
+        }
+        for name in [
+            "NetworkGetTalkerProximity",
+            "MumbleGetTalkerProximity",
+            "MumbleGetAudioInputDistance",
+        ] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| Ok(s.view.lock().unwrap().voice.proximity))?,
+            )?;
+        }
+        let s = self.shared.clone();
+        g.set(
+            "NetworkSetVoiceActive",
+            lua.create_function(move |_, on: bool| {
+                s.push(Output::Voice(VoiceRequest::Active(on)));
+                Ok(())
+            })?,
+        )?;
+        for name in ["MumbleIsConnected", "NetworkIsVoiceActive"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| Ok(s.view.lock().unwrap().voice.connected))?,
+            )?;
+        }
+        for name in [
+            "MumbleSetVolumeOverride",
+            "MumbleSetVolumeOverrideByServerId",
+        ] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, (index, volume): (i64, f32)| {
+                    let player = {
+                        let v = s.view.lock().unwrap();
+                        who(&v, Some(index))
+                    };
+                    let volume = (volume.is_finite() && volume >= 0.0).then(|| volume.min(1.0));
+                    s.push(Output::Voice(VoiceRequest::Volume { player, volume }));
+                    Ok(())
+                })?,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn threads(&self) -> usize {
         self.threads.count()
     }
@@ -938,6 +1056,7 @@ mod tests {
             paused: false,
             pressed: vec!["horn".into()],
             players: vec![(3, "Me".into())],
+            voice: VoiceView::default(),
         }
     }
 
@@ -1328,5 +1447,58 @@ mod tests {
         s.tick(Instant::now() + Duration::from_millis(5), &driving());
         let r: (bool, bool) = s.lua.load("return honk, jump").eval().unwrap();
         assert_eq!(r, (true, false));
+    }
+
+    #[test]
+    fn voice_talking_proximity_and_volume() {
+        let mut s = ClientScript::new("voice").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                r#"NetworkSetTalkerProximity(8.0)
+                   near = NetworkGetTalkerProximity()
+                   MumbleSetVolumeOverrideByServerId(5, 0.5)
+                   MumbleSetVolumeOverride(5, -1.0)
+                   NetworkSetVoiceActive(false)"#,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Output::Voice(VoiceRequest::Proximity(8.0)),
+                Output::Voice(VoiceRequest::Volume {
+                    player: 5,
+                    volume: Some(0.5)
+                }),
+                Output::Voice(VoiceRequest::Volume {
+                    player: 5,
+                    volume: None
+                }),
+                Output::Voice(VoiceRequest::Active(false)),
+            ]
+        );
+        let near: f32 = s.lua.load("return near").eval().unwrap();
+        assert_eq!(near, 8.0);
+        assert!(s.exec("b.lua", "NetworkSetTalkerProximity(-1)").is_err());
+        s.exec(
+            "c.lua",
+            r#"CreateThread(function() Wait(0)
+                   me = NetworkIsPlayerTalking(PlayerId())
+                   other = MumbleIsPlayerTalking(5)
+                   quiet = NetworkIsPlayerTalking(6)
+                   on = MumbleIsConnected()
+               end)"#,
+        )
+        .unwrap();
+        let mut v = driving();
+        v.voice = VoiceView {
+            connected: true,
+            proximity: 8.0,
+            talking: vec![3, 5],
+        };
+        s.tick(Instant::now(), &v);
+        s.tick(Instant::now() + Duration::from_millis(5), &v);
+        let r: (bool, bool, bool, bool) = s.lua.load("return me, other, quiet, on").eval().unwrap();
+        assert_eq!(r, (true, true, false, true));
     }
 }

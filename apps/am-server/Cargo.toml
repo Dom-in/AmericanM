@@ -29,6 +29,7 @@ blake3.workspace = true
 
 [dev-dependencies]
 am-client-core.workspace = true
+am-voice.workspace = true
 tempfile.workspace = true
 
 [lints]

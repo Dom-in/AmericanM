@@ -235,6 +235,12 @@ impl StateSender {
         am_net::send_datagram(&self.conn, &ClientDatagram::Entity(id, state));
     }
 
+    /// 20 ms of this player's voice, for `target` (the server decides who
+    /// actually hears it).
+    pub fn send_voice(&self, target: am_protocol::VoiceTarget, frame: am_protocol::VoiceFrame) {
+        am_net::send_datagram(&self.conn, &ClientDatagram::Voice { target, frame });
+    }
+
     /// Whether the connection has ended.
     pub fn closed(&self) -> bool {
         self.conn.close_reason().is_some()

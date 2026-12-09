@@ -34,6 +34,9 @@ const EVENT_CHAIN: usize = 256;
 /// How often every player gets the shared clock again, so the game's own
 /// clock (a little faster or slower than the server's) stays close.
 const WORLD_RESEND: Duration = Duration::from_secs(30);
+/// Farthest a voice carries unless `voice_maxRange` says otherwise, in
+/// metres.
+const DEFAULT_VOICE_MAX_RANGE: f32 = 100.0;
 
 struct Player {
     name: String,
@@ -381,6 +384,11 @@ impl Sim {
             }
             Inbound::Msg { player, msg } => self.player_msg(player, msg),
             Inbound::State { player, state } => self.player_state(player, state),
+            Inbound::Voice {
+                player,
+                target,
+                frame,
+            } => self.player_voice(player, target, frame),
             Inbound::EntityState { player, id, state } => {
                 self.hub().registry.update(id, player, state);
             }
@@ -767,6 +775,60 @@ impl Sim {
         }
         p.state = Some((s, now));
         self.world_dirty = true;
+    }
+
+    /// Relays a voice frame to the players it is for. Proximity: everyone
+    /// within the talker's range (capped by `voice_maxRange`) in the same
+    /// routing bucket, by the positions the server holds. Nothing when
+    /// `voice_enabled` is false or the talker has no position yet.
+    fn player_voice(
+        &mut self,
+        id: PlayerId,
+        target: am_protocol::VoiceTarget,
+        frame: am_protocol::VoiceFrame,
+    ) {
+        if !frame.valid() {
+            return;
+        }
+        let (enabled, max) = {
+            let store = self.store.lock().unwrap();
+            let enabled = !matches!(
+                store.convar("voice_enabled").map(str::trim),
+                Some("false" | "0" | "off")
+            );
+            let max = store
+                .convar("voice_maxRange")
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(DEFAULT_VOICE_MAX_RANGE)
+                .min(limits::VOICE_RANGE_MAX);
+            (enabled, max)
+        };
+        if !enabled {
+            return;
+        }
+        let Some((me, _)) = self.players.get(&id).and_then(|p| p.state) else {
+            return;
+        };
+        let target = target.clamped(max);
+        let am_protocol::VoiceTarget::Proximity { range } = target;
+        let hub = self.hub.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = hub.bucket(id);
+        for (other, p) in &self.players {
+            if *other == id || hub.bucket(*other) != bucket {
+                continue;
+            }
+            let Some((them, _)) = p.state else { continue };
+            let d2: f32 = (0..3).map(|i| (them.pos[i] - me.pos[i]).powi(2)).sum();
+            if d2 <= range * range {
+                // Dropped if the queue is full: late voice is useless.
+                let _ = p.out.try_send(Out::Datagram(ServerDatagram::Voice {
+                    from: id,
+                    target,
+                    frame: frame.clone(),
+                }));
+            }
+        }
     }
 
     fn step(&mut self) {

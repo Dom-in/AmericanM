@@ -22,6 +22,7 @@ am-client-core = { path = "crates/am-client-core" }
 am-memscan = { path = "crates/am-memscan" }
 am-client-script = { path = "crates/am-client-script" }
 am-nui = { path = "crates/am-nui" }
+am-voice = { path = "crates/am-voice" }
 
 anyhow = "1"
 thiserror = "2"
