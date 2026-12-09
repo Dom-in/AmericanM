@@ -38,6 +38,7 @@
     li .id { width: 3ch; text-align: right; color: #9a9a9a; font-variant-numeric: tabular-nums; }
     li .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     li .tag { color: #9a9a9a; font-size: 13px; }
+    li .ping { width: 7ch; text-align: right; color: #9a9a9a; font-size: 13px; font-variant-numeric: tabular-nums; }
     li.me .name { font-weight: 600; }
   </style>
 </head>
@@ -63,6 +64,7 @@
       cell("id", p.id);
       cell("name", p.name);
       cell("tag", p.me ? "you" : p.near ? "nearby" : "");
+      cell("ping", Number.isFinite(p.ping) ? `${p.ping} ms` : "");
       return li;
     }
 

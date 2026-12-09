@@ -743,6 +743,7 @@ async fn example_scoreboard_and_chat_resources() {
     };
     let list = decode_list(&args).unwrap();
     let text = format!("{list:?}");
+    assert!(text.contains("\"ping\""), "{text}");
     for (id, name) in [(a.player_id, "Alice"), (b.player_id, "Bob")] {
         assert!(
             text.contains(&format!("Int({id})")) && text.contains(name),

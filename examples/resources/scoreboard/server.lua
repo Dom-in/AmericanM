@@ -5,7 +5,7 @@ RegisterNetEvent("scoreboard:ask", function()
     local list = {}
     for _, id in ipairs(GetPlayers()) do
         local n = tonumber(id)
-        list[#list + 1] = { id = n, name = GetPlayerName(n) }
+        list[#list + 1] = { id = n, name = GetPlayerName(n), ping = GetPlayerPing(n) }
     end
     TriggerClientEvent("scoreboard:list", source, list)
 end)
