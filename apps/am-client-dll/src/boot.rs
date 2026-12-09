@@ -755,8 +755,11 @@ fn hold_spawn(image: usize, start: bool) {
         };
         // A resource's spot that held for a while (the ground there is in):
         // the hold is over, for good.
-        // Below a resource's spot: falling through it, its ground not in yet.
-        let falling = spot.is_some_and(|s| here[2] < s[2] - 1.5);
+        // Below a resource's spot and still going down: falling through it,
+        // its ground not in yet. One that stays put below it (floating in
+        // water under a spot set above the surface) has landed.
+        let sinking = before.is_some_and(|b| here[2] < b[2] - 0.05);
+        let falling = sinking && spot.is_some_and(|s| here[2] < s[2] - 1.5);
         let mut near_since = NEAR_SINCE.lock().unwrap_or_else(|e| e.into_inner());
         if d2 <= near * near && !falling {
             near_since.get_or_insert_with(std::time::Instant::now);
