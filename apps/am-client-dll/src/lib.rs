@@ -60,8 +60,12 @@ mod map;
 mod map_mouse;
 #[cfg(windows)]
 mod natives;
+#[cfg(windows)]
+mod pausemouse;
 pub mod player;
 mod players;
+#[cfg(windows)]
+mod pmhook;
 #[cfg(windows)]
 mod popups;
 #[cfg(windows)]
@@ -547,6 +551,24 @@ fn install_input(log: &mut Log, base: usize) {
         let _ = std::thread::Builder::new()
             .name("americanm-hud-dump".into())
             .spawn(move || hud_dump(home, base));
+    }
+    // The game's pause menu with the map and settings entries only
+    // (AMERICANM_PAUSE_MENU_AS_GAME=1 keeps all of the game's entries).
+    if std::env::var_os("AMERICANM_PAUSE_MENU_AS_GAME").is_none_or(|v| v != "1") {
+        match pmhook::install(base) {
+            Ok(n) => log.line(&format!(
+                "pause menu: map and settings only ({n} slots watched)"
+            )),
+            Err(e) => log.line(&format!("pause menu as the game's: {e}")),
+        }
+    }
+    if let Some(home) = home.clone()
+        && std::env::var_os("AMERICANM_PAD_TAPS").is_some_and(|v| v == "1")
+    {
+        log.line("pad taps on (pad-taps.txt)");
+        let _ = std::thread::Builder::new()
+            .name("americanm-pad-taps".into())
+            .spawn(move || input::tap_file_loop(home));
     }
     if let Some(home) = home
         && std::env::var_os("AMERICANM_HORN_FIND").is_some_and(|v| v == "1")

@@ -1,0 +1,235 @@
+//! The game's pause menu, trimmed: only the map and the settings entries
+//! stay, and the photo studio button at the bottom goes (build b99f876b
+//! only).
+//!
+//! The menu's screen is built anew from its data each time it opens. An
+//! entry is a panel with an id of its own in that data, the same in every
+//! run, and the game's own "shown" bytes; with those cleared before the
+//! list is laid out, the game leaves the entry out: no gap, not
+//! selectable. The photo studio button is a record of the menu's input
+//! prompts (action, label, input); emptied before the menu takes it over,
+//! neither the prompt nor its button is there.
+//!
+//! Both are reached through the calls the game makes on them: each slot of
+//! the two classes' vtables goes through a small thunk that looks at the
+//! object and goes on into the game's function with every argument as it
+//! was.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualAlloc,
+    VirtualProtect,
+};
+
+/// The panel class of the entries: vtable (rva) and its slots.
+const PANEL_VT: (usize, usize) = (0x631_0470, 107);
+/// Where a panel's data id is, and its "shown" bytes (what it asks for and
+/// what it is).
+const PANEL_ID: usize = 0x80;
+const PANEL_SHOWN: usize = 0x154;
+/// The entries taken out: game, store, help, photo studio.
+const DROP: [u64; 4] = [
+    0x2455_b2a6_770f_1a11,
+    0x5575_29ee_770f_1a11,
+    0x8f20_3e8d_770f_1a11,
+    0xd59d_f070_770f_1a11,
+];
+
+/// The input prompt class: vtable (rva) and its slots.
+const PROMPT_VT: (usize, usize) = (0x61b_ea00, 28);
+/// A prompt's action, label, "has a label" and input.
+const PROMPT_ACTION: usize = 0x78;
+const PROMPT_LABEL: usize = 0x88;
+const PROMPT_LABELLED: usize = 0x8c;
+const PROMPT_INPUT: usize = 0x98;
+/// The photo studio's action and label.
+const PHOTO_STUDIO: (u32, u32) = (0x7b52_6a93, 0x343a_a933);
+
+static TRIMMED: AtomicBool = AtomicBool::new(false);
+
+/// The menu shows the kept entries only.
+pub fn trimmed() -> bool {
+    TRIMMED.load(Ordering::Relaxed)
+}
+
+/// Could be an object of the game's heap (which sits above 4 GiB).
+fn heap(p: usize) -> bool {
+    (0x1_0000_0000..0x7fff_0000_0000).contains(&p) && p.is_multiple_of(8)
+}
+
+/// Before each call on a panel (slot 0 is the destructor).
+extern "system" fn on_panel(slot: u32, this: usize) {
+    if slot == 0 || !heap(this) {
+        return;
+    }
+    // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
+    unsafe {
+        if DROP.contains(&((this + PANEL_ID) as *const u64).read()) {
+            ((this + PANEL_SHOWN) as *mut u16).write(0);
+        }
+    }
+}
+
+/// Before each call on an input prompt.
+extern "system" fn on_prompt(slot: u32, this: usize) {
+    if slot == 0 || !heap(this) {
+        return;
+    }
+    // SAFETY: a live prompt the game is calling; all are 0xa0 bytes or more.
+    unsafe {
+        let at = |o: usize| (this + o) as *mut u32;
+        if (at(PROMPT_ACTION).read(), at(PROMPT_LABEL).read()) == PHOTO_STUDIO {
+            for o in [PROMPT_ACTION, PROMPT_LABEL, PROMPT_LABELLED, PROMPT_INPUT] {
+                at(o).write(0);
+            }
+        }
+    }
+}
+
+/// Trims the game's pause menu from now on. Returns the calls watched.
+pub fn install(image: usize) -> Result<usize, String> {
+    if TRIMMED.swap(true, Ordering::SeqCst) {
+        return Err("already installed".into());
+    }
+    // SAFETY: this build's panel and prompt vtables.
+    unsafe {
+        Ok(
+            hook_vtable(image, PANEL_VT, on_panel as *const () as usize)?
+                + hook_vtable(image, PROMPT_VT, on_prompt as *const () as usize)?,
+        )
+    }
+}
+
+const THUNK: usize = 112;
+
+/// A thunk that keeps every argument register (and rax, r10, r11, xmm0-3),
+/// calls `callback(slot, rcx)` and jumps on to `orig`.
+fn thunk(slot: u32, callback: usize, at: usize, orig: usize) -> Vec<u8> {
+    let mut c: Vec<u8> = vec![
+        0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x50, 0x41, 0x52, 0x41, 0x53, // pushes
+        0x48, 0x83, 0xec, 0x60, // sub rsp, 0x60
+        0xf3, 0x0f, 0x7f, 0x44, 0x24, 0x20, // movdqu [rsp+0x20], xmm0
+        0xf3, 0x0f, 0x7f, 0x4c, 0x24, 0x30, // xmm1
+        0xf3, 0x0f, 0x7f, 0x54, 0x24, 0x40, // xmm2
+        0xf3, 0x0f, 0x7f, 0x5c, 0x24, 0x50, // xmm3
+        0x48, 0x89, 0xca, // mov rdx, rcx
+        0xb9, // mov ecx, slot
+    ];
+    c.extend_from_slice(&slot.to_le_bytes());
+    c.extend_from_slice(&[0x48, 0xb8]); // mov rax, callback
+    c.extend_from_slice(&(callback as u64).to_le_bytes());
+    c.extend_from_slice(&[0xff, 0xd0]); // call rax
+    c.extend_from_slice(&[
+        0xf3, 0x0f, 0x6f, 0x44, 0x24, 0x20, // movdqu xmm0, [rsp+0x20]
+        0xf3, 0x0f, 0x6f, 0x4c, 0x24, 0x30, 0xf3, 0x0f, 0x6f, 0x54, 0x24, 0x40, 0xf3, 0x0f, 0x6f,
+        0x5c, 0x24, 0x50, 0x48, 0x83, 0xc4, 0x60, // add rsp, 0x60
+        0x41, 0x5b, 0x41, 0x5a, 0x58, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, // pops
+        0xff, 0x25, // jmp [rip+d]
+    ]);
+    let d = (at + THUNK - 8) as i64 - (at + c.len() + 4) as i64;
+    c.extend_from_slice(&(d as i32).to_le_bytes());
+    c.resize(THUNK - 8, 0xcc);
+    c.extend_from_slice(&(orig as u64).to_le_bytes());
+    c
+}
+
+/// Has `callback(slot, object)` called before every slot of a vtable (its
+/// rva and slots; it ends early at an entry that is not the image's code).
+///
+/// # Safety
+/// `vt` must be a vtable of one of this build's panel classes.
+unsafe fn hook_vtable(
+    image: usize,
+    (rva, slots): (usize, usize),
+    callback: usize,
+) -> Result<usize, String> {
+    let vt = image + rva;
+    // SAFETY: a fresh block of our own.
+    let page = unsafe {
+        VirtualAlloc(
+            None,
+            slots * THUNK,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_EXECUTE_READWRITE,
+        )
+    } as usize;
+    if page == 0 {
+        return Err("no memory".into());
+    }
+    let code = image + 0x1000..image + 0x600_0000;
+    // SAFETY: reading the title's vtable.
+    let n = (0..slots)
+        .take_while(|&i| code.contains(&unsafe { ((vt + i * 8) as *const usize).read() }))
+        .count();
+    let mut old = PAGE_PROTECTION_FLAGS::default();
+    // SAFETY: the title's vtable, unprotected around our writes; the
+    // thunks are ours.
+    unsafe {
+        VirtualProtect(vt as *const _, n * 8, PAGE_EXECUTE_READWRITE, &mut old)
+            .map_err(|e| format!("protect: {e}"))?;
+        for i in 0..n {
+            let at = page + i * THUNK;
+            let entry = (vt + i * 8) as *mut usize;
+            let b = thunk(i as u32, callback, at, entry.read());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), at as *mut u8, b.len());
+            entry.write(at);
+        }
+        let mut tmp = PAGE_PROTECTION_FLAGS::default();
+        let _ = VirtualProtect(vt as *const _, n * 8, old, &mut tmp);
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn only_the_story_entries_are_hidden() {
+        let mut panel = vec![0u64; 0x1d0 / 8];
+        let at = panel.as_mut_ptr() as usize;
+        let shown = |p: &[u64]| p[PANEL_SHOWN / 8] >> 32 & 0xffff_ffff;
+        for (id, want) in [(DROP[1], 0x6400_0000), (0x7ea7_5d29_770f_1a11, 0x6400_0101)] {
+            panel[PANEL_ID / 8] = id;
+            panel[PANEL_SHOWN / 8] = 0x6400_0101_0100_0000;
+            on_panel(3, at);
+            assert_eq!(shown(&panel), want);
+        }
+    }
+
+    #[test]
+    fn only_the_photo_studio_prompt_is_emptied() {
+        let mut prompt = vec![0u32; 0xb0 / 4];
+        let at = prompt.as_mut_ptr() as usize;
+        for (label, want) in [(PHOTO_STUDIO.1, 0), (0xd7ed_7f0c, 0xd7ed_7f0c)] {
+            prompt[PROMPT_ACTION / 4] = PHOTO_STUDIO.0;
+            prompt[PROMPT_LABEL / 4] = label;
+            on_prompt(3, at);
+            assert_eq!(prompt[PROMPT_LABEL / 4], want);
+        }
+    }
+
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    extern "system" fn spy(slot: u32, this: usize) {
+        SEEN.store(this + slot as usize, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_thunk_keeps_the_arguments() {
+        extern "C" fn f(a: usize, b: usize, c: usize, x: f64) -> f64 {
+            (a + 2 * b + 3 * c) as f64 + x
+        }
+        // SAFETY: our own page, then calling the code we put there.
+        unsafe {
+            let p =
+                VirtualAlloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
+            let b = thunk(3, spy as *const () as usize, p, f as *const () as usize);
+            std::ptr::copy_nonoverlapping(b.as_ptr(), p as *mut u8, b.len());
+            let g: extern "C" fn(usize, usize, usize, f64) -> f64 = std::mem::transmute(p);
+            assert_eq!(g(1000, 2, 3, 0.5), 1000.0 + 4.0 + 9.0 + 0.5);
+            assert_eq!(SEEN.load(Ordering::Relaxed), 1003);
+        }
+    }
+}

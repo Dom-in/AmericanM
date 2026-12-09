@@ -628,6 +628,7 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
     let mut focus: Option<Option<String>> = None;
     let (mut voice_page, mut voice_last) = (false, String::new());
     let mut last_menu = Instant::now();
+    let mut pause_page = false;
     loop {
         let t = Instant::now();
         // F8 (only while the game is in front: it is read for the whole desktop).
@@ -698,10 +699,28 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
         }
         // Who has the keyboard and mouse: the console, the menu or the game.
         // A resource's page that asked for them (`SetNuiFocus`) comes last.
+        // The game's pause menu: a see-through page brings the mouse
+        // pointer; the keys stay with the game's menu.
+        let pause = crate::pausemouse::open() && !console_open && !menu_open;
+        if pause != pause_page {
+            pause_page = pause;
+            if pause {
+                crate::ui::send(C::Open {
+                    resource: crate::pausemouse::RESOURCE.into(),
+                    path: crate::pausemouse::PAGE.into(),
+                });
+            } else {
+                crate::ui::send(C::Close {
+                    resource: crate::pausemouse::RESOURCE.into(),
+                });
+            }
+        }
         let want = if console_open {
             Some(crate::console::RESOURCE.to_owned())
         } else if menu_open {
             Some(RESOURCE.to_owned())
+        } else if pause {
+            Some(crate::pausemouse::RESOURCE.to_owned())
         } else {
             SCRIPT_FOCUS.lock().ok().and_then(|f| f.clone())
         };
@@ -719,7 +738,10 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
         }
         crate::voice::ui_step(&mut voice_page, &mut voice_last);
         if focus.as_ref() != Some(&want) {
-            crate::input::set_page_has_keys(want.is_some());
+            crate::input::set_page_has_keys(
+                want.as_deref()
+                    .is_some_and(|w| w != crate::pausemouse::RESOURCE),
+            );
             crate::ui::send(C::Focus {
                 resource: want.clone(),
             });
