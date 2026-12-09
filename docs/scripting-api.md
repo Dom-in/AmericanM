@@ -496,6 +496,14 @@ The game's phone (`phone`, `phone_select`, `phone_back`) is off by default;
 | Menus | `menu_accept` Enter, `menu_back` Backspace or Esc, `menu_up`/`menu_down`/`menu_left`/`menu_right` arrows or WASD, `menu_tab_left` Q, `menu_tab_right` E, `menu_option` Space |
 | Anywhere | `push_to_talk` N (voice chat: read by AmericanM, not the game; works in menus too) |
 
+On the pause map the mouse works as on a PC: drag with the left button to
+move the map, turn the wheel to zoom, click (left without dragging, or
+right) to put a waypoint where you clicked (clicking a waypoint again takes
+it away), and the middle button centres the map on you. The map is the
+game's own pad-driven screen, so the mouse is turned into its stick,
+triggers and buttons; a click moves the map until the point is under the
+reticle, then places the waypoint there.
+
 ```lua
 -- No horn on this server, from the keyboard or a pad.
 SetControlEnabled("horn", false)

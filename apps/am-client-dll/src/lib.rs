@@ -55,6 +55,8 @@ mod language;
 mod loading;
 #[cfg(windows)]
 mod map;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod map_mouse;
 #[cfg(windows)]
 mod natives;
 pub mod player;
@@ -660,6 +662,9 @@ pub fn run() {
                                     }
                                     for n in language::take_notes() {
                                         notes_log.line(&format!("language: {n}"));
+                                    }
+                                    for n in input::take_notes() {
+                                        notes_log.line(&format!("map mouse: {n}"));
                                     }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
