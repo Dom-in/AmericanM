@@ -192,6 +192,7 @@ impl ClientScript {
             state_handlers,
         };
         s.install_api()?;
+        am_script_lua::compat::install(&s.lua, false)?;
         Ok(s)
     }
 
