@@ -13,7 +13,7 @@
 | **M5** | Graphical launcher and server list | Native GUI (egui/eframe, or Slint after a size and idle-CPU measurement); a master list service with heartbeats; favourites and recent servers (CLI done) | **Started** (2026-12-09): master list (`americanm-master`, `docs/master-list.md`) with heartbeats, server checks and the menu's Internet tab; in-game menu (NUI) for favourites, recent and LAN servers; native GUI launcher not started |
 | **M6** | Vehicles and entities | Ownership migration (OneSync-like), entity state, state bags, routing buckets | |
 | **M7** | JavaScript and C# | QuickJS (`rquickjs`) runtime; C#: trusted server-side through `hostfxr`, untrusted through WebAssembly (`wasmtime`) | |
-| **M8** | Product polish | AmericanM self-update (signed manifest), crash reports, benchmarks (criterion), CPU/RAM/network dashboards, SDK templates | |
+| **M8** | Product polish | AmericanM self-update (signed manifest), crash reports, benchmarks (criterion), CPU/RAM/network dashboards, SDK templates | **Started** (2026-12-09): local crash reports (`logs/crash-<time>.txt`: Rust panics in client and server, fatal exceptions in the game process as module+offset with the code addresses on the stack; the launcher names new ones after the game exits; nothing is uploaded) |
 
 ## 4.2 Validating a layer release
 

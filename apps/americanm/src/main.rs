@@ -671,6 +671,9 @@ fn launch(
             "warning: {CLIENT_DLL} not found beside the launcher; starting without the AmericanM client"
         );
     }
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let mut child = match &loading {
         Some(file) => spawn_reporting(&plan, file)?,
         None => plan.spawn()?,
@@ -678,6 +681,9 @@ fn launch(
     println!("started (pid {}); waiting for the game to exit", child.id());
     let status = child.wait()?;
     println!("game exited: {status}");
+    for report in am_shared::crash::since(&ctx.paths.root.join("logs"), started_at) {
+        println!("crash report: {}", report.display());
+    }
     Ok(())
 }
 
