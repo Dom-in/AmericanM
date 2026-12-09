@@ -312,6 +312,13 @@ fn tick() {
             // SAFETY: a character the remote module made, on the main thread.
             unsafe { f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos) };
         });
+        let move_entity = |e: usize, [x, y, z]: [f32; 3]| {
+            let pos = Pos([x, y, z, 0.0]);
+            // SAFETY: a vehicle the vehicles module checked, on the main thread.
+            unsafe { f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(e, &pos) };
+        };
+        crate::vehicles::test_tick(IMAGE.load(Ordering::Acquire), settled(), &move_entity);
+        crate::vehicles::tick(IMAGE.load(Ordering::Acquire), settled(), &move_entity);
     }
 }
 

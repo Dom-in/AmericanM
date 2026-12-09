@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -102,6 +102,18 @@ pub enum ClientMsg {
     },
     Ping {
         nonce: u64,
+    },
+    /// Registers an entity the sender made in its game (its own car): the
+    /// sender owns it. Answered with [`ServerMsg::EntityMade`] for `token`.
+    CreateEntity {
+        token: u32,
+        kind: EntityKind,
+        model: u32,
+        state: EntityState,
+    },
+    /// An entity the sender made and owns is gone from its game.
+    DeleteEntity {
+        id: EntityId,
     },
 }
 
@@ -224,6 +236,12 @@ pub enum ServerMsg {
     /// client keeps waiting while they come.
     Deferral {
         text: String,
+    },
+    /// The answer to [`ClientMsg::CreateEntity`]: the new entity's id, or
+    /// `None` when the server refused it (limit, bad state, kind).
+    EntityMade {
+        token: u32,
+        id: Option<EntityId>,
     },
 }
 

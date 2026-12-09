@@ -19,13 +19,18 @@ pub struct Options {
     pub around: [f32; 3],
     /// Stay round `around` instead of following the first player seen.
     pub fixed: bool,
+    /// Drive a car of this model (name hash) instead of walking: it is
+    /// registered as the bot's own entity and its state sent like a
+    /// player's game sends its car's.
+    pub car: Option<u32>,
+    /// Metres a second along the circle.
+    pub speed: f32,
 }
 
 /// The bot's position `t` seconds into its walk round `center`, and its
 /// heading (radians from +y, counter-clockwise, as the game client sends).
-pub fn orbit(center: [f32; 3], radius: f32, t: f32) -> ([f32; 3], [f32; 3], f32) {
-    // About walking pace: 1.5 m/s along the circle.
-    let w = 1.5 / radius.max(0.5);
+pub fn orbit_at(center: [f32; 3], radius: f32, speed: f32, t: f32) -> ([f32; 3], [f32; 3], f32) {
+    let w = speed / radius.max(0.5);
     let a = w * t;
     let pos = [
         center[0] + radius * a.cos(),
@@ -96,25 +101,56 @@ pub fn run(
 
         // Own state at 20 Hz once there is something to walk round.
         let sender = s.state_sender();
+        let control = s.control_sender();
         let radius = o.radius;
+        let (car, speed) = (o.car, if o.car.is_some() { o.speed } else { 1.5 });
+        // The car's server id once the server answers.
+        let car_id: Arc<Mutex<Option<am_protocol::EntityId>>> = Arc::new(Mutex::new(None));
+        let car_seen = car_id.clone();
         tokio::spawn(async move {
             let start = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(50));
             let mut announced = false;
+            let mut seq = 0u32;
             while !sender.closed() {
                 tick.tick().await;
                 let Some(center) = *target.lock().unwrap() else {
                     continue;
                 };
-                let (pos, vel, heading) = orbit(center, radius, start.elapsed().as_secs_f32());
+                let (pos, vel, heading) =
+                    orbit_at(center, radius, speed, start.elapsed().as_secs_f32());
+                let state = |seq| am_protocol::EntityState {
+                    seq,
+                    pos,
+                    vel,
+                    rot: [0.0, 0.0, heading.to_degrees()],
+                };
                 if !announced {
                     announced = true;
                     println!(
-                        "walking round ({:.1}, {:.1}, {:.1}) at {radius} m",
-                        center[0], center[1], center[2]
+                        "{} round ({:.1}, {:.1}, {:.1}) at {radius} m, {speed} m/s",
+                        if car.is_some() { "driving" } else { "walking" },
+                        center[0],
+                        center[1],
+                        center[2]
                     );
+                    if let Some(model) = car {
+                        let msg = am_protocol::ClientMsg::CreateEntity {
+                            token: 1,
+                            kind: am_protocol::EntityKind::Vehicle,
+                            model,
+                            state: state(0),
+                        };
+                        if control.send(&msg).await.is_err() {
+                            break;
+                        }
+                    }
                 }
                 sender.send(pos, vel, heading);
+                if let Some(id) = *car_seen.lock().unwrap() {
+                    seq += 1;
+                    sender.send_entity(id, state(seq));
+                }
             }
         });
 
@@ -131,6 +167,13 @@ pub fn run(
                     "<{}> {text}",
                     from.map_or("server".into(), |i| i.to_string())
                 ),
+                M::EntityMade { id, .. } => {
+                    match id {
+                        Some(id) => println!("car registered as entity {id}"),
+                        None => println!("the server refused the car"),
+                    }
+                    *car_id.lock().unwrap() = id;
+                }
                 _ => {}
             }
         }
@@ -147,7 +190,7 @@ mod tests {
     fn walks_a_circle_at_walking_pace() {
         let c = [-2754.0, -2917.0, 12.0];
         for t in [0.0, 1.0, 7.5, 100.0] {
-            let (p, v, _) = orbit(c, 6.0, t);
+            let (p, v, _) = orbit_at(c, 6.0, 1.5, t);
             let r = ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt();
             assert!((r - 6.0).abs() < 1e-2, "radius {r}");
             assert_eq!(p[2], 12.0);
@@ -155,6 +198,6 @@ mod tests {
             assert!((speed - 1.5).abs() < 1e-3, "speed {speed}");
         }
         // Moving +y at t = 0: heading 0 (facing +y).
-        assert!(orbit(c, 6.0, 0.0).2.abs() < 1e-6);
+        assert!(orbit_at(c, 6.0, 1.5, 0.0).2.abs() < 1e-6);
     }
 }

@@ -24,6 +24,8 @@ use am_protocol::{EntityId, EntityInfo, EntityKind, EntityState, PlayerId};
 pub const FOCUS_RADIUS: f32 = 424.0;
 /// Most entities at once (ids 1..=MAX; 0 is never used).
 pub const MAX: usize = 8192;
+/// Entities one player's game may register at once (its cars).
+pub const CLIENT_MAX: usize = 8;
 
 /// What happens to an entity when it loses its owner. The numbers are
 /// FiveM's `SetEntityOrphanMode` ones.
@@ -67,6 +69,8 @@ pub struct Entity {
     pub orphan: Orphan,
     /// Its own scope and ownership range, in metres (`None`: the default).
     pub radius: Option<f32>,
+    /// The player whose game made it (`None`: a server script).
+    pub creator: Option<PlayerId>,
 }
 
 impl Entity {
@@ -159,6 +163,49 @@ impl Registry {
 
     pub fn remove(&mut self, id: EntityId) -> Option<Entity> {
         self.entities.remove(&id)
+    }
+
+    /// Registers an entity `player`'s game made (its car): the player owns
+    /// it, in its bucket; it goes when the player leaves. Only vehicles,
+    /// with a plausible state, at most [`CLIENT_MAX`] per player.
+    pub fn create_for(
+        &mut self,
+        player: PlayerId,
+        bucket: u32,
+        kind: EntityKind,
+        model: u32,
+        state: EntityState,
+    ) -> Option<EntityId> {
+        if kind != EntityKind::Vehicle || !state.plausible() {
+            return None;
+        }
+        let made = self
+            .entities
+            .values()
+            .filter(|e| e.creator == Some(player))
+            .count();
+        if made >= CLIENT_MAX {
+            return None;
+        }
+        self.create(Entity {
+            kind,
+            model,
+            state: EntityState { seq: 0, ..state },
+            owner: Some(player),
+            bucket,
+            orphan: Orphan::DeleteOnDisconnect,
+            radius: None,
+            creator: Some(player),
+        })
+    }
+
+    /// `player` deletes an entity its game made, while it owns it.
+    pub fn delete_by(&mut self, id: EntityId, player: PlayerId) -> bool {
+        let mine = self
+            .entities
+            .get(&id)
+            .is_some_and(|e| e.creator == Some(player) && e.owner == Some(player));
+        mine && self.entities.remove(&id).is_some()
     }
 
     /// Takes a state from `from`: only the owner's, newer than the last,
@@ -384,6 +431,7 @@ impl am_script_lua::EntityHost for Host {
             bucket: 0,
             orphan: Orphan::Keep,
             radius: None,
+            creator: None,
         })
     }
 
@@ -458,6 +506,7 @@ mod tests {
             bucket: 0,
             orphan,
             radius: None,
+            creator: None,
         }
     }
 
@@ -647,6 +696,40 @@ mod tests {
             vec![own(kept, Some(2), Some(1))]
         );
         assert!(h.registry.get(theirs).is_some());
+    }
+
+    #[test]
+    fn players_register_their_own_cars_within_limits() {
+        let mut r = Registry::new();
+        let s = EntityState {
+            seq: 77,
+            pos: [1.0, 2.0, 3.0],
+            ..Default::default()
+        };
+        let id = r.create_for(4, 2, EntityKind::Vehicle, 0xabc, s).unwrap();
+        let e = r.get(id).unwrap();
+        assert_eq!((e.owner, e.creator, e.bucket), (Some(4), Some(4), 2));
+        assert_eq!(e.orphan, Orphan::DeleteOnDisconnect);
+        assert_eq!(e.state.seq, 0, "the owner counts from 0");
+        assert!(r.update(id, 4, EntityState { seq: 1, ..s }));
+        // Only vehicles, only plausible states.
+        assert!(r.create_for(4, 0, EntityKind::Ped, 1, s).is_none());
+        let far = EntityState {
+            pos: [1e9, 0.0, 0.0],
+            ..s
+        };
+        assert!(r.create_for(4, 0, EntityKind::Vehicle, 1, far).is_none());
+        for _ in 1..CLIENT_MAX {
+            assert!(r.create_for(4, 0, EntityKind::Vehicle, 1, s).is_some());
+        }
+        assert!(r.create_for(4, 0, EntityKind::Vehicle, 1, s).is_none());
+        assert!(r.create_for(5, 0, EntityKind::Vehicle, 1, s).is_some());
+        // Deleted by its maker while it owns it; nobody else.
+        assert!(!r.delete_by(id, 5));
+        assert!(r.delete_by(id, 4));
+        assert!(!r.delete_by(id, 4));
+        let script = r.create(car([0.0; 3], Some(4), Orphan::Keep)).unwrap();
+        assert!(!r.delete_by(script, 4), "a script's entity stays");
     }
 
     #[test]

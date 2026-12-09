@@ -740,6 +740,25 @@ impl Sim {
                 }
             }
             ClientMsg::Ping { nonce } => self.send(id, ServerMsg::Pong { nonce }),
+            ClientMsg::CreateEntity {
+                token,
+                kind,
+                model,
+                state,
+            } => {
+                let made = {
+                    let mut hub = self.hub();
+                    let bucket = hub.bucket(id);
+                    hub.registry.create_for(id, bucket, kind, model, state)
+                };
+                if made.is_none() {
+                    warn!(id, ?kind, "entity from a client refused");
+                }
+                self.send(id, ServerMsg::EntityMade { token, id: made });
+            }
+            ClientMsg::DeleteEntity { id: entity } => {
+                self.hub().registry.delete_by(entity, id);
+            }
             ClientMsg::Hello { .. } | ClientMsg::Auth { .. } | ClientMsg::Query => {}
         }
     }

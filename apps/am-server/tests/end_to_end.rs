@@ -1388,3 +1388,86 @@ async fn voice_is_relayed_by_distance_and_bucket() {
         "other bucket"
     );
 }
+
+/// A player's own car: registered by its client, owned by it, seen by
+/// another player with the states it sends, and gone when it deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn players_register_drive_and_delete_their_cars() {
+    use am_protocol::{EntityKind, EntityState};
+    let (_dir, h) = server(None);
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let mut b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
+    let alice = a.player_id;
+    for _ in 0..3 {
+        a.send_state([0.0, 0.0, 10.0], [0.0; 3], 0.0);
+        b.send_state([30.0, 0.0, 10.0], [0.0; 3], 0.0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let state = |seq, x| EntityState {
+        seq,
+        pos: [x, 0.0, 10.0],
+        vel: [5.0, 0.0, 0.0],
+        rot: [0.0, 0.0, 90.0],
+    };
+    let create = |token, kind| ClientMsg::CreateEntity {
+        token,
+        kind,
+        model: am_protocol::joaat("adder"),
+        state: state(0, 1.0),
+    };
+    // Only vehicles.
+    a.send(&create(7, EntityKind::Ped)).await.unwrap();
+    let ServerMsg::EntityMade { token: 7, id: None } =
+        wait_for(&mut a, |m| matches!(m, ServerMsg::EntityMade { .. })).await
+    else {
+        panic!("a ped was taken")
+    };
+    a.send(&create(8, EntityKind::Vehicle)).await.unwrap();
+    let ServerMsg::EntityMade {
+        token: 8,
+        id: Some(id),
+    } = wait_for(&mut a, |m| matches!(m, ServerMsg::EntityMade { .. })).await
+    else {
+        panic!("the car was refused")
+    };
+    // Bob sees it, owned by Alice, and gets her states.
+    let ServerMsg::EntityCreated(info) =
+        wait_for(&mut b, |m| matches!(m, ServerMsg::EntityCreated(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!((info.id, info.owner), (id, Some(alice)));
+    assert_eq!(info.model, am_protocol::joaat("adder"));
+    let conn = b.conn.clone();
+    let seen = tokio::spawn(async move {
+        loop {
+            let d = conn.read_datagram().await.unwrap();
+            if let Ok(ServerDatagram::Entities { entities, .. }) = am_protocol::decode(&d)
+                && let Some((_, s)) = entities.iter().find(|(e, s)| *e == id && s.seq > 0)
+            {
+                return *s;
+            }
+        }
+    });
+    for seq in 1..=10 {
+        a.state_sender()
+            .send_entity(id, state(seq, 1.0 + seq as f32));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let s = tokio::time::timeout(Duration::from_secs(5), seen)
+        .await
+        .expect("no car state relayed")
+        .unwrap();
+    assert_eq!(s.vel, [5.0, 0.0, 0.0]);
+    assert_eq!(s.rot, [0.0, 0.0, 90.0]);
+    // Bob's delete is ignored (not his); Alice's goes through.
+    b.send(&ClientMsg::DeleteEntity { id }).await.unwrap();
+    a.send(&ClientMsg::DeleteEntity { id }).await.unwrap();
+    wait_for(
+        &mut b,
+        |m| matches!(m, ServerMsg::EntityRemoved { id: gone } if *gone == id),
+    )
+    .await;
+}

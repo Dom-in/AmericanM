@@ -406,7 +406,13 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         continue;
                     };
                     let shown = s.placed.get(&id).copied().unwrap_or(t.pos);
-                    let to = pose.pos;
+                    // A player driving a car we show is in it: their character
+                    // is kept out of sight (it cannot sit in it yet).
+                    let to = if crate::vehicles::in_shown_car(pose.pos) {
+                        [pose.pos[0], pose.pos[1], pose.pos[2] - 30.0]
+                    } else {
+                        pose.pos
+                    };
                     if (0..3).any(|i| (to[i] - shown[i]).abs() > 0.002) {
                         teleport(ped, to);
                         s.placed.insert(id, to);
