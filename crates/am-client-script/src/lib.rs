@@ -278,6 +278,7 @@ impl ClientScript {
         )
         .set_name("=localplayer")
         .exec()?;
+        self.install_local_ped()?;
 
         // UI.
         let s = self.shared.clone();
@@ -433,7 +434,17 @@ impl ClientScript {
         &self,
         host: std::sync::Arc<dyn am_script_lua::EntityHost>,
     ) -> Result<()> {
-        Ok(am_script_lua::install_entity_api(&self.lua, host)?)
+        am_script_lua::install_entity_api(&self.lua, host)?;
+        // The entity functions were replaced: the local ped goes on top again.
+        self.install_local_ped()
+    }
+
+    /// FiveM's names for the local player's character: `PlayerPedId()` is a
+    /// handle above every server entity id (those are 16-bit), and the
+    /// entity functions answer for it from the game view.
+    fn install_local_ped(&self) -> Result<()> {
+        self.lua.load(LOCAL_PED_LUA).set_name("=localped").exec()?;
+        Ok(())
     }
 
     pub fn threads(&self) -> usize {
@@ -444,6 +455,42 @@ impl ClientScript {
         self.lua.used_memory()
     }
 }
+
+/// See [`ClientScript::install_local_ped`]. Ids other than the local ped's
+/// go to the entity functions underneath (nil/false/0 without them).
+const LOCAL_PED_LUA: &str = r#"
+local PED = 65536
+local coords, heading, speed = GetPlayerCoords, GetPlayerHeading, GetPlayerSpeed
+local in_vehicle, set_coords = IsPlayerInVehicle, SetPlayerCoords
+local function over(name, mine, none)
+    local other = rawget(_G, name)
+    _G[name] = function(id, ...)
+        if id == PED then
+            return mine(...)
+        elseif other then
+            return other(id, ...)
+        end
+        return none
+    end
+end
+function PlayerPedId() return PED end
+-- The local player: as in `GetPlayerServerId(PlayerId())`.
+function PlayerId() return 0 end
+function GetPlayerPed(player)
+    if player == -1 or player == 0 then return PED end
+end
+over("DoesEntityExist", function() return (coords()) ~= nil end, false)
+over("GetEntityCoords", coords)
+-- Degrees, 0 north, counter-clockwise, as FiveM's.
+over("GetEntityHeading", function() return math.deg(heading()) % 360 end)
+over("GetEntitySpeed", speed, 0.0)
+over("GetEntityType", function() return 1 end, 0)
+over("IsPedInAnyVehicle", in_vehicle, false)
+function SetEntityCoords(id, x, y, z)
+    if id ~= PED then error("a client can only move its own ped (PlayerPedId())", 2) end
+    set_coords(x, y, z)
+end
+"#;
 
 fn display(v: &mlua::Value) -> String {
     match v {
@@ -568,6 +615,35 @@ mod tests {
         );
         assert_eq!(s.tick(t0 + Duration::from_millis(101), &driving()).len(), 1);
         assert_eq!(s.threads(), 1);
+    }
+
+    #[test]
+    fn fivem_local_ped_names_answer_from_the_game_view() {
+        let mut s = ClientScript::new("compat").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                local ped = PlayerPedId()
+                local x, y, z = GetEntityCoords(ped)
+                print(ped == GetPlayerPed(-1), GetPlayerServerId(PlayerId()), x, z,
+                      math.floor(GetEntityHeading(ped) + 0.5), GetEntitySpeed(ped),
+                      IsPedInAnyVehicle(ped, false), GetEntityType(ped), DoesEntityExist(ped),
+                      GetEntityCoords(5), DoesEntityExist(5), GetEntityType(5))
+                SetEntityCoords(ped, 1, 2, 3)
+                print(pcall(SetEntityCoords, 5, 1, 2, 3))
+            end)
+            "#,
+        )
+        .unwrap();
+        let out = s.tick(Instant::now(), &driving());
+        let log = |i: usize| match &out[i] {
+            Output::Log(t) => t.clone(),
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
+        assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
+        assert!(log(2).contains("false") && log(2).contains("own ped"));
     }
 
     #[test]
