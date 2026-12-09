@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod compat;
 pub mod exports;
 pub mod kvp;
 pub mod sched;
@@ -194,6 +195,7 @@ impl LuaResource {
             state_handlers,
         };
         r.install_api()?;
+        compat::install(&r.lua, true)?;
         Ok(r)
     }
 
@@ -991,8 +993,11 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
         let h = host.clone();
         g.set(
             "GetEntityModel",
+            // A signed hash, as FiveM's (and `GetHashKey`) give it.
             lua.create_function(move |_, id: i64| {
-                Ok(entity_id(id).and_then(|i| h.get(i)).map(|(_, m, _, _)| m))
+                Ok(entity_id(id)
+                    .and_then(|i| h.get(i))
+                    .map(|(_, m, _, _)| m as i32))
             })?,
         )?;
         // FiveM's numbering: 0 none, 1 ped, 2 vehicle, 3 object.

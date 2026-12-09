@@ -30,7 +30,7 @@ again whenever the resource restarts. A full example is in
 ## Contents
 
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
-- [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports
+- [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports, JSON and other FiveM names
 - [Server functions](#server-functions)
 - [Client functions](#client-functions): loading screen, controls
 - [Events](#events)
@@ -181,6 +181,20 @@ The called function runs with its own resource's time limit. Exports
 that call each other can nest up to 16 deep. A resource's exports go away
 when it stops.
 
+### JSON and other FiveM names
+
+| Name | Notes |
+|---|---|
+| `json.encode(value, { indent = true }?)` | A table with keys 1..n becomes an array, an empty table `[]`, other tables objects (number keys become strings). Functions, NaN and infinities raise an error |
+| `json.decode(text)` | Arrays become lists from 1, `null` nil. Bad JSON raises an error |
+| `GetHashKey(name)` | The name's hash (case-insensitive), signed 32-bit as in FiveM |
+| `IsDuplicityVersion()` | true on the server, false on a client |
+| `Citizen.CreateThread`, `Citizen.Wait`, `Citizen.SetTimeout`, `Citizen.Trace` | The same as `CreateThread`, `Wait`, `SetTimeout` and `print` |
+| `RegisterServerEvent(name)` | Server: the old name of `RegisterNetEvent` |
+| `TriggerLatentClientEvent(name, target, bps, ...)`, `TriggerLatentServerEvent(name, bps, ...)` | Sent at once, like `TriggerClientEvent` and `TriggerServerEvent`; `bps` is ignored |
+
+Nesting in JSON is limited to 32 levels.
+
 ## Server functions
 
 | Function | Notes |
@@ -231,7 +245,7 @@ the players that can see it.
 | `DeleteEntity(id)` | true if it existed |
 | `DoesEntityExist(id)` | |
 | `GetEntityCoords(id)` | x, y, z, or nils |
-| `GetEntityHeading(id)`, `GetEntityModel(id)` | |
+| `GetEntityHeading(id)`, `GetEntityModel(id)` | The model is a signed 32-bit hash, as FiveM's: `GetEntityModel(car) == GetHashKey("adder")` |
 | `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
 | `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |

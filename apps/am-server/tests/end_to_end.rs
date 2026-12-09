@@ -393,7 +393,7 @@ async fn entities_owners_scope_and_buckets() {
         RegisterCommand("car", function(src)
             CAR = CreateVehicle("adder", 10.0, 0.0, 10.0, 90.0)
             Entity(CAR).state.fuel = 50
-            SendChatMessage(src, "car " .. CAR .. " " .. GetEntityType(CAR) .. " " .. string.format("%08x", GetEntityModel(CAR)))
+            SendChatMessage(src, "car " .. CAR .. " " .. GetEntityType(CAR) .. " " .. string.format("%08x", GetEntityModel(CAR) & 0xffffffff) .. " " .. tostring(GetEntityModel(CAR) == GetHashKey("adder")))
         end)
         RegisterCommand("where", function(src)
             local x, y, z = GetEntityCoords(CAR)
@@ -439,7 +439,7 @@ async fn entities_owners_scope_and_buckets() {
     let said = text(wait_for(&mut a, chat).await);
     assert_eq!(
         said,
-        format!("car 1 2 {:08x}", am_protocol::joaat("adder")),
+        format!("car 1 2 {:08x} true", am_protocol::joaat("adder")),
         "{said}"
     );
     wait_for(
