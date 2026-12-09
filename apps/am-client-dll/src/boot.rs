@@ -238,6 +238,7 @@ fn tick() {
         }
     }
     if LOAD_ENDED.load(Ordering::Relaxed) {
+        respawn_fade_in();
         let image = IMAGE.load(Ordering::Acquire);
         if FIRST_PUT.load(Ordering::Relaxed) {
             hold_spawn(image, false);
@@ -321,6 +322,10 @@ extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
     if let Ok(mut s) = SCRIPTS.lock() {
         s.push((hash, allowed));
     }
+    if hash == STORY_DIRECTOR && !allowed && is_respawn() {
+        GAME_RESPAWNS.fetch_add(1, Ordering::Relaxed);
+        *RESPAWNED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    }
     if !allowed {
         return 0;
     }
@@ -343,6 +348,74 @@ extern "C" fn create_thread(hash: u32, params: usize) -> u32 {
     }
     // SAFETY: the original, with the caller's two arguments.
     unsafe { f::<extern "C" fn(u32, usize) -> u32>(CREATE_THREAD)(hash, params) }
+}
+
+/// The title's story program. The sandbox blocks it; the title asks for it
+/// as the world starts and again each time it has respawned the player
+/// (after a death, or a fall out of the world), which the story would
+/// then fade in from black.
+const STORY_DIRECTOR: u32 = 0xf024_c932;
+/// The title respawned the local player this many times.
+static GAME_RESPAWNS: AtomicUsize = AtomicUsize::new(0);
+/// When it last did, until the screen is faded back in.
+static RESPAWNED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// How long after the title's respawn the screen comes back: a resource
+/// moving the player meanwhile keeps it black under its own hold.
+const RESPAWN_FADE_IN: std::time::Duration = std::time::Duration::from_millis(1500);
+/// The title's layers a respawn may leave black (ours, [`FADE_LAYER`], is
+/// left to the hold).
+const RESPAWN_LAYERS: [u32; 3] = [0, 1, 3];
+
+/// Times the title respawned the local player (see [`STORY_DIRECTOR`]).
+pub fn game_respawns() -> usize {
+    GAME_RESPAWNS.load(Ordering::Relaxed)
+}
+
+/// A request for the story program now is a respawn: the player has been
+/// placed, well after the world started (it also asks a few seconds after
+/// the loading screen).
+fn is_respawn() -> bool {
+    LOAD_ENDED.load(Ordering::Relaxed)
+        && !placing()
+        && LOAD_ENDED_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(20))
+}
+
+/// After a respawn by the title, nothing of the story fades the screen
+/// back in: we do (main thread).
+fn respawn_fade_in() {
+    let due = {
+        let mut at = RESPAWNED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let due = at.is_some_and(|t| t.elapsed() >= RESPAWN_FADE_IN);
+        if due {
+            *at = None;
+        }
+        due
+    };
+    if due {
+        let black: u32 = 0xff00_0000;
+        for layer in RESPAWN_LAYERS {
+            // SAFETY: as at the end of the loading screen, on the main thread.
+            unsafe {
+                f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(800, &black, layer, 0)
+            };
+        }
+        if !HOLD_UNTIL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            // No hold of ours: nothing else brings our layer back either.
+            // SAFETY: as above.
+            unsafe {
+                f::<extern "C" fn(u32, *const u32, u32, u32)>(START_FADE)(
+                    800, &black, FADE_LAYER, 0,
+                )
+            };
+        }
+    }
 }
 
 /// How many times a pad was paired by us.

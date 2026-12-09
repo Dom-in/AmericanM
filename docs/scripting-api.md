@@ -318,7 +318,13 @@ Built-in server events:
 | `onResourceStart(name)`, `onResourceStop(name)` | |
 | `entityCreated(id)`, `entityRemoved(id)` | A networked entity was made or deleted (or orphaned and deleted) |
 
-Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM; on the server `spawn:playerSpawned(player, x, y, z)`.
+Built-in client event:
+
+| Event | Notes |
+|---|---|
+| `americanm:gameRespawned({ x, y, z })` | The player died (or fell out of the world) and the game brought them back at a place of its own, given here. The screen fades back in 1.5 s later; a resource that moves the player meanwhile keeps it black until they stand at the new spot |
+
+Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM; on the server `spawn:playerSpawned(player, x, y, z)`. It sends the player back to a spawn point on `americanm:gameRespawned`.
 
 ## Values
 
