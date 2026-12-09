@@ -571,9 +571,12 @@ fn launch(
     let mut session = Vec::new();
     let mut loading = None;
     if !single_player {
-        // A session starts without story progress (see `clear_story_saves`).
+        // The game's autosave stays, unless the last session let the story
+        // run (see `prepare_story_saves`).
         let sandbox = ctx.paths.sandbox_data(inst.layer.key());
-        match am_translation::clear_story_saves(&sandbox) {
+        let story_runs = std::env::var_os("AMERICANM_GAME_SCRIPTS").is_some_and(|v| v == "1")
+            || std::env::var_os("AMERICANM_SCRIPT_ALLOW").is_some();
+        match am_translation::prepare_story_saves(&sandbox, story_runs) {
             Ok(0) => {}
             Ok(n) => println!("removed {n} story save(s) from the session data"),
             Err(e) => println!(

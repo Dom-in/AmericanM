@@ -580,6 +580,35 @@ pub fn clear_story_saves(sandbox: &Path) -> std::io::Result<usize> {
     Ok(removed)
 }
 
+/// The mark of a session that let the game's story run, in the sandbox
+/// folder (see [`prepare_story_saves`]).
+const STORY_SESSION_MARK: &str = "americanm-story-session";
+
+/// Gets a session's saves ready before a multiplayer start; returns how many
+/// story saves it removed.
+///
+/// The game's own autosave from a sandbox session is kept: started from it,
+/// the game brings a dead player back by itself (started as a new game, with
+/// no save, it never does). A session that lets the game's story run
+/// (`story_runs`: a development aid) is marked, and the next session starts
+/// without the saves it left ([`clear_story_saves`]), which could hold the
+/// story's state (the pause map was locked by one).
+pub fn prepare_story_saves(sandbox: &Path, story_runs: bool) -> std::io::Result<usize> {
+    let mark = sandbox.join(STORY_SESSION_MARK);
+    let removed = if mark.exists() {
+        let n = clear_story_saves(sandbox)?;
+        std::fs::remove_file(&mark)?;
+        n
+    } else {
+        0
+    };
+    if story_runs {
+        std::fs::create_dir_all(sandbox)?;
+        std::fs::write(&mark, b"")?;
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +633,27 @@ mod tests {
         // Nothing left to do, and a missing folder is fine.
         assert_eq!(clear_story_saves(d.path()).unwrap(), 0);
         assert_eq!(clear_story_saves(&d.path().join("none")).unwrap(), 0);
+    }
+
+    #[test]
+    fn sandbox_saves_stay_and_a_story_session_is_cleared_after() {
+        let d = tempfile::tempdir().unwrap();
+        let save = d
+            .path()
+            .join("7952987A/saves/0009000000000001/user/SARC0015~1/v1");
+        std::fs::create_dir_all(&save).unwrap();
+        // Sandbox sessions keep the game's autosave.
+        assert_eq!(prepare_story_saves(d.path(), false).unwrap(), 0);
+        assert!(save.exists());
+        // A story session keeps it too, but marks the folder...
+        assert_eq!(prepare_story_saves(d.path(), true).unwrap(), 0);
+        assert!(save.exists());
+        // ...so the next session starts without its saves, and only that one.
+        assert_eq!(prepare_story_saves(d.path(), false).unwrap(), 1);
+        assert!(!save.exists());
+        std::fs::create_dir_all(&save).unwrap();
+        assert_eq!(prepare_story_saves(d.path(), false).unwrap(), 0);
+        assert!(save.exists());
     }
 
     fn rel(tag: &str, date: &str, pre: bool, asset: &str) -> Release {
