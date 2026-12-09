@@ -1251,3 +1251,140 @@ async fn example_freeroam_names_game_type_and_map() {
     let (info, _, _) = query(h.addr, None).await.unwrap();
     assert_eq!(info.game_type, "");
 }
+
+/// Voice frames that reach `s` from `from` within `ms` (other datagrams are
+/// skipped).
+async fn voice_from(s: &Session, from: u32, ms: u64) -> Vec<am_protocol::VoiceFrame> {
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(ms), async {
+        loop {
+            if let Ok(ServerDatagram::Voice { from: f, frame, .. }) = s.next_datagram().await
+                && f == from
+            {
+                got.push(frame);
+            }
+        }
+    })
+    .await;
+    got
+}
+
+/// Proximity voice: Alice talks; Bob, 10 m away, hears her through the
+/// server and the codec; Carol, 100 m away, does not. Then the server's
+/// cap on the range, the switch that turns voice off, and a routing bucket
+/// each keep Bob from hearing her.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_is_relayed_by_distance_and_bucket() {
+    use am_protocol::VoiceTarget;
+    use am_voice::{Capture, Mixer, Transmit};
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "resources/rooms/resource.toml",
+        "[server]\nscripts=[\"s.lua\"]\n",
+    );
+    write(
+        dir.path(),
+        "resources/rooms/s.lua",
+        r#"RegisterCommand("hide", function(src)
+            SetPlayerRoutingBucket(src, 3)
+            SendChatMessage(src, "hidden")
+        end)"#,
+    );
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        ensure: vec!["rooms".into()],
+        tick_rate: 30,
+        ..Default::default()
+    };
+    let h = am_server::start(cfg, dir.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = join(&opts(&h, "Alice"), &Identity::generate())
+        .await
+        .unwrap();
+    let mut b = join(&opts(&h, "Bob"), &Identity::generate()).await.unwrap();
+    let mut c = join(&opts(&h, "Carol"), &Identity::generate())
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        a.send_state([0.0, 0.0, 10.0], [0.0; 3], 0.0);
+        b.send_state([10.0, 0.0, 10.0], [0.0; 3], 0.0);
+        c.send_state([100.0, 0.0, 10.0], [0.0; 3], 0.0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 300 ms of a tone from Alice's "microphone", heard up to 20 m.
+    let mut mic = Capture::new(48_000, 1);
+    let alice = a.state_sender();
+    let talk = |mic: &mut Capture, range: f32| {
+        let tone: Vec<f32> = (0..14_400)
+            .map(|i| 0.3 * (i as f32 * 2.0 * std::f32::consts::PI * 300.0 / 48_000.0).sin())
+            .collect();
+        let frames = mic.push(&tone, Transmit::On);
+        for f in &frames {
+            alice.send_voice(VoiceTarget::Proximity { range }, f.clone());
+        }
+        frames.len()
+    };
+    let sent = talk(&mut mic, 20.0);
+    assert!(sent >= 14, "{sent}");
+    let (heard, far) = tokio::join!(
+        voice_from(&b, a.player_id, 800),
+        voice_from(&c, a.player_id, 800)
+    );
+    assert!(
+        heard.len() >= sent - 1,
+        "Bob heard {} of {sent}",
+        heard.len()
+    );
+    assert!(far.is_empty(), "Carol is out of range");
+    // What Bob plays is Alice's tone.
+    let mut speaker = Mixer::new();
+    for f in heard {
+        speaker.received(a.player_id, f, 0);
+    }
+    let mut out = Vec::new();
+    while let Some(f) = speaker.mix(0, |_| 1.0) {
+        out.extend_from_slice(&f);
+    }
+    assert!(am_voice::rms(&out) > 0.05, "{}", am_voice::rms(&out));
+
+    // The server caps the range: 20 m asked, 5 m allowed.
+    let console = |line: &str| h.inbound.send(Inbound::Console(line.into())).unwrap();
+    console("set voice_maxRange 5");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    talk(&mut mic, 20.0);
+    assert!(voice_from(&b, a.player_id, 500).await.is_empty(), "capped");
+    console("set voice_maxRange 100");
+
+    // Voice off for the server.
+    console("set voice_enabled false");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    talk(&mut mic, 20.0);
+    assert!(voice_from(&b, a.player_id, 500).await.is_empty(), "off");
+    console("set voice_enabled true");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    talk(&mut mic, 20.0);
+    assert!(
+        !voice_from(&b, a.player_id, 800).await.is_empty(),
+        "on again"
+    );
+
+    // Another routing bucket, though still 10 m away.
+    b.send(&ClientMsg::Command {
+        line: "hide".into(),
+    })
+    .await
+    .unwrap();
+    wait_for(
+        &mut b,
+        |m| matches!(m, ServerMsg::Chat { text, .. } if text == "hidden"),
+    )
+    .await;
+    talk(&mut mic, 20.0);
+    assert!(
+        voice_from(&b, a.player_id, 500).await.is_empty(),
+        "other bucket"
+    );
+}

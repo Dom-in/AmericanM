@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Voice</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; pointer-events: none; }
+  .voice {
+    position: fixed; left: 24px; bottom: 30vh;
+    display: flex; flex-direction: column; gap: 6px; align-items: flex-start;
+    font: 600 14px/1 "Segoe UI", system-ui, sans-serif; color: #f1eee8;
+    text-shadow: 0 1px 2px rgba(0,0,0,.7);
+  }
+  .row { display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 8px;
+         background: rgba(10, 12, 15, .62); border-radius: 6px; }
+  .me { display: none; }
+  .me.on { display: flex; box-shadow: inset 3px 0 0 #e0a53e; }
+  .me svg { width: 16px; height: 16px; fill: #e0a53e; }
+  .talker { font-weight: 500; color: #dcd8cf; }
+  .talker::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #7fc48a; }
+</style>
+</head>
+<body>
+<div class="voice">
+  <div class="row me" id="me">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2z"/></svg>
+    <span id="label">Talking</span>
+  </div>
+  <div id="talkers"></div>
+</div>
+<script>
+  // {type:"americanm:voice", on, me, openMic, talkers:[names]}
+  window.addEventListener("message", (e) => {
+    const d = e.data;
+    if (!d || d.type !== "americanm:voice") return;
+    const me = document.getElementById("me");
+    me.classList.toggle("on", !!(d.on && d.me));
+    document.getElementById("label").textContent = d.openMic ? "Open mic" : "Talking";
+    const list = document.getElementById("talkers");
+    list.replaceChildren(...(d.on ? d.talkers : []).slice(0, 8).map((n) => {
+      const row = document.createElement("div");
+      row.className = "row talker";
+      row.textContent = n;
+      return row;
+    }));
+  });
+</script>
+</body>
+</html>

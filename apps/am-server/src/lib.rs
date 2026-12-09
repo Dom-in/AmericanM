@@ -56,6 +56,12 @@ pub enum Inbound {
         player: PlayerId,
         state: PlayerState,
     },
+    /// 20 ms of the player's voice, for the players it targets.
+    Voice {
+        player: PlayerId,
+        target: am_protocol::VoiceTarget,
+        frame: am_protocol::VoiceFrame,
+    },
     /// The state of an entity the player says it owns.
     EntityState {
         player: PlayerId,

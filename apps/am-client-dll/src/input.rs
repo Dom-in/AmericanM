@@ -99,6 +99,8 @@ pub enum Out {
     Axis(usize, f32),
     /// Taps A while held: this title sprints by tapping.
     Tap(u32),
+    /// Nothing on the pad: AmericanM reads the action itself (push-to-talk).
+    Held,
 }
 
 /// An action: its name (for `keybinds.txt` and scripts), where it applies,
@@ -187,6 +189,8 @@ pub const ACTIONS: &[Action] = &[
     act("dpad_right", PLAYING, Out::Button(RIGHT), &[K_RIGHT]),
     act("pause", PLAYING, Out::Button(MENU), &[K_ESC, b'P']),
     act("map", PLAYING, Out::Button(VIEW), b"M"),
+    // Voice chat: read by the voice thread, not the game.
+    act("push_to_talk", PLAYING | MENUS, Out::Held, b"N"),
     // Menus.
     act("menu_accept", MENUS, Out::Button(A), &[K_ENTER]),
     act("menu_back", MENUS, Out::Button(B), &[K_BACK, K_ESC]),
@@ -361,7 +365,7 @@ pub fn frame(
         match a.out {
             Out::Button(b) => f.add.buttons |= b,
             Out::Tap(b) if tap_on => f.add.buttons |= b,
-            Out::Tap(_) => {}
+            Out::Tap(_) | Out::Held => {}
             Out::Axis(i, v) => {
                 // Two opposite keys cancel out, as on a stick.
                 f.add.axes[i] = (f.add.axes[i] + v).clamp(-1.0, 1.0);
@@ -739,6 +743,29 @@ mod tests {
         for a in ACTIONS {
             assert_eq!(k[a.name], a.keys, "{}", a.name);
         }
+    }
+
+    #[test]
+    fn n_is_push_to_talk_everywhere_and_touches_no_pad_button() {
+        let (k, _) = bindings("");
+        let none = HashSet::new();
+        let n = held_of(b"N");
+        for ctx in [Context::OnFoot, Context::Driving, Context::Menu] {
+            let f = frame(ctx, &k, &none, &n, true);
+            assert_eq!(f.pressed, vec!["push_to_talk"], "{ctx:?}");
+            assert_eq!(f.add, PadState::default());
+        }
+        let (k, _) = bindings("push_to_talk = CapsLock\n");
+        let f = frame(Context::OnFoot, &k, &none, &held_of(&[0x14]), true);
+        assert_eq!(f.pressed, vec!["push_to_talk"]);
+        // A script can turn it off like any control.
+        let off: HashSet<String> = ["push_to_talk".to_owned()].into();
+        let (k, _) = bindings("");
+        assert!(
+            frame(Context::OnFoot, &k, &off, &n, true)
+                .pressed
+                .is_empty()
+        );
     }
 
     #[test]

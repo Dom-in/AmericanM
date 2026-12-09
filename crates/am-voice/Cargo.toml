@@ -1,0 +1,15 @@
+[package]
+name = "am-voice"
+description = "AmericanM: proximity voice chat without devices (codec, jitter buffer, mixing, resampling)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+am-protocol.workspace = true
+# Pure Rust Opus: no C toolchain, CMake or system libraries to build.
+opus-rs = "0.1.42"
+
+[lints]
+workspace = true

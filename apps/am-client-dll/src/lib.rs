@@ -61,6 +61,8 @@ mod remote;
 pub mod scripts;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod voice;
 mod world;
 
 /// larp's file name for its prepared copy of the title
@@ -978,6 +980,11 @@ fn session(
             while let Ok(d) = conn.read_datagram().await {
                 let players = match am_protocol::decode(&d) {
                     Ok(am_protocol::ServerDatagram::States { players, .. }) => players,
+                    #[cfg(windows)]
+                    Ok(am_protocol::ServerDatagram::Voice { from, target, frame }) => {
+                        voice::received(from, target, frame);
+                        continue;
+                    }
                     Ok(am_protocol::ServerDatagram::Entities { entities, .. }) => {
                         if let Ok(mut m) = datagram_mirror.lock() {
                             m.states(&entities);
@@ -989,6 +996,7 @@ fn session(
                 players::seen(players.iter().map(|(id, _)| *id));
                 #[cfg(windows)]
                 {
+                    voice::positions(players.iter().map(|(id, st)| (*id, st.pos)));
                     remote::set(players.iter().filter(|(id, _)| *id != me).map(|(id, st)| {
                         (
                             *id,
@@ -1036,6 +1044,9 @@ fn session(
             }
             _ => log.line("position sync is off: no player layout for this build"),
         }
+        // Voice chat for as long as the connection lasts.
+        #[cfg(windows)]
+        voice::start(s.state_sender(), s.player_id, &paths.root, log.try_clone());
 
         // Client scripts run on their own thread; what they send to the
         // server comes back through `outbox`.
@@ -1156,6 +1167,8 @@ fn session(
                 }
                 ServerMsg::World(w) => world::set(w),
                 ServerMsg::Convars(list) => {
+                    #[cfg(windows)]
+                    voice::convars(&list);
                     let _ = to_scripts.send(ToScripts::Convars(list));
                 }
                 ServerMsg::StateBag { bag, key, value } => {
@@ -1180,6 +1193,8 @@ fn session(
                 }
                 ServerMsg::PlayerLeft { id, reason } => {
                     players::left(id);
+                    #[cfg(windows)]
+                    voice::player_left(id);
                     log.line(&format!("player {id} left: {reason}"));
                     let _ = to_scripts.send(ToScripts::PlayerLeft(id));
                 }
@@ -1395,6 +1410,7 @@ fn script_loop(
             #[cfg(windows)]
             {
                 v.pressed = input::pressed().into_iter().map(str::to_owned).collect();
+                v.voice = voice::view();
             }
             v.players = players::active(Instant::now());
         }
@@ -1492,6 +1508,10 @@ impl Overlay {
             }
             Effect::LoadingShutdown => {
                 loading::shutdown();
+                return;
+            }
+            Effect::Voice(req) => {
+                voice::apply(req.clone());
                 return;
             }
             Effect::Focus { resource, on } => {
@@ -1646,6 +1666,7 @@ fn sync(
             last = None;
             speed = 0.0;
         }
+        voice::set_listener(reading.map(|r| r.pos));
         if let Ok(mut v) = view.lock() {
             v.pos = reading.map(|r| r.pos);
             v.heading = reading.map_or(0.0, |r| r.heading);

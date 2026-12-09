@@ -55,6 +55,10 @@ pub fn start(data_dir: std::path::PathBuf) -> Result<(), String> {
                 return (path == crate::console::PAGE)
                     .then(|| include_bytes!("../ui/console/index.html").to_vec());
             }
+            if res == crate::voice::RESOURCE {
+                return (path == crate::voice::PAGE)
+                    .then(|| include_bytes!("../ui/voice/index.html").to_vec());
+            }
             let f = RESOURCE_FILES.read().ok()?.clone()?;
             f(res, path)
         });

@@ -16,7 +16,7 @@ from server resources.
 
 Details: [research](docs/01-research.md) · [feasibility](docs/02-feasibility.md) ·
 [architecture](docs/03-architecture.md) · [roadmap and risks](docs/04-roadmap-and-risks.md) ·
-[scripting API](docs/scripting-api.md) · [remote console](docs/rcon.md)
+[scripting API](docs/scripting-api.md) · [remote console](docs/rcon.md) · [voice chat](docs/voice.md)
 
 ## Build and test
 

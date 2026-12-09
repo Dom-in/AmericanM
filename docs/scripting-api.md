@@ -34,7 +34,7 @@ One page per function, FiveM-style, is in [natives/](../natives/README.md).
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
 - [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports, JSON and other FiveM names
 - [Server functions](#server-functions): resource KVP, permissions, entities and routing buckets
-- [Client functions](#client-functions): loading screen, controls
+- [Client functions](#client-functions): loading screen, controls, voice chat
 - [Events](#events)
 - [Values](#values)
 - [Not available yet](#not-available-yet)
@@ -478,10 +478,42 @@ The names are the controls scripts use:
 | Flying | `throttle_up` W, `throttle_down` S, `yaw_left` A, `yaw_right` D, `pitch_down` Num8, `pitch_up` Num5, `roll_left` Num4, `roll_right` Num6 |
 | Playing | `enter_vehicle` F, `look_behind` C, `weapon_wheel` Tab, `interact` E, `phone` Up, `dpad_down` Down, `dpad_left` Left, `dpad_right` Right, `pause` Esc or P, `map` M |
 | Menus | `menu_accept` Enter, `menu_back` Backspace or Esc, `menu_up`/`menu_down`/`menu_left`/`menu_right` arrows or WASD, `menu_tab_left` Q, `menu_tab_right` E, `menu_option` Space |
+| Anywhere | `push_to_talk` N (voice chat: read by AmericanM, not the game; works in menus too) |
 
 ```lua
 -- No horn on this server, from the keyboard or a pad.
 SetControlEnabled("horn", false)
+```
+
+### Voice chat
+
+Players near each other hear each other: push-to-talk (`push_to_talk`, N
+by default) sends the microphone; the server relays it to the players in
+range, in the same routing bucket, and each hears it quieter with distance.
+How it works, the settings and the privacy rules are in
+[voice.md](voice.md). FiveM's names work where they mean the same:
+
+| Function | Notes |
+|---|---|
+| `NetworkSetTalkerProximity(metres)` | How far this player is heard (default 15 m; 0 = the server's maximum). Also `MumbleSetTalkerProximity`, `MumbleSetAudioInputDistance` |
+| `NetworkGetTalkerProximity()` | Also `MumbleGetTalkerProximity`, `MumbleGetAudioInputDistance` |
+| `NetworkIsPlayerTalking(player)` | `PlayerId()` while this player transmits; others while their voice arrives. Also `MumbleIsPlayerTalking` |
+| `NetworkSetVoiceActive(bool)` | Voice off or on for this player |
+| `MumbleIsConnected()` | Voice runs (devices open, not turned off). Also `NetworkIsVoiceActive` |
+| `MumbleSetVolumeOverride(player, volume)` | 0-1 instead of the distance's volume; negative gives it back. Also `MumbleSetVolumeOverrideByServerId` |
+
+Server ConVars: `voice_enabled` (`false` turns voice off; set it with
+`setr` so clients stop sending too) and `voice_maxRange` (metres, default
+100: the farthest any player is heard, whatever its script asks).
+
+```lua
+-- Heard less far from inside a vehicle.
+CreateThread(function()
+    while true do
+        NetworkSetTalkerProximity(IsPlayerInVehicle() and 8.0 or 15.0)
+        Wait(500)
+    end
+end)
 ```
 
 ## Events

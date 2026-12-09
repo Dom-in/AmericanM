@@ -75,6 +75,8 @@ pub enum Effect {
         command: String,
         key: String,
     },
+    /// A request to voice chat.
+    Voice(am_client_script::VoiceRequest),
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -386,6 +388,7 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             command,
             key,
         },
+        Output::Voice(req) => Effect::Voice(req),
     })
 }
 

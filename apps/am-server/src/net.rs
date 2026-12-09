@@ -18,6 +18,9 @@ const MSG_BURST: f32 = 60.0;
 const MSG_RATE: f32 = 20.0;
 /// State datagrams beyond this many a second are dropped.
 const STATE_RATE: u32 = 120;
+/// Voice frames beyond this many a second are dropped (one every 20 ms
+/// is 50; a little more for bursts after a stall).
+const VOICE_RATE: u32 = 60;
 
 pub async fn accept_loop(ep: Endpoint, shared: Arc<Shared>, inbound: Sender<Inbound>) {
     while let Some(incoming) = ep.accept().await {
@@ -179,20 +182,33 @@ async fn read_control(mut recv: RecvStream, player: u32, inbound: &Sender<Inboun
 
 async fn read_states(conn: &Connection, player: u32, inbound: &Sender<Inbound>) -> String {
     let mut window = Instant::now();
-    let mut count = 0;
+    let (mut count, mut voice) = (0, 0);
     loop {
         let Ok(d) = conn.read_datagram().await else {
             return "connection lost".into();
         };
         if window.elapsed() >= Duration::from_secs(1) {
             window = Instant::now();
-            count = 0;
+            (count, voice) = (0, 0);
         }
-        count += 1;
-        if count > STATE_RATE {
+        let decoded = am_protocol::decode(&d);
+        // Voice has its own budget so talking never starves position updates.
+        let budget = if matches!(decoded, Ok(ClientDatagram::Voice { .. })) {
+            voice += 1;
+            voice <= VOICE_RATE
+        } else {
+            count += 1;
+            count <= STATE_RATE
+        };
+        if !budget {
             continue;
         }
-        let msg = match am_protocol::decode(&d) {
+        let msg = match decoded {
+            Ok(ClientDatagram::Voice { target, frame }) => Inbound::Voice {
+                player,
+                target,
+                frame,
+            },
             Ok(ClientDatagram::State(state)) => Inbound::State { player, state },
             Ok(ClientDatagram::Entity(id, state)) => Inbound::EntityState { player, id, state },
             Err(_) => continue,

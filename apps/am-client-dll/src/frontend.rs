@@ -593,6 +593,7 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
     let mut console_page = false;
     let mut f8_held = false;
     let mut focus: Option<Option<String>> = None;
+    let (mut voice_page, mut voice_last) = (false, String::new());
     let mut last_menu = Instant::now();
     loop {
         let t = Instant::now();
@@ -683,6 +684,7 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
         {
             q.extend(lines);
         }
+        crate::voice::ui_step(&mut voice_page, &mut voice_last);
         if focus.as_ref() != Some(&want) {
             crate::input::set_page_has_keys(want.is_some());
             crate::ui::send(C::Focus {
