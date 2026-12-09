@@ -170,6 +170,29 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
             }
         });
     }
+    if let Some(master) = cfg.master.as_deref().map(am_net::master::with_port) {
+        let port = addr.port();
+        runtime.spawn(async move {
+            let mut listed = false;
+            loop {
+                let wait = match am_net::master::heartbeat(&master, port).await {
+                    Ok(next) => {
+                        if !listed {
+                            tracing::info!("announced to the master list {master}");
+                            listed = true;
+                        }
+                        next
+                    }
+                    Err(e) => {
+                        tracing::warn!("master list {master}: {e}");
+                        listed = false;
+                        am_net::master::INTERVAL
+                    }
+                };
+                tokio::time::sleep(wait).await;
+            }
+        });
+    }
     let rcon_addr = match cfg.rcon.enabled() {
         Some(pw) => Some(rcon::start(
             &runtime,

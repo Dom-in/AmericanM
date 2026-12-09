@@ -108,6 +108,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "am-master"
+version = "0.1.0"
+dependencies = [
+ "am-client-core",
+ "am-net",
+ "anyhow",
+ "clap",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "am-memscan"
 version = "0.1.0"
 dependencies = [

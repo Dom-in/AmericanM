@@ -158,6 +158,9 @@ pub struct Config {
     /// `system`, put into the game's own language setting (see
     /// [`language`]). Unset: the game's setting is left as it is.
     pub language: Option<String>,
+    /// Master list the menu and `americanm servers public` read public
+    /// servers from (`host` or `host:port`); none: no public list.
+    pub master: Option<String>,
 }
 
 impl Config {
