@@ -92,6 +92,10 @@ struct State {
     /// they are seen drawn (moving one every frame from the start keeps it
     /// from ever being drawn).
     placed: HashMap<u32, [f32; 3]>,
+    /// When each character was last ordered to walk on (see `walk_on`).
+    ordered: HashMap<u32, (std::time::Instant, [f32; 3], f32)>,
+    /// The car each character sits in.
+    seated: HashMap<u32, crate::vehicles::Car>,
     /// The walk speed each character was last shown at.
     speeds: HashMap<u32, f32>,
     /// Each player's recent states, played back (`interp`), and the
@@ -128,6 +132,8 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         wanted: HashMap::new(),
         peds: HashMap::new(),
         placed: HashMap::new(),
+        seated: HashMap::new(),
+        ordered: HashMap::new(),
         speeds: HashMap::new(),
         tracks: HashMap::new(),
         clock: std::time::Instant::now(),
@@ -282,7 +288,7 @@ struct Params([u8; 0x200]);
 
 /// # Safety
 /// On the game's main thread, with the world running.
-unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
+pub unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
     let mut p = Params([0; 0x200]);
     let at = p.0.as_mut_ptr() as usize;
     let m = matrix(t);
@@ -350,17 +356,8 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         if s.wanted.is_empty() && s.peds.is_empty() {
             return;
         }
-        if s.model.is_none() {
-            let local = read::<usize>(image + crate::boot::LOCAL_PLAYER).unwrap_or(0);
-            if local == 0 {
-                return;
-            }
-            let found = remote_model(image, local, &mut s.notes);
-            // AMERICANM_PED_MODEL=<hex>: the model for other players (testing).
-            let over = std::env::var("AMERICANM_PED_MODEL")
-                .ok()
-                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-            s.model = Some(over.unwrap_or(found));
+        if !find_model(s, image) {
+            return;
         }
         let model = s.model.unwrap_or(NO_MODEL);
         if model == NO_MODEL {
@@ -380,7 +377,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         let age = now.duration_since(s.received).as_secs_f32();
         let due_status = s
             .last_status
-            .is_none_or(|l| now.duration_since(l) >= std::time::Duration::from_secs(5));
+            .is_none_or(|l| now.duration_since(l) >= std::time::Duration::from_secs(30));
         if due_status {
             s.last_status = Some(now);
         }
@@ -416,13 +413,88 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         continue;
                     };
                     let shown = s.placed.get(&id).copied().unwrap_or(t.pos);
-                    // A player driving a car we show is in it: their character
-                    // is kept out of sight (it cannot sit in it yet).
-                    let to = if crate::vehicles::in_shown_car(pose.pos) {
-                        [pose.pos[0], pose.pos[1], pose.pos[2] - 30.0]
-                    } else {
-                        pose.pos
-                    };
+                    // A player driving a car we show sits in it: the game
+                    // moves the character with the car.
+                    // Wider once in, so a lagging car does not throw them out.
+                    let reach = if s.seated.contains_key(&id) { 8.0 } else { 3.0 };
+                    let car = crate::vehicles::driven_by(id, pose.pos, reach);
+                    if car != s.seated.get(&id).copied() {
+                        // SAFETY: a character we made and a live car we show,
+                        // on the main thread.
+                        match car {
+                            Some((c, _)) => unsafe { crate::vehicles::seat(ped, c) },
+                            None => unsafe { crate::vehicles::unseat(ped) },
+                        }
+                        s.notes.push(match car {
+                            Some((c, _)) => format!("player {id} sits in car {c:#x}"),
+                            None => format!("player {id} is out of the car"),
+                        });
+                        match car {
+                            Some(c) => s.seated.insert(id, c),
+                            None => s.seated.remove(&id),
+                        };
+                        s.placed.remove(&id);
+                    }
+                    if car.is_some() {
+                        continue;
+                    }
+                    let to = pose.pos;
+                    if walk_on() {
+                        let speed = if age > STALE {
+                            0.0
+                        } else {
+                            t.vel[0].hypot(t.vel[1])
+                        };
+                        let real = crate::player::read_at(
+                            &am_memscan::SelfProcess,
+                            ped,
+                            &crate::player::B99F876B,
+                        );
+                        let gap =
+                            real.map_or(f32::MAX, |r| (r.pos[0] - to[0]).hypot(r.pos[1] - to[1]));
+                        if gap > LOST {
+                            teleport(ped, to);
+                            // SAFETY: a character we made, on the main thread.
+                            unsafe { face(ped, pose.heading) };
+                        }
+                        // A little ahead, so it keeps going between orders;
+                        // a gait faster when behind.
+                        // Behind: aim past the state by the gap, so the walk
+                        // itself catches up (the game's physics owns the
+                        // position: writing it does not stick).
+                        let behind = real.map_or([0.0; 2], |r| {
+                            [(to[0] - r.pos[0]) * CATCH_UP, (to[1] - r.pos[1]) * CATCH_UP]
+                        });
+                        let aim = [
+                            to[0] + t.vel[0] * AHEAD + behind[0],
+                            to[1] + t.vel[1] * AHEAD + behind[1],
+                            to[2],
+                        ];
+                        let ratio =
+                            (move_ratio(speed) + if gap > 0.8 { 1.0 } else { 0.0 }).min(3.0);
+                        // A new order restarts the walk: only when the point
+                        // or the gait changed enough, or the old one ran out.
+                        let due = match s.ordered.get(&id) {
+                            None => true,
+                            Some((at, last, r)) => {
+                                let moved = (aim[0] - last[0]).hypot(aim[1] - last[1]);
+                                now.duration_since(*at) >= ORDER_EVERY
+                                    && (moved > 1.0 || *r != ratio)
+                                    || now.duration_since(*at) >= ORDER_STALE
+                            }
+                        };
+                        if due && (speed > 0.3 || gap > 0.5) {
+                            s.ordered.insert(id, (now, aim, ratio));
+                            // SAFETY: a character we made, on the main thread.
+                            unsafe { crate::npc::go_to(image, ped, aim, ratio) };
+                        }
+                        if due_status {
+                            s.notes.push(format!(
+                                "player {id} walked by the game, {gap:.2} m from its state, at {speed:.1} m/s"
+                            ));
+                        }
+                        continue;
+                    }
                     if (0..3).any(|i| (to[i] - shown[i]).abs() > 0.002) {
                         teleport(ped, to);
                         s.placed.insert(id, to);
@@ -527,12 +599,66 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             s.speeds.remove(&id);
             s.tracks.remove(&id);
             s.tries.remove(&id);
+            let seated = s.seated.remove(&id).is_some();
             if let Some(ped) = s.peds.remove(&id) {
+                if seated {
+                    // SAFETY: a character we made, on the main thread.
+                    unsafe { crate::vehicles::unseat(ped) };
+                }
                 teleport(ped, [0.0, 0.0, -500.0]);
                 s.notes.push(format!("player {id} left: character hidden"));
             }
         }
     });
+}
+
+/// Finds the model other players' characters are made with, once; false
+/// while the local player isn't there to go by.
+fn find_model(s: &mut State, image: usize) -> bool {
+    if s.model.is_none() {
+        let local = read::<usize>(image + crate::boot::LOCAL_PLAYER).unwrap_or(0);
+        if local == 0 {
+            return false;
+        }
+        let found = remote_model(image, local, &mut s.notes);
+        // AMERICANM_PED_MODEL=<hex>: the model for other players (testing).
+        let over = std::env::var("AMERICANM_PED_MODEL")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        s.model = Some(over.unwrap_or(found));
+    }
+    true
+}
+
+/// Other players' characters are walked by the game toward their states
+/// (its own steps, turns and slopes) rather than placed each frame
+/// (`AMERICANM_PED_FOLLOW=place`: placed).
+fn walk_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("AMERICANM_PED_FOLLOW").map_or(true, |v| v != "place")
+    });
+    *ON
+}
+
+/// How often a walked character gets a new point, how far ahead of its
+/// state (s of its velocity), and how far behind it may fall before it is
+/// put there.
+const ORDER_EVERY: std::time::Duration = std::time::Duration::from_millis(400);
+const ORDER_STALE: std::time::Duration = std::time::Duration::from_millis(1500);
+const AHEAD: f32 = 1.0;
+const LOST: f32 = 3.0;
+/// How far past the state a character behind it aims, per metre behind.
+const CATCH_UP: f32 = 1.0;
+
+/// The game's move ratio for a speed (m/s): 1 walks, 2 runs, 3 sprints.
+fn move_ratio(speed: f32) -> f32 {
+    if speed < 2.2 {
+        1.0
+    } else if speed < 5.0 {
+        2.0
+    } else {
+        3.0
+    }
 }
 
 /// The first stand-in player's id (counting down; no server gives these out).
@@ -576,6 +702,22 @@ fn stand_ins(s: &mut State, image: usize) {
     let now = std::time::Instant::now();
     match settings.stand_ins {
         StandIns::Off => {}
+        StandIns::Npc => {
+            find_model(s, image);
+            let Some(model) = s.model.filter(|m| *m != NO_MODEL) else {
+                return;
+            };
+            // SAFETY: on the main thread with the world running (the
+            // caller's promise).
+            if let Some(t) = unsafe { crate::npc::step(image, model, &r) } {
+                s.wanted.insert(TEST_ID, t);
+                s.received = now;
+            }
+            if let (Some(&copy), Some(npc)) = (s.peds.get(&TEST_ID), crate::npc::ped()) {
+                crate::npc::compare(copy, npc);
+            }
+            s.notes.extend(crate::npc::take_notes());
+        }
         StandIns::Around => {
             // 3 m north, east, south and west, where the player was when they
             // were made (they stay there).

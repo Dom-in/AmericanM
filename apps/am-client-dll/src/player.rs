@@ -60,6 +60,11 @@ pub fn read(mem: &dyn Memory, image_base: usize, l: &Layout) -> Option<Reading> 
     if record == 0 {
         return None;
     }
+    read_at(mem, record, l)
+}
+
+/// Where a character record is (any character, not only the player's).
+pub fn read_at(mem: &dyn Memory, record: usize, l: &Layout) -> Option<Reading> {
     let mut b = [0u8; 64];
     if !mem.read(record + l.matrix, &mut b) {
         return None;

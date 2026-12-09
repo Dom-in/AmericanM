@@ -166,6 +166,16 @@ pub fn follow(want: [f32; 3], here: [f32; 3], vel: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| vel[i] + (want[i] - here[i]) * GAIN)
 }
 
+/// Whether a car that sleeps may go on sleeping: it stands, and is where
+/// and how it should be (to within 10 cm and about 3 degrees).
+pub fn resting(gap: f32, vel: [f32; 3], here: &Rows, want: &Rows) -> bool {
+    let turned = here.iter().zip(want).any(|(a, b)| {
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        dot < 0.9985
+    });
+    gap < 0.1 && dist(vel, [0.0; 3]) < 0.1 && !turned
+}
+
 pub const GAIN: f32 = 4.0;
 /// A remote car farther than this (m) from where it should be is moved
 /// there at once.
@@ -316,6 +326,17 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3)
+    }
+
+    #[test]
+    fn a_parked_car_rests_and_a_moved_or_turned_one_does_not() {
+        let r = rows([0.0, 0.0, 30.0]);
+        let still = [0.0; 3];
+        assert!(resting(0.05, still, &r, &r));
+        assert!(resting(0.05, still, &r, &rows([0.0, 0.0, 32.0])));
+        assert!(!resting(0.05, still, &r, &rows([0.0, 0.0, 35.0])));
+        assert!(!resting(0.3, still, &r, &r));
+        assert!(!resting(0.05, [1.0, 0.0, 0.0], &r, &r));
     }
 
     #[test]

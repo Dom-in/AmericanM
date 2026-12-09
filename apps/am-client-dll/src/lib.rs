@@ -63,6 +63,8 @@ mod minimap;
 #[cfg(windows)]
 mod natives;
 #[cfg(windows)]
+mod npc;
+#[cfg(windows)]
 mod pausemouse;
 pub mod player;
 mod players;
