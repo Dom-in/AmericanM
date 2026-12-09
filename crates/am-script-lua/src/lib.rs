@@ -2,9 +2,10 @@
 //!
 //! Each resource gets its own Lua state (isolation: one resource cannot
 //! read another's globals) holding only the safe parts of the standard
-//! library: no `io`, `os`, `package`/`require`, `debug`, `load`, `dofile`
-//! or `loadfile`, so a script cannot touch files, start programs, load
-//! native code or bytecode. Memory is capped per state and every call in
+//! library: no `io`, `package`/`require`, `debug`, `load`, `dofile` or
+//! `loadfile`, and of `os` only the time functions, so a script cannot
+//! touch files (other than through the resource file functions), start
+//! programs, load native code or bytecode. Memory is capped per state and every call in
 //! has an instruction-count time budget.
 //!
 //! Scripts do not call into the server. API functions read a [`World`]
@@ -24,6 +25,7 @@ pub mod compat;
 pub mod exports;
 mod http;
 pub mod kvp;
+mod ostime;
 pub mod sched;
 pub mod store;
 
@@ -35,6 +37,8 @@ use mlua::{
 
 pub const MEMORY_LIMIT: usize = 64 << 20;
 pub const CALL_BUDGET: Duration = Duration::from_millis(250);
+/// What `GetGameName` answers: the game AmericanM runs.
+pub const GAME_NAME: &str = "gta6";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -130,6 +134,9 @@ struct Shared {
     /// The `playerConnecting` call in progress: the player and the kick
     /// reason set so far.
     connecting: Mutex<Option<(PlayerId, Option<String>)>>,
+    /// During an event `CancelEvent` can cancel (`onResourceStarting`):
+    /// whether a handler did.
+    cancel: Mutex<Option<bool>>,
 }
 
 pub struct LuaResource {
@@ -170,6 +177,7 @@ impl LuaResource {
             net_events: Mutex::new(HashSet::new()),
             deadline: Mutex::new(Instant::now() + CALL_BUDGET),
             connecting: Mutex::new(None),
+            cancel: Mutex::new(None),
         });
         {
             let s = shared.clone();
@@ -200,6 +208,7 @@ impl LuaResource {
         r.install_api()?;
         compat::install(&r.lua, true)?;
         http::install(&r.lua)?;
+        ostime::install(&r.lua)?;
         Ok(r)
     }
 
@@ -217,6 +226,8 @@ impl LuaResource {
             "GetCurrentResourceName",
             lua.create_function(move |_, ()| Ok(res_name.clone()))?,
         )?;
+        // AmericanM runs one game; scripts written for several can tell.
+        g.set("GetGameName", lua.create_function(|_, ()| Ok(GAME_NAME))?)?;
 
         let s = self.shared.clone();
         g.set(
@@ -354,14 +365,19 @@ impl LuaResource {
             })?,
         )?;
 
-        // Only in `playerConnecting`: refuse the joining player.
+        // In `playerConnecting`: refuse the joining player. In
+        // `onResourceStarting`: keep the resource from starting.
         let s = self.shared.clone();
         g.set(
             "CancelEvent",
             lua.create_function(move |_, ()| {
+                if let Some(c) = s.cancel.lock().unwrap().as_mut() {
+                    *c = true;
+                    return Ok(());
+                }
                 let Some((player, reason)) = s.connecting.lock().unwrap().clone() else {
                     return Err(mlua::Error::runtime(
-                        "CancelEvent: only playerConnecting can be cancelled here",
+                        "CancelEvent: only playerConnecting and onResourceStarting can be cancelled",
                     ));
                 };
                 s.push(Action::Connecting {
@@ -583,6 +599,19 @@ impl LuaResource {
             *self.shared.connecting.lock().unwrap() = None;
         }
         (self.take_actions(), errors)
+    }
+
+    /// [`dispatch`](Self::dispatch) for an event `CancelEvent` may cancel
+    /// (`onResourceStarting`); the last value says whether a handler did.
+    pub fn dispatch_cancellable(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> (Vec<Action>, Vec<Error>, bool) {
+        *self.shared.cancel.lock().unwrap() = Some(false);
+        let (actions, errors) = self.dispatch(name, None, args);
+        let cancelled = self.shared.cancel.lock().unwrap().take() == Some(true);
+        (actions, errors, cancelled)
     }
 
     /// `setKickReason` and `deferrals` for a `playerConnecting` call about
@@ -893,12 +922,89 @@ pub trait ResourceHost: Send + Sync {
     fn read_file(&self, _name: &str, _path: &str) -> Option<Vec<u8>> {
         None
     }
+    /// The folder of a resource (`GetResourcePath`).
+    fn path(&self, _name: &str) -> Option<String> {
+        None
+    }
+    /// Writes a file of a resource (`SaveResourceFile`); the reason when
+    /// it cannot.
+    fn write_file(
+        &self,
+        _name: &str,
+        _path: &str,
+        _data: &[u8],
+    ) -> std::result::Result<(), String> {
+        Err("resource files cannot be written here".into())
+    }
+}
+
+/// Who may do what (FiveM's ACE checks), backed by the server's
+/// permissions.
+pub trait PermissionHost: Send + Sync {
+    /// Whether `principal` (`key:...` for a player, `resource.<name>` for
+    /// a resource) holds `permission`.
+    fn allowed(&self, principal: &str, permission: &str) -> bool;
 }
 
 impl LuaResource {
     /// The resource functions, backed by `host` (see [`install_resource_api`]).
     pub fn install_resources(&self, host: Arc<dyn ResourceHost>) -> Result<()> {
-        Ok(install_resource_api(&self.lua, host)?)
+        install_resource_api(&self.lua, host.clone())?;
+        let g = self.lua.globals();
+        let h = host.clone();
+        g.set(
+            "GetResourcePath",
+            self.lua
+                .create_function(move |_, name: String| Ok(h.path(&name)))?,
+        )?;
+        // Only into the calling resource's own folder. False, and the
+        // reason in the log, when the file cannot be written.
+        let (h, s) = (host, self.shared.clone());
+        g.set(
+            "SaveResourceFile",
+            self.lua.create_function(
+                move |_, (name, path, data, len): (String, String, mlua::String, Option<i64>)| {
+                    let data = data.as_bytes();
+                    let n = match len {
+                        Some(n) if n >= 0 => (n as usize).min(data.len()),
+                        _ => data.len(),
+                    };
+                    let r = if name == s.resource {
+                        h.write_file(&name, &path, &data[..n])
+                    } else {
+                        Err(format!("only {}'s own files can be written", s.resource))
+                    };
+                    if let Err(e) = &r {
+                        s.push(Action::Log {
+                            resource: s.resource.clone(),
+                            text: format!("SaveResourceFile({name:?}, {path:?}): {e}"),
+                        });
+                    }
+                    Ok(r.is_ok())
+                },
+            )?,
+        )?;
+        Ok(())
+    }
+
+    /// `IsPlayerAceAllowed` and `IsAceAllowed`, backed by `host`.
+    pub fn install_permissions(&self, host: Arc<dyn PermissionHost>) -> Result<()> {
+        let g = self.lua.globals();
+        let (h, s) = (host.clone(), self.shared.clone());
+        g.set(
+            "IsPlayerAceAllowed",
+            self.lua
+                .create_function(move |_, (id, perm): (PlayerId, String)| {
+                    Ok(s.player(id).is_some_and(|p| h.allowed(&p.principal, &perm)))
+                })?,
+        )?;
+        let principal = format!("resource.{}", self.shared.resource);
+        g.set(
+            "IsAceAllowed",
+            self.lua
+                .create_function(move |_, perm: String| Ok(host.allowed(&principal, &perm)))?,
+        )?;
+        Ok(())
     }
 
     /// `exports`, shared with the other server resources.
@@ -1509,6 +1615,143 @@ mod tests {
                 "2\t4,5,6\tnil\t0"
             ]
         );
+    }
+
+    /// Remembers what `SaveResourceFile` wrote.
+    #[derive(Default)]
+    struct Files(Mutex<Vec<(String, String, Vec<u8>)>>);
+    impl ResourceHost for Files {
+        fn names(&self) -> Vec<String> {
+            vec!["notes".into()]
+        }
+        fn started(&self, _: &str) -> Option<bool> {
+            Some(true)
+        }
+        fn metadata(&self, _: &str, _: &str) -> Vec<String> {
+            vec![]
+        }
+        fn path(&self, name: &str) -> Option<String> {
+            (name == "notes").then(|| "/srv/resources/notes".into())
+        }
+        fn write_file(
+            &self,
+            name: &str,
+            path: &str,
+            data: &[u8],
+        ) -> std::result::Result<(), String> {
+            if path.contains("..") {
+                return Err("bad path".into());
+            }
+            self.0
+                .lock()
+                .unwrap()
+                .push((name.into(), path.into(), data.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn log_lines(actions: &[Action]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Log { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resources_save_only_their_own_files() {
+        let files = Arc::new(Files::default());
+        let r = LuaResource::new("notes").unwrap();
+        r.install_resources(files.clone()).unwrap();
+        let actions = r
+            .exec(
+                "s.lua",
+                r#"print(GetResourcePath("notes"), GetResourcePath("gone"))
+                print(SaveResourceFile("notes", "data/a.json", "hello world", 5),
+                      SaveResourceFile("notes", "b.txt", "all", -1),
+                      SaveResourceFile("other", "x.txt", "no"),
+                      SaveResourceFile("notes", "../x.txt", "no"))"#,
+            )
+            .unwrap();
+        let lines = log_lines(&actions);
+        assert_eq!(lines[0], "/srv/resources/notes\tnil");
+        assert!(lines[1].contains("only notes's own files"), "{lines:?}");
+        assert!(lines[2].contains("bad path"), "{lines:?}");
+        assert_eq!(lines[3], "true\ttrue\tfalse\tfalse");
+        assert_eq!(
+            *files.0.lock().unwrap(),
+            [
+                ("notes".into(), "data/a.json".into(), b"hello".to_vec()),
+                ("notes".into(), "b.txt".into(), b"all".to_vec()),
+            ]
+        );
+    }
+
+    struct Aces;
+    impl PermissionHost for Aces {
+        fn allowed(&self, principal: &str, permission: &str) -> bool {
+            matches!(
+                (principal, permission),
+                ("key:ab", "command.kick") | ("resource.admin", "command")
+            )
+        }
+    }
+
+    #[test]
+    fn ace_checks_ask_the_server() {
+        let r = LuaResource::new("admin").unwrap();
+        r.install_permissions(Arc::new(Aces)).unwrap();
+        r.set_world(Arc::new(World {
+            players: vec![PlayerView {
+                id: 3,
+                principal: "key:ab".into(),
+                ..Default::default()
+            }],
+            connecting: vec![],
+        }));
+        let actions = r
+            .exec(
+                "s.lua",
+                r#"print(IsPlayerAceAllowed(3, "command.kick"), IsPlayerAceAllowed("3", "command.kick"),
+                         IsPlayerAceAllowed(3, "command.ban"), IsPlayerAceAllowed(9, "command.kick"),
+                         IsAceAllowed("command"), IsAceAllowed("command.kick"), GetGameName())"#,
+            )
+            .unwrap();
+        assert_eq!(
+            log_lines(&actions),
+            ["true\ttrue\tfalse\tfalse\ttrue\tfalse\tgta6"]
+        );
+    }
+
+    #[test]
+    fn resource_starting_can_be_cancelled() {
+        let r = LuaResource::new("guard").unwrap();
+        r.exec(
+            "s.lua",
+            r#"AddEventHandler("onResourceStarting", function(name)
+                   if name == "cheats" then CancelEvent() end
+               end)"#,
+        )
+        .unwrap();
+        let start =
+            |name: &str| r.dispatch_cancellable("onResourceStarting", &[Value::Str(name.into())]);
+        let (_, errors, cancelled) = start("cheats");
+        assert!(errors.is_empty() && cancelled);
+        let (_, errors, cancelled) = start("chat");
+        assert!(errors.is_empty() && !cancelled);
+        // Outside it, CancelEvent is an error again.
+        let e = r.exec("t.lua", "CancelEvent()").unwrap_err().to_string();
+        assert!(e.contains("only playerConnecting"), "{e}");
+        // And the sandbox's `os` has the clock only.
+        let actions = r
+            .exec(
+                "u.lua",
+                "print(type(os.time()), type(os.date('*t')), os.execute, os.remove, io)",
+            )
+            .unwrap();
+        assert_eq!(log_lines(&actions), ["number\ttable\tnil\tnil\tnil"]);
     }
 
     #[test]

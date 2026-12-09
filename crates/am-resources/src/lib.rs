@@ -157,6 +157,8 @@ fn safe_rel(p: &str) -> bool {
 
 /// The largest file [`Resource::read_file`] reads.
 pub const READ_FILE_MAX: u64 = 16 << 20;
+/// The largest file [`Resource::write_file`] writes.
+pub const WRITE_FILE_MAX: u64 = 16 << 20;
 
 impl Resource {
     /// A file of the resource (FiveM's `LoadResourceFile`): a relative path
@@ -176,6 +178,58 @@ impl Resource {
             return None;
         }
         std::fs::read(path).ok()
+    }
+
+    /// Writes a file of the resource (FiveM's `SaveResourceFile`): a
+    /// relative path that stays inside its folder, links included, at most
+    /// [`WRITE_FILE_MAX`] bytes. Missing folders on the way are made. The
+    /// manifest cannot be written. The file is replaced whole (written
+    /// beside it, then renamed), so a crash leaves the old or the new one.
+    pub fn write_file(&self, rel: &str, data: &[u8]) -> std::result::Result<(), String> {
+        if !safe_rel(rel) {
+            return Err("the path must be relative and stay inside the resource".into());
+        }
+        if data.len() as u64 > WRITE_FILE_MAX {
+            return Err(format!("larger than {} MiB", WRITE_FILE_MAX >> 20));
+        }
+        let path = self.dir.join(rel);
+        let root = self.dir.canonicalize().map_err(|e| e.to_string())?;
+        if rel.eq_ignore_ascii_case(MANIFEST)
+            || path.canonicalize().is_ok_and(|p| p == root.join(MANIFEST))
+        {
+            return Err(format!("{MANIFEST} cannot be written"));
+        }
+        let outside = || "the path leaves the resource's folder".to_string();
+        // The deepest folder that exists must be inside (a link may point
+        // out); the ones after it are made there.
+        let parent = path.parent().ok_or_else(outside)?;
+        let existing = parent
+            .ancestors()
+            .find(|a| a.exists())
+            .ok_or_else(outside)?;
+        if !existing.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
+            return Err(outside());
+        }
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+        if !parent.starts_with(&root) {
+            return Err(outside());
+        }
+        let name = path.file_name().ok_or_else(outside)?;
+        let target = parent.join(name);
+        // A link there is replaced by the file, never written through.
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+            return Err("that is a folder".into());
+        }
+        let mut tmp_name = name.to_os_string();
+        tmp_name.push(".saving");
+        let tmp = parent.join(tmp_name);
+        std::fs::write(&tmp, data)
+            .and_then(|()| std::fs::rename(&tmp, &target))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
@@ -465,6 +519,48 @@ scripts=[\"s.lua\"]
         ] {
             assert_eq!(r.read_file(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn write_file_stays_inside_the_resource() {
+        let t = tempfile::tempdir().unwrap();
+        res(
+            t.path(),
+            "data",
+            "[server]
+scripts=[\"s.lua\"]
+",
+            &["s.lua"],
+        );
+        let (all, errs) = scan(t.path());
+        assert!(errs.is_empty(), "{errs:?}");
+        let r = &all["data"];
+        r.write_file("saves/one/a.json", b"{}").unwrap();
+        assert_eq!(r.read_file("saves/one/a.json").as_deref(), Some(&b"{}"[..]));
+        r.write_file("saves/one/a.json", b"[1]").unwrap();
+        assert_eq!(
+            r.read_file("saves/one/a.json").as_deref(),
+            Some(&b"[1]"[..])
+        );
+        for bad in [
+            "../escape.txt",
+            "/abs.txt",
+            "",
+            "saves/../../escape.txt",
+            "resource.toml",
+            "saves",
+        ] {
+            assert!(r.write_file(bad, b"x").is_err(), "{bad}");
+        }
+        assert!(!t.path().join("escape.txt").exists());
+        let big = vec![0u8; WRITE_FILE_MAX as usize + 1];
+        assert!(r.write_file("big.bin", &big).is_err());
+        // No temporary file is left behind.
+        let left: Vec<_> = std::fs::read_dir(r.dir.join("saves/one"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["a.json"]);
     }
 
     #[test]
