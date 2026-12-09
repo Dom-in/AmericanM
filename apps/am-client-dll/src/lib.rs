@@ -1233,9 +1233,29 @@ fn script_loop(
     // Client `TriggerEvent`s, run a tick later (a handler triggering its own
     // event cannot loop within one tick).
     let mut local_events: Vec<(String, Vec<am_protocol::Value>)> = Vec::new();
+    #[cfg(windows)]
+    let mut respawns = boot::game_respawns();
     loop {
         let now = Instant::now();
         let mut fx = Vec::new();
+        // The game respawned the player (after a death): client resources
+        // hear it as `americanm:gameRespawned` with where the game put them.
+        #[cfg(windows)]
+        if boot::game_respawns() != respawns {
+            respawns = boot::game_respawns();
+            let pos = view.lock().ok().and_then(|v| v.pos);
+            let args = pos.map_or_else(Vec::new, |[x, y, z]| {
+                use am_protocol::Value;
+                vec![Value::Map(
+                    [("x", x), ("y", y), ("z", z)]
+                        .into_iter()
+                        .map(|(k, v)| (Value::Str(k.into()), Value::Float(f64::from(v))))
+                        .collect(),
+                )]
+            });
+            log.line(&format!("the game respawned the player at {pos:?}"));
+            local_events.push(("americanm:gameRespawned".into(), args));
+        }
         for (name, args) in std::mem::take(&mut local_events) {
             fx.extend(host.local_event(&name, &args));
         }

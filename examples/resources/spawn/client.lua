@@ -53,3 +53,9 @@ RegisterNetEvent("spawn:at", function(x, y, z)
 end)
 
 TriggerServerEvent("spawn:request")
+
+-- After a death the game respawns the player at a place of its own:
+-- back to one of the server's spawn points instead.
+AddEventHandler("americanm:gameRespawned", function()
+    TriggerServerEvent("spawn:request")
+end)
