@@ -91,6 +91,9 @@ const MAX_APPLIES: usize = 4;
 static CHOSEN: AtomicU32 = AtomicU32::new(0);
 /// The game's own values were logged once.
 static REPORTED: AtomicBool = AtomicBool::new(false);
+/// Change the language as soon as the profile is loaded instead of once
+/// the world is in (`AMERICANM_LANGUAGE_AT=boot`).
+static AT_BOOT: AtomicBool = AtomicBool::new(false);
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn note(s: String) {
@@ -108,6 +111,10 @@ pub fn take_notes() -> Vec<String> {
 
 /// Reads `AMERICANM_LANGUAGE` once, at install.
 pub fn init() {
+    AT_BOOT.store(
+        std::env::var("AMERICANM_LANGUAGE_AT").is_ok_and(|v| v == "boot"),
+        Ordering::Relaxed,
+    );
     let Ok(v) = std::env::var(am_shared::language::ENV) else {
         return;
     };
@@ -126,7 +133,15 @@ pub fn init() {
 ///
 /// # Safety
 /// `image` is build b99f876b's image; main thread.
-pub unsafe fn tick(image: usize, session_state: u32) {
+pub unsafe fn tick(image: usize, session_state: u32, world_ready: bool) {
+    // Changing the language reloads the game's text. Done while the
+    // world session was still starting (state 0, before the world was
+    // in) the game stopped there for good; once the world is in it is
+    // the same situation as a change in the game's settings menu.
+    // `AMERICANM_LANGUAGE_AT=boot` keeps the early change (for testing).
+    if !world_ready && !AT_BOOT.load(Ordering::Relaxed) {
+        return;
+    }
     // The profile's settings are loaded in session state 6; before that a
     // value of ours would be overwritten by the load.
     if !matches!(session_state, 0 | 13) || APPLIED.load(Ordering::Relaxed) >= MAX_APPLIES {

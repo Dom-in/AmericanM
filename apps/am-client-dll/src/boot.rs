@@ -197,7 +197,7 @@ fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
     let session = read_u32(SESSION_STATE);
     // SAFETY: this build, on the main thread.
-    unsafe { crate::language::tick(IMAGE.load(Ordering::Acquire), session) };
+    unsafe { crate::language::tick(IMAGE.load(Ordering::Acquire), session, settled()) };
     if session == 3 {
         WAITING.store(true, Ordering::Relaxed);
     }
