@@ -375,6 +375,28 @@ fn native_experiment(base: usize, build: &str, spec: &str, log: &mut Log) {
             std::thread::sleep(Duration::from_millis(ms));
             continue;
         }
+        // RVA 1: move the player to (x, y, z) (floats).
+        if rva == 1 {
+            let p = natives::slots(&args, pos);
+            let f = |i: usize| p.get(i).map_or(0.0, |v| f32::from_bits(*v as u32));
+            boot::request_teleport([f(0), f(1), f(2)]);
+            log.line(&format!(
+                "experiment: teleport to ({}, {}, {})",
+                f(0),
+                f(1),
+                f(2)
+            ));
+            continue;
+        }
+        // RVA 2: (buffer, word, value) sets a word of one of our buffers,
+        // for natives that read a struct behind a pointer argument.
+        if rva == 2 {
+            let p = natives::slots(&args, pos);
+            if let [b, w, v, ..] = p[..] {
+                natives::set_buf_word(b as usize, w as usize, v);
+            }
+            continue;
+        }
         let slots = natives::slots(&args, pos);
         match natives::call(rva, &slots) {
             Some(r) => log.line(&format!(
