@@ -297,6 +297,14 @@ impl Own {
         self.cars.retain(|(_, r, _)| *r != Reg::Known(id));
     }
 
+    /// The local record and handle of a registered car.
+    pub fn key_of(&self, id: EntityId) -> Option<(usize, u32)> {
+        self.cars
+            .iter()
+            .find(|(_, r, _)| *r == Reg::Known(id))
+            .map(|(k, _, _)| *k)
+    }
+
     /// The local record of a registered car.
     pub fn record_of(&self, id: EntityId) -> Option<usize> {
         self.cars

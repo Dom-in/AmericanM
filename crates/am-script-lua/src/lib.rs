@@ -946,6 +946,11 @@ pub trait EntityHost: Send + Sync {
     fn set_culling_radius(&self, _id: EntityId, _radius: Option<f32>) -> bool {
         false
     }
+    /// Puts an entity at `pos` (`SetEntityCoords`); false when there is no
+    /// such entity.
+    fn set_coords(&self, _id: EntityId, _pos: [f32; 3]) -> bool {
+        false
+    }
     /// Whether scripts may create, delete and move entities here (the
     /// server); a client only reads its copy.
     fn writable(&self) -> bool {
@@ -1252,10 +1257,13 @@ end)
 over("GetEntityType", function() return 1 end)
 over("NetworkGetEntityOwner", function(id) return id end)
 over("GetEntityRoutingBucket", function(id) return GetPlayerRoutingBucket(id) end)
-over("SetEntityCoords", function(id, x, y, z)
+local move_entity = rawget(_G, "SetEntityCoords")
+function SetEntityCoords(entity, x, y, z)
     if type(x) ~= "number" and x ~= nil then x, y, z = x.x, x.y, x.z end
-    teleport(id, x, y, z)
-end)
+    local id = player_of(entity)
+    if id then return teleport(id, x, y, z) end
+    if move_entity then return move_entity(entity, x, y, z) end
+end
 "#;
 
 /// The entity and routing bucket functions, backed by `host`:
@@ -1433,7 +1441,7 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
             })?,
         )?;
         let writable = host.writable();
-        let h = host;
+        let h = host.clone();
         g.set(
             "SetEntityDistanceCullingRadius",
             lua.create_function(move |_, (id, radius): (i64, f32)| {
@@ -1446,6 +1454,25 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
                 Ok(entity_id(id).is_some_and(|i| h.set_culling_radius(i, radius)))
             })?,
         )?;
+        if writable {
+            let h = host;
+            g.set(
+                "SetEntityCoords",
+                lua.create_function(move |_, (id, x, y, z): (i64, f32, f32, f32)| {
+                    let pos = [x, y, z];
+                    if !pos.iter().all(|v| v.is_finite()) {
+                        return Err(mlua::Error::runtime("coordinates must be numbers"));
+                    }
+                    if pos
+                        .iter()
+                        .any(|v| v.abs() > am_protocol::limits::WORLD_EXTENT)
+                    {
+                        return Err(mlua::Error::runtime("coordinates off the map"));
+                    }
+                    Ok(entity_id(id).is_some_and(|i| h.set_coords(i, pos)))
+                })?,
+            )?;
+        }
         if !writable {
             for name in [
                 "CreateVehicle",
@@ -1643,6 +1670,75 @@ mod tests {
         }
     }
 
+    /// A server's host with entity 4, recording what scripts move.
+    #[derive(Default)]
+    struct Mover(Mutex<Vec<(EntityId, [f32; 3])>>);
+    impl EntityHost for Mover {
+        fn create(&self, _: EntityKind, _: u32, _: [f32; 3], _: f32) -> Option<EntityId> {
+            None
+        }
+        fn delete(&self, _: EntityId) -> bool {
+            false
+        }
+        fn get(&self, id: EntityId) -> Option<(EntityKind, u32, EntityState, Option<PlayerId>)> {
+            OneCar.get(id)
+        }
+        fn all(&self, _: Option<EntityKind>) -> Vec<EntityId> {
+            vec![4]
+        }
+        fn entity_bucket(&self, _: EntityId) -> Option<u32> {
+            Some(0)
+        }
+        fn set_entity_bucket(&self, _: EntityId, _: u32) -> bool {
+            false
+        }
+        fn player_bucket(&self, _: PlayerId) -> Option<u32> {
+            Some(0)
+        }
+        fn set_player_bucket(&self, _: PlayerId, _: u32) -> bool {
+            false
+        }
+        fn set_coords(&self, id: EntityId, pos: [f32; 3]) -> bool {
+            self.0.lock().unwrap().push((id, pos));
+            id == 4
+        }
+    }
+
+    #[test]
+    fn set_entity_coords_moves_entities_and_players() {
+        let r = LuaResource::new("admin").unwrap();
+        let host = Arc::new(Mover::default());
+        r.install_entities(host.clone()).unwrap();
+        r.set_world(Arc::new(World {
+            players: vec![PlayerView {
+                id: 3,
+                position: Some([10.0, 20.0, 5.0]),
+                ..Default::default()
+            }],
+            connecting: vec![],
+        }));
+        let actions = r
+            .exec(
+                "server.lua",
+                r#"print(SetEntityCoords(4, vector3(1.0, 2.0, 3.0)), SetEntityCoords(5, 0.0, 0.0, 0.0))
+                SetEntityCoords(GetPlayerPed(3), 7.0, 8.0, 9.0)"#,
+            )
+            .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Log { text, .. } if text == "true\tfalse"))
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::Teleport { player: 3, pos } if *pos == [7.0, 8.0, 9.0]
+        )));
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            [(4, [1.0, 2.0, 3.0]), (5, [0.0, 0.0, 0.0])]
+        );
+        assert!(r.exec("off.lua", "SetEntityCoords(4, 0, 1e9, 0)").is_err());
+    }
     #[test]
     fn read_only_hosts_have_no_create_or_delete() {
         let r = LuaResource::new("look").unwrap();

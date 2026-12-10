@@ -71,7 +71,9 @@ impl EntityMirror {
             let Some(e) = self.entities.get_mut(id) else {
                 continue;
             };
-            if e.owner.is_some() && e.owner == self.me {
+            // Our own cars we simulate and send; peds and objects stand where
+            // the server has them, ours too.
+            if e.kind == EntityKind::Vehicle && e.owner.is_some() && e.owner == self.me {
                 continue;
             }
             if e.fresh_owner || s.seq > e.state.seq {
@@ -183,6 +185,13 @@ mod tests {
         assert!(!m.update_own(6, at(4, 4.0)));
         assert_eq!(m.states(&[(5, at(99, 0.0))]), 0);
         assert_eq!(m.get(5).unwrap().state.pos[0], 4.0);
+        // A ped of ours is not simulated here: the server's state counts.
+        m.created(EntityInfo {
+            kind: EntityKind::Ped,
+            ..info(7, Some(1))
+        });
+        assert_eq!(m.states(&[(7, at(2, 6.0))]), 1);
+        assert_eq!(m.get(7).unwrap().state.pos[0], 6.0);
     }
 
     #[test]

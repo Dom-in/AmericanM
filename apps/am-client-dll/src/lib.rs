@@ -1490,6 +1490,8 @@ fn session(
                     log.line(&format!("the server moves us to {pos:?}"));
                     boot::request_teleport(pos);
                 }
+                #[cfg(windows)]
+                ServerMsg::MoveEntity { id, pos } => vehicles::move_own(id, pos),
                 other => log.line(&format!("{other:?}")),
             }
         };
