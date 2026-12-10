@@ -41,7 +41,7 @@ const PLAYBACK_AHEAD: f32 = 0.06;
 /// Most microphone sound kept waiting (the voice thread stalled).
 const CAPTURE_MAX_SECONDS: usize = 1;
 
-/// The ranges the voice range key (`voice_range`, F11) steps through, by
+/// The ranges the voice range key (`voice_range`, F5) steps through, by
 /// name; Normal is [`DEFAULT_PROXIMITY`].
 pub const MODES: [(&str, f32); 3] = [
     ("Whisper", 5.0),
@@ -176,6 +176,8 @@ struct State {
     /// The microphone's loudness (RMS after its volume, 0-1), whether or
     /// not it is sent: for the settings' level bar.
     mic_level: f32,
+    /// A menu is up: the indicator hides, as it would sit on the menu.
+    paused: bool,
     /// The session runs voice and a device opened.
     connected: bool,
     started: Instant,
@@ -196,6 +198,7 @@ impl State {
             me: 0,
             transmitting: false,
             mic_level: 0.0,
+            paused: false,
             connected: false,
             started: Instant::now(),
         }
@@ -281,6 +284,11 @@ pub fn positions(list: impl IntoIterator<Item = (PlayerId, [f32; 3])>) {
 }
 
 /// Where this player is (`None`: not in the world).
+/// Whether a menu (pause menu, map, settings) is up.
+pub fn set_paused(paused: bool) {
+    with(|s| s.paused = paused);
+}
+
 pub fn set_listener(pos: Option<[f32; 3]>) {
     with(|s| s.listener = pos);
 }
@@ -346,7 +354,7 @@ pub fn indicator_json() -> String {
             .filter(|id| *id != LOOPBACK)
             .collect();
         (
-            s.connected && s.allowed(),
+            s.connected && s.allowed() && !s.paused,
             s.transmitting,
             s.settings.open_mic,
             talkers,

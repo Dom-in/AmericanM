@@ -2076,6 +2076,7 @@ fn sync(
             speed = 0.0;
         }
         voice::set_listener(reading.map(|r| r.pos));
+        voice::set_paused(paused);
         if let Ok(mut v) = view.lock() {
             v.pos = reading.map(|r| r.pos);
             v.heading = reading.map_or(0.0, |r| r.heading);

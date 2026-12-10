@@ -1,12 +1,13 @@
-//! The debug menu: F5 in the game window opens it (Up/Down pick a row,
-//! Left/Right change a value, Enter does a row's action, F5 or Backspace
+//! The debug menu, for test runs only: no keyboard key opens it; a file of
+//! timed keys named by `AMERICANM_DEBUG_SCRIPT` drives it (toggle, up/down
+//! pick a row, left/right change a value, enter does a row's action, back
 //! closes). It tests what the client can do in one game: moving the
 //! player, stand-in characters (other players' characters without a
 //! second game) with their walk and model, and this game's time and
 //! weather. The overlay page `americanm-debug/debug/index.html` draws it.
 //!
 //! The menu itself ([`Menu`]) is plain data, tested below; [`tick`] reads
-//! the keys and carries out what was picked, on the game's main thread.
+//! the scripted keys and carries out what was picked, on the game's main thread.
 
 use std::sync::Mutex;
 
@@ -417,25 +418,7 @@ mod game {
     use super::*;
     use std::time::Instant;
 
-    const VK_BACK: u16 = 0x08;
-    const VK_RETURN: u16 = 0x0d;
-    const VK_LEFT: u16 = 0x25;
-    const VK_UP: u16 = 0x26;
-    const VK_RIGHT: u16 = 0x27;
-    const VK_DOWN: u16 = 0x28;
-    const VK_F5: u16 = 0x74;
-    const KEYS: [(u16, Key); 7] = [
-        (VK_F5, Key::Toggle),
-        (VK_UP, Key::Up),
-        (VK_DOWN, Key::Down),
-        (VK_LEFT, Key::Left),
-        (VK_RIGHT, Key::Right),
-        (VK_RETURN, Key::Enter),
-        (VK_BACK, Key::Back),
-    ];
-
     struct Run {
-        held: [bool; 7],
         shown: bool,
         last_send: Option<Instant>,
         saved: Option<[f32; 3]>,
@@ -445,15 +428,14 @@ mod game {
     }
 
     static RUN: Mutex<Run> = Mutex::new(Run {
-        held: [false; 7],
         shown: false,
         last_send: None,
         saved: None,
         script: None,
     });
 
-    /// The scripted keys due now (AMERICANM_DEBUG_SCRIPT, for runs nobody
-    /// plays: the keyboard can't be scripted the way larp scripts a pad).
+    /// The scripted keys due now (AMERICANM_DEBUG_SCRIPT): the menu is for
+    /// test runs, and no keyboard key opens it.
     fn scripted(run: &mut Run) -> Vec<Key> {
         let (steps, t0) = run.script.get_or_insert_with(|| {
             let text = std::env::var_os("AMERICANM_DEBUG_SCRIPT")
@@ -473,40 +455,12 @@ mod game {
         due
     }
 
-    fn in_front() -> bool {
-        use windows::Win32::System::Threading::GetCurrentProcessId;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId,
-        };
-        // SAFETY: queries only.
-        unsafe {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-            pid == GetCurrentProcessId()
-        }
-    }
-
-    fn down(vk: u16) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        // SAFETY: reads key state only.
-        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
-    }
-
-    /// Every frame on the game's main thread once the world runs: reads
-    /// the menu's keys, carries out what was picked and keeps the page up
+    /// Every frame on the game's main thread once the world runs: takes
+    /// the scripted keys, carries out what was picked and keeps the page up
     /// to date. `teleport` moves the local player to a world position.
     pub fn tick(image: usize, spawn: [f32; 3], teleport: impl Fn([f32; 3])) {
         let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
-        let front = in_front();
-        let mut pressed = Vec::new();
-        for (i, (vk, key)) in KEYS.iter().enumerate() {
-            let now = front && down(*vk);
-            if now && !run.held[i] {
-                pressed.push(*key);
-            }
-            run.held[i] = now;
-        }
-        pressed.extend(scripted(&mut run));
+        let pressed = scripted(&mut run);
         let me = crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B);
         let mut changed = !pressed.is_empty();
         for key in pressed {
