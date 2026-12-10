@@ -591,7 +591,7 @@ The game's phone (`phone`, `phone_select`, `phone_back`) is off by default;
 | Flying | `throttle_up` W, `throttle_down` S, `yaw_left` A, `yaw_right` D, `pitch_down` Num8, `pitch_up` Num5, `roll_left` Num4, `roll_right` Num6 |
 | Playing | `enter_vehicle` F, `look_behind` C, `weapon_wheel` Tab, `phone` Up, `phone_select` Enter, `phone_back` Backspace (the three off by default), `dpad_down` Down or Z, `dpad_left` Left, `dpad_right` Right, `pause` Esc or P, `map` M |
 | Menus | `menu_accept` Enter, `menu_back` Backspace or Esc, `menu_up`/`menu_down`/`menu_left`/`menu_right` arrows or WASD, `menu_tab_left` Q, `menu_tab_right` E, `menu_option` Space |
-| Anywhere | `push_to_talk` N (voice chat: read by AmericanM, not the game; works in menus too), `voice_range` F11 (Whisper, Normal, Shouting) |
+| Anywhere | `push_to_talk` N (voice chat: read by AmericanM, not the game; works in menus too), `voice_range` F5 (Whisper, Normal, Shouting) |
 
 On the pause map the mouse works as on a PC: drag with the left button to
 move the map, turn the wheel to zoom, click (left without dragging, or

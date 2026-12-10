@@ -8,7 +8,7 @@ players near you hear you, quieter the farther they are.
 - **Push-to-talk: N.** Hold it to talk. Change it in `keybinds.txt`
   (`push_to_talk = CapsLock`, for example). It does nothing while a page has
   the keyboard (chat, console).
-- **Range: F11** steps through Whisper (5 m), Normal (15 m) and Shouting
+- **Range: F5** steps through Whisper (5 m), Normal (15 m) and Shouting
   (30 m). Change the key with `voice_range` in `keybinds.txt`. A script can
   set another range (`NetworkSetTalkerProximity`).
 - Bottom right, small text shows the range (`Voice: Normal`); it lights up

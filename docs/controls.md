@@ -74,7 +74,7 @@ sounds the horn when driving.
 | `pause` | `Esc`, `P` | Menu | same |
 | `map` | `M` | View | pause menu map tab |
 | `push_to_talk` | `N` (also in menus) | none: voice chat | `N` (GTA Online) |
-| `voice_range` | `F11` | none: voice range Whisper, Normal, Shouting | `F11` (common voice resources) |
+| `voice_range` | `F5` | none: voice range Whisper, Normal, Shouting | none |
 
 ### Menus (pause menu, map)
 
