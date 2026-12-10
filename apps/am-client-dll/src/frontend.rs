@@ -765,13 +765,27 @@ static SCRIPT_FOCUS: Mutex<Option<String>> = Mutex::new(None);
 #[derive(Default)]
 pub struct KeyMaps {
     maps: Vec<KeyMap>,
+    /// The player's own keys for commands (`keymaps.txt`): `None` is no
+    /// key. They win over the keys resources ask for.
+    own: Vec<(String, Option<u8>)>,
 }
 
 struct KeyMap {
     resource: String,
     command: String,
-    vk: u8,
+    description: String,
+    /// The key the resource asked for.
+    asked: u8,
+    vk: Option<u8>,
     held: bool,
+}
+
+/// A resource's key as the settings show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyMapRow {
+    pub command: String,
+    pub description: String,
+    pub vk: Option<u8>,
 }
 
 /// At most this many mappings, for all resources together.
@@ -779,27 +793,95 @@ const KEY_MAPS_MAX: usize = 256;
 
 impl KeyMaps {
     /// Maps `key` (a `keybinds.txt` key name, such as `T` or `F5`) to
-    /// `command`; a command mapped again moves to the new key. False for
-    /// an unknown key.
-    pub fn add(&mut self, resource: &str, command: &str, key: &str) -> bool {
-        let Some(vk) = crate::input::key_code(key) else {
+    /// `command`, unless the player chose another; a command mapped again
+    /// moves to the new key. False for an unknown key.
+    pub fn add(&mut self, resource: &str, command: &str, description: &str, key: &str) -> bool {
+        let Some(asked) = crate::input::key_code(key) else {
             return false;
         };
         self.maps.retain(|m| m.command != command);
         if self.maps.len() >= KEY_MAPS_MAX {
             return false;
         }
+        let vk = self.own_key(command).unwrap_or(Some(asked));
         self.maps.push(KeyMap {
             resource: resource.to_owned(),
             command: command.to_owned(),
+            description: description.to_owned(),
+            asked,
             vk,
             held: false,
         });
         true
     }
 
+    fn own_key(&self, command: &str) -> Option<Option<u8>> {
+        self.own.iter().find(|(c, _)| c == command).map(|(_, k)| *k)
+    }
+
     pub fn remove_resource(&mut self, resource: &str) {
         self.maps.retain(|m| m.resource != resource);
+    }
+
+    /// The mappings, in the order they came.
+    pub fn rows(&self) -> Vec<KeyMapRow> {
+        self.maps
+            .iter()
+            .map(|m| KeyMapRow {
+                command: m.command.clone(),
+                description: m.description.clone(),
+                vk: m.vk,
+            })
+            .collect()
+    }
+
+    /// The player's keys, from a `keymaps.txt` (`command = Key`, `-` for
+    /// none; `#` comments).
+    pub fn load_own(&mut self, text: &str) {
+        self.own = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter_map(|l| {
+                let (c, k) = l.split_once('=')?;
+                let (c, k) = (c.trim(), k.trim());
+                let k = if k == "-" {
+                    None
+                } else {
+                    Some(crate::input::key_code(k)?)
+                };
+                (!c.is_empty()).then(|| (c.to_owned(), k))
+            })
+            .collect();
+        for m in &mut self.maps {
+            m.vk = self
+                .own
+                .iter()
+                .find(|(c, _)| *c == m.command)
+                .map_or(Some(m.asked), |(_, k)| *k);
+        }
+    }
+
+    /// The player's keys as a `keymaps.txt`.
+    pub fn own_text(&self) -> String {
+        let mut s = String::from(
+            "# Your keys for servers' commands (RegisterKeyMapping): command = Key, - for none.\n",
+        );
+        for (c, k) in &self.own {
+            let k = k.map_or_else(|| "-".to_owned(), crate::input::key_name);
+            s.push_str(&format!("{c} = {k}\n"));
+        }
+        s
+    }
+
+    /// The player's key for `command` (`None`: no key).
+    pub fn set_own(&mut self, command: &str, vk: Option<u8>) {
+        match self.own.iter_mut().find(|(c, _)| c == command) {
+            Some(o) => o.1 = vk,
+            None => self.own.push((command.to_owned(), vk)),
+        }
+        for m in self.maps.iter_mut().filter(|m| m.command == command) {
+            m.vk = vk;
+        }
     }
 
     /// The command lines the keys run now: a key going down runs its
@@ -809,7 +891,7 @@ impl KeyMaps {
     pub fn step(&mut self, playing: bool, down: impl Fn(u8) -> bool) -> Vec<String> {
         let mut lines = Vec::new();
         for m in &mut self.maps {
-            let now = playing && down(m.vk);
+            let now = playing && m.vk.is_some_and(&down);
             if now && !m.held {
                 lines.push(m.command.clone());
             } else if !now
@@ -824,7 +906,10 @@ impl KeyMaps {
     }
 }
 
-pub static KEY_MAPS: Mutex<KeyMaps> = Mutex::new(KeyMaps { maps: Vec::new() });
+pub static KEY_MAPS: Mutex<KeyMaps> = Mutex::new(KeyMaps {
+    maps: Vec::new(),
+    own: Vec::new(),
+});
 
 /// `SetNuiFocus` of `resource`: on takes them for its page; off gives them
 /// back if that page has them.
@@ -894,9 +979,9 @@ mod tests {
     #[test]
     fn mapped_keys_run_commands_on_press_and_plus_commands_on_release() {
         let mut k = KeyMaps::default();
-        assert!(k.add("chat", "openchat", "t"));
-        assert!(k.add("radio", "+talk", "N"));
-        assert!(!k.add("x", "y", "NotAKey"));
+        assert!(k.add("chat", "openchat", "Open the chat", "t"));
+        assert!(k.add("radio", "+talk", "", "N"));
+        assert!(!k.add("x", "y", "", "NotAKey"));
         let t = |v: u8| v == b'T';
         let n = |v: u8| v == b'N';
         assert_eq!(k.step(true, t), ["openchat"]);
@@ -906,7 +991,7 @@ mod tests {
         // Typing into a page does not run them.
         assert!(k.step(false, t).is_empty());
         // A command mapped again moves; a stopped resource's keys go.
-        assert!(k.add("chat", "openchat", "Y"));
+        assert!(k.add("chat", "openchat", "", "Y"));
         assert!(k.step(true, t).is_empty());
         k.remove_resource("chat");
         assert!(k.step(true, |v| v == b'Y').is_empty());

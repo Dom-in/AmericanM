@@ -589,6 +589,10 @@ fn install_input(log: &mut Log, base: usize) {
             let _ = std::thread::Builder::new()
                 .name("americanm-settings-voice".into())
                 .spawn(move || settings::voice_page::run(move |s| l.line(&s)));
+            let mut b = log.try_clone();
+            let _ = std::thread::Builder::new()
+                .name("americanm-settings-binds".into())
+                .spawn(move || settings::binds_page::run(move |s| b.line(&s)));
         }
         Err(e) => log.line(&format!("settings as they are: {e}")),
     }
@@ -1823,11 +1827,12 @@ impl Overlay {
             Effect::KeyMapping {
                 resource,
                 command,
+                description,
                 key,
             } => {
                 let ok = frontend::KEY_MAPS
                     .lock()
-                    .map(|mut k| k.add(resource, command, key))
+                    .map(|mut k| k.add(resource, command, description, key))
                     .unwrap_or(false);
                 if !ok {
                     log.line(&format!("{resource}: no key {key:?} for {command}"));

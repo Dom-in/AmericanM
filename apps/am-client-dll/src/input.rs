@@ -544,6 +544,14 @@ pub fn track(base: usize) {
     }
 }
 
+/// The keys bound to `action` now.
+pub fn keys_of(action: &str) -> Vec<u8> {
+    KEYS.read()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|k| k.get(action).cloned()))
+        .unwrap_or_default()
+}
+
 /// Loads `keybinds.txt` (missing: the defaults). Returns the problems.
 pub fn load_bindings(text: &str) -> Vec<String> {
     let (k, problems) = bindings(text);
@@ -755,6 +763,7 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     let (sim_keys, sim_pad) = scripted_now();
     let real_or_sim = |vk: u8| sim_keys.contains(&vk) || key_down(vk);
     let sim_only = |vk: u8| sim_keys.contains(&vk);
+    let keys_on = keys_on && !capture_step(&real_or_sim);
     let held: &dyn Fn(u8) -> bool = if keys_on { &real_or_sim } else { &sim_only };
     let f = frame(ctx, keys, disabled, held);
     // SAFETY: the title's 28-byte state, just filled in.
@@ -780,6 +789,12 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     // not there.
     if MAP_OPEN.load(Ordering::Relaxed) && crate::pmhook::map_only() {
         state.buttons &= !(UP | DOWN | LEFT | RIGHT | LB | RB);
+    }
+    let a = state.buttons & A != 0;
+    if a && !ACCEPT_DOWN.swap(a, Ordering::Relaxed) {
+        ACCEPTS.fetch_add(1, Ordering::Relaxed);
+    } else if !a {
+        ACCEPT_DOWN.store(false, Ordering::Relaxed);
     }
     map_mouse_step(state, keys_on);
     ok
@@ -1122,6 +1137,154 @@ pub fn install(image: usize) -> Result<(), String> {
     unsafe { hook::patch_with_thunk(site, SITE_BYTES.len(), &thunk, image + AFTER) }
         .map_err(|e| format!("pad read site: {e:?}"))?;
     INSTALLED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+// --- Binding a key from the settings screen ------------------------------
+
+/// What a key capture ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Captured {
+    /// This key.
+    Key(u8),
+    /// No key (Delete).
+    Clear,
+    /// Keep the keys (Esc).
+    Cancel,
+}
+
+#[derive(Default)]
+struct Capture {
+    /// Waiting for a key.
+    waiting: bool,
+    /// Keys down when the capture started (or the key just taken): not
+    /// news until let go, and the game gets no keys while any is down.
+    held: Vec<u8>,
+    got: Option<Captured>,
+}
+
+static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
+/// Times the pad's A (the menus' accept, Enter on the keyboard) went down.
+static ACCEPTS: AtomicU32 = AtomicU32::new(0);
+static ACCEPT_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// The keys a capture can take: those `keybinds.txt` can name, but the
+/// mouse's two main buttons (they work the menus).
+fn capturable() -> impl Iterator<Item = u8> {
+    (0x03..=0xfe).filter(|&k| k != 0x01 && k != 0x02 && key_code(&key_name(k)) == Some(k))
+}
+
+/// One step of a capture with `down` saying which keys are down: forgets
+/// the held keys let go, then takes the first new key. Esc cancels and
+/// Delete clears.
+fn capture_scan(held: &mut Vec<u8>, down: &dyn Fn(u8) -> bool) -> Option<Captured> {
+    held.retain(|&k| down(k));
+    let k = capturable().find(|&k| down(k) && !held.contains(&k))?;
+    held.push(k);
+    Some(match k {
+        K_ESC => Captured::Cancel,
+        0x2e => Captured::Clear,
+        k => Captured::Key(k),
+    })
+}
+
+/// Starts waiting for a key: from now the game gets no keys until one is
+/// pressed (and let go).
+pub fn capture_start() {
+    let held = capturable().filter(|&k| key_down(k)).collect();
+    *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Capture {
+        waiting: true,
+        held,
+        got: None,
+    });
+}
+
+/// Stops waiting (nothing taken).
+pub fn capture_stop() {
+    if let Some(c) = CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        c.waiting = false;
+    }
+}
+
+/// What the capture ended with, once.
+pub fn capture_take() -> Option<Captured> {
+    CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|c| c.got.take())
+}
+
+/// Whether a capture is waiting for a key.
+pub fn capturing() -> bool {
+    CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|c| c.waiting)
+}
+
+/// A pad reading's step of the capture: whether the game must not get the
+/// keyboard now.
+fn capture_step(down: &dyn Fn(u8) -> bool) -> bool {
+    let Ok(mut g) = CAPTURE.try_lock() else {
+        return true;
+    };
+    let Some(c) = g.as_mut() else {
+        return false;
+    };
+    if c.waiting {
+        if let Some(got) = capture_scan(&mut c.held, down) {
+            c.waiting = false;
+            c.got = Some(got);
+        }
+        return true;
+    }
+    c.held.retain(|&k| down(k));
+    !c.held.is_empty()
+}
+
+/// How many times the menus' accept has been pressed (pad A or its keys).
+pub fn accepts() -> u32 {
+    ACCEPTS.load(Ordering::Relaxed)
+}
+
+/// `text` (a `keybinds.txt`) with `action` bound to `keys`: its line
+/// (commented out or not) replaced, or added at the end.
+pub fn with_binding(text: &str, action: &str, keys: &[u8]) -> String {
+    let names: Vec<String> = keys.iter().map(|&k| key_name(k)).collect();
+    let line = format!("{action} = {}", names.join(", "));
+    let is_it = |l: &str| {
+        let l = l.trim_start().trim_start_matches('#').trim_start();
+        l.split_once('=').is_some_and(|(n, _)| n.trim() == action)
+    };
+    let mut out = Vec::new();
+    let mut done = false;
+    for l in text.lines() {
+        if is_it(l) {
+            if !done {
+                out.push(line.clone());
+                done = true;
+            }
+        } else {
+            out.push(l.to_owned());
+        }
+    }
+    if !done {
+        out.push(line);
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+/// Binds `action` to `keys` now and in `keybinds.txt` in `home`.
+pub fn set_binding(home: &std::path::Path, action: &str, keys: &[u8]) -> std::io::Result<()> {
+    let file = home.join("keybinds.txt");
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|_| reference());
+    let text = with_binding(&text, action, keys);
+    std::fs::write(&file, &text)?;
+    load_bindings(&text);
     Ok(())
 }
 

@@ -19,6 +19,12 @@ pub enum Kind {
     Slider { min: u32, max: u32 },
     /// One of named options (at most 16); the value is the index.
     List(Vec<String>),
+    /// Only its label: the player picks it (Enter, A).
+    #[allow(dead_code)] // for the tabs servers add (next)
+    Button,
+    /// A text on the right (such as a key's name), which the owner changes
+    /// with `show_text`; the player picks the row (Enter, A).
+    Text(String),
     /// Off or on (0 or 1), each with a word.
     #[allow(dead_code)] // for the tabs servers add (next)
     Switch { off: String, on: String },
@@ -46,6 +52,9 @@ pub struct Page {
     /// Unique among the pages: names the tab.
     pub id: String,
     pub label: String,
+    /// Shown on one of the game's own tabs (its id) instead of a tab of
+    /// its own, after the tab's rows.
+    pub on: Option<u32>,
     pub sections: Vec<Section>,
 }
 
@@ -79,6 +88,8 @@ pub fn set_page(page: Page) {
                     Kind::Slider { max, .. } => *max,
                     Kind::List(o) => o.len().saturating_sub(1) as u32,
                     Kind::Switch { .. } => 1,
+                    Kind::Text(_) => 1,
+                    Kind::Button => 0,
                 };
                 s.cells
                     .entry((page.id.clone(), row.id.clone()))
@@ -161,6 +172,7 @@ mod tests {
         Page {
             id: id.into(),
             label: id.into(),
+            on: None,
             sections: vec![Section {
                 title: "S".into(),
                 rows: rows

@@ -86,7 +86,6 @@ pub enum Style {
     Slider,
     List,
     Switch,
-    #[allow(dead_code)] // for the tabs servers add (next)
     Button,
 }
 
@@ -510,6 +509,79 @@ pub unsafe fn list_id(image: usize, keys: &[u32]) -> u32 {
     }
     ids.insert(keys, id);
     id
+}
+
+/// The screen's focused item: its index among all the page's rows.
+const SCREEN_FOCUS: usize = 0x1b70;
+
+/// The row the player is on, if the screen is up.
+///
+/// # Safety
+/// On the game's UI thread, `image` this build's title.
+pub unsafe fn focused_row(image: usize) -> Option<usize> {
+    // SAFETY: the screen's single instance and its page model, read as the
+    // title lays them out.
+    unsafe {
+        let screen = *((image + SCREEN) as *const usize);
+        if screen == 0 {
+            return None;
+        }
+        let mut at = *((screen + SCREEN_FOCUS) as *const u32) as usize;
+        let model = screen + MODEL;
+        let sections = *((model + MODEL_SECTIONS) as *const u32) as usize;
+        let array = *((model + MODEL_SECTION_ARRAY) as *const usize);
+        if array == 0 {
+            return None;
+        }
+        for s in 0..sections {
+            let sec = &*((array + s * SECTION_SIZE) as *const Section);
+            let n = sec.count as usize;
+            if at < n {
+                return Some(*sec.rows.add(at));
+            }
+            at -= n;
+        }
+        None
+    }
+}
+
+/// The screen's tab picked (its index).
+const SCREEN_TAB: usize = 0x1b6c;
+/// `focus(screen)`: the screen goes to the item its focus index names.
+const FOCUS: usize = 0x0239_ac10;
+
+/// The screen's tab (index) and the item the player is on, if it is up.
+///
+/// # Safety
+/// On the game's UI thread, `image` this build's title.
+pub unsafe fn place(image: usize) -> Option<(u32, u32)> {
+    // SAFETY: the screen's single instance, read as the title lays it out.
+    unsafe {
+        let screen = *((image + SCREEN) as *const usize);
+        (screen != 0).then(|| {
+            (
+                *((screen + SCREEN_TAB) as *const u32),
+                *((screen + SCREEN_FOCUS) as *const u32),
+            )
+        })
+    }
+}
+
+/// Puts the player on item `at` of the page shown.
+///
+/// # Safety
+/// On the game's UI thread, `image` this build's title.
+pub unsafe fn go_to(image: usize, at: u32) {
+    // SAFETY: the screen's single instance; the title's own function.
+    unsafe {
+        let screen = *((image + SCREEN) as *const usize);
+        if screen == 0 {
+            return;
+        }
+        *((screen + SCREEN_FOCUS) as *mut u32) = at;
+        let f: extern "win64" fn(usize) = std::mem::transmute(image + FOCUS);
+        f(screen);
+    }
 }
 
 #[cfg(test)]
