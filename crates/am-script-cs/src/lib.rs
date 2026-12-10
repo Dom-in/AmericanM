@@ -369,12 +369,30 @@ extern "C" fn invoke(
     let json = text_at(json, json_len);
     answer(out, out_len, || {
         let lua = lua_of(handle).ok_or("the resource is gone")?;
-        let f: mlua::Function = match lua.globals().get::<Value>(name.as_str()) {
-            Ok(Value::Function(f)) => f,
-            _ => return Err(format!("{name} is not a function here")),
-        };
-        call_with(&lua, handle, &f, &json)
+        let (f, this) = callable(&lua, &name)
+            .ok_or_else(|| format!("{} is not a function here", name.replace('\0', ".")))?;
+        call_with(&lua, handle, &f, this, &json)
     })
+}
+
+/// The function a name from C# stands for: a global, or a path into
+/// tables with its parts split by `\0` (`exports\0bank\0pay`). A table
+/// with `__call` (as `exports`) is called with itself first.
+fn callable(lua: &Lua, name: &str) -> Option<(mlua::Function, Option<Value>)> {
+    let mut parts = name.split('\0');
+    let mut v: Value = lua.globals().get(parts.next()?).ok()?;
+    for part in parts {
+        let Value::Table(t) = v else { return None };
+        v = t.get(part).ok()?;
+    }
+    match v {
+        Value::Function(f) => Some((f, None)),
+        Value::Table(t) => {
+            let call = t.metatable()?.raw_get::<mlua::Function>("__call").ok()?;
+            Some((call, Some(Value::Table(t))))
+        }
+        _ => None,
+    }
 }
 
 /// From C#: calls a Lua function it was handed.
@@ -393,18 +411,25 @@ extern "C" fn call_ref(
             Some((st.lua.clone(), st.refs.get(&reference)?.clone()))
         })
         .ok_or("that Lua function is gone")?;
-        call_with(&lua, handle, &f, &json)
+        call_with(&lua, handle, &f, None, &json)
     })
 }
 
-fn call_with(lua: &Lua, handle: u64, f: &mlua::Function, json: &str) -> Result<J, String> {
+fn call_with(
+    lua: &Lua,
+    handle: u64,
+    f: &mlua::Function,
+    this: Option<Value>,
+    json: &str,
+) -> Result<J, String> {
     let args: J = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let J::Array(args) = args else {
         return Err("arguments are not a list".into());
     };
-    let args = args
-        .iter()
-        .map(|a| to_lua(lua, handle, a, 0))
+    let args = this
+        .into_iter()
+        .map(Ok)
+        .chain(args.iter().map(|a| to_lua(lua, handle, a, 0)))
         .collect::<mlua::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
     let results = f

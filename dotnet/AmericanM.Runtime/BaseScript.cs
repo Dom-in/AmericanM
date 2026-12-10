@@ -26,6 +26,9 @@ public abstract class BaseScript
     /// <summary>Handlers by event name: <c>EventHandlers["name"] += new Action&lt;string&gt;(...)</c>.</summary>
     protected EventHandlerDictionary EventHandlers { get; }
 
+    /// <summary>This resource's exports (<c>Exports.Add</c>) and other resources' (<c>Exports["bank"].pay(...)</c>).</summary>
+    protected ExportDictionary Exports { get; } = new();
+
     /// <summary>Runs every server tick; one that returns an unfinished task is not run again until it finishes.</summary>
     protected event Func<Task>? Tick;
 
@@ -111,6 +114,43 @@ public abstract class BaseScript
         rest.CopyTo(all, 1);
         return all;
     }
+}
+
+/// <summary>Exports: functions resources offer each other, as Lua's <c>exports</c>.</summary>
+public sealed class ExportDictionary
+{
+    /// <summary>Offers <paramref name="fn"/> to other resources as <paramref name="name"/>.</summary>
+    public void Add(string name, Delegate fn) => Natives.Call("exports", name, fn);
+
+    /// <summary>Another resource's exports.</summary>
+    public ResourceExports this[string resource] => new(resource);
+}
+
+/// <summary>
+/// One resource's exports: <c>Call&lt;T&gt;("name", ...)</c>, or <c>dynamic</c> member
+/// calls (<c>Exports["bank"].pay(...)</c>) that give the first result.
+/// </summary>
+public sealed class ResourceExports : System.Dynamic.DynamicObject
+{
+    readonly string resource;
+
+    internal ResourceExports(string resource) => this.resource = resource;
+
+    /// <summary>Every result of the export.</summary>
+    public List<object?> Invoke(string name, params object?[] args) => Natives.Invoke(Path(name), args);
+
+    /// <summary>The export's first result as a <typeparamref name="T"/>.</summary>
+    public T? Call<T>(string name, params object?[] args) => Natives.Call<T>(Path(name), args);
+
+    public override bool TryInvokeMember(System.Dynamic.InvokeMemberBinder binder, object?[]? args, out object? result)
+    {
+        var all = Invoke(binder.Name, args ?? Array.Empty<object?>());
+        result = all.Count > 0 ? all[0] : null;
+        return true;
+    }
+
+    // A path the bridge follows: exports[resource][name].
+    string Path(string name) => $"exports\0{resource}\0{name}";
 }
 
 /// <summary>A script's event handlers by name.</summary>

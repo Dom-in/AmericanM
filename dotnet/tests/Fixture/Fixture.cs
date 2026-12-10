@@ -15,6 +15,13 @@ public class Fixture : BaseScript
             Debug.WriteLine($"lua says {Natives.Call<LuaFunction>("MakeTimes", 21)!.Invoke<int>(2)}"));
         EventHandlers["cs:empty"] += new Action(() =>
             Debug.WriteLine($"empty {Natives.Call<List<object>>("Empty")!.Count} {Natives.Call<Dictionary<string, object>>("Empty")!.Count}"));
+        EventHandlers["cs:exports"] += new Action(() =>
+        {
+            dynamic bank = Exports["bank"];
+            var all = Exports["bank"].Invoke("balance", 5);
+            Debug.WriteLine($"bank {(int)bank.balance(4)} {all[0]} {all[1]}");
+        });
+        Exports.Add("twice", new Func<int, int>(x => x * 2));
         EventHandlers["cs:throw"] += new Action(() => throw new InvalidOperationException("boom"));
         RegisterCommand("cscmd", (src, args, raw) =>
             Debug.WriteLine($"cmd {src} {args.Count} {raw}"));
