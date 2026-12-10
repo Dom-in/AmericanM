@@ -25,6 +25,7 @@ pub mod compat;
 pub mod exports;
 mod http;
 pub mod kvp;
+mod mysql;
 mod ostime;
 pub mod sched;
 pub mod store;
@@ -225,6 +226,7 @@ impl LuaResource {
         r.install_api()?;
         compat::install(&r.lua, true)?;
         http::install(&r.lua)?;
+        mysql::install(&r.lua)?;
         ostime::install(&r.lua)?;
         Ok(r)
     }

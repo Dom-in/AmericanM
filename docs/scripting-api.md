@@ -38,7 +38,7 @@ One page per function, FiveM-style, is in [natives/](../natives/README.md).
 
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
 - [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports, JSON and other FiveM names
-- [Server functions](#server-functions): resource KVP, permissions, entities and routing buckets
+- [Server functions](#server-functions): resource KVP, database (MySQL), permissions, entities and routing buckets
 - [Client functions](#client-functions): loading screen, controls, voice chat
 - [Events](#events)
 - [JavaScript](#javascript)
@@ -280,6 +280,65 @@ repeat
 until not key
 EndFindKvp(h)
 ```
+
+### Database (MySQL)
+
+Server Lua talks to a MySQL or MariaDB database with the names FiveM
+resources use (oxmysql's `MySQL` table, and the older `MySQL.Async` and
+`MySQL.Sync`). There is nothing to install: name the database in
+`server.toml`. Keep it under `[convars]`, never `[replicated_convars]`: it
+holds the password.
+
+```toml
+[convars]
+mysql_connection_string = "mysql://rp:secret@127.0.0.1:3306/leonida"
+# or: "host=127.0.0.1;port=3306;user=rp;password=secret;database=leonida"
+```
+
+Every call runs on a thread of its own and never holds the server. Each
+call takes the SQL, then parameters, then a callback that gets the result.
+The same call with `.await` (inside `CreateThread`) waits for the result
+and gives it back. Calls without `.await` also give a promise. A failed
+query is logged; `.await` raises its error.
+
+| Function | Result |
+|---|---|
+| `MySQL.query(sql, params?, cb?)` | A list of rows (tables keyed by column) for a `SELECT`; `{ affectedRows, insertId }` for anything else |
+| `MySQL.single(sql, params?, cb?)` | The first row, or nil |
+| `MySQL.scalar(sql, params?, cb?)` | The first column of the first row, or nil |
+| `MySQL.insert(sql, params?, cb?)` | The new row's id |
+| `MySQL.update(sql, params?, cb?)` | How many rows changed |
+| `MySQL.transaction(statements, params?, cb?)` | `true` when every statement went through; otherwise all are rolled back (false, or an error with `.await`). Statements are SQL strings (sharing `params`) or `{ query = sql, values = params }` |
+| `MySQL.ready(cb)` | Calls `cb` once the database answers |
+| `MySQL.Async.fetchAll`, `fetchSingle`, `fetchScalar`, `insert`, `execute`, `transaction` | As `query`, `single`, `scalar`, `insert`, `update`, `transaction` with a callback |
+| `MySQL.Sync.*` | The same names, waiting (as `.await`) |
+
+Parameters are a list for `?` placeholders, or a table of names for
+`@name` (or `:name`) placeholders; the keys may be written with or without
+the `@`. A table given as a parameter is stored as JSON text.
+
+Values come back as Lua values:
+- `TINYINT(1)` as a boolean, other numbers as numbers;
+- `DATE`, `DATETIME` and `TIMESTAMP` as milliseconds since 1970 (read as UTC; `os.date("!%F %T", t // 1000)` writes them back as text), `TIME` as `"HH:MM:SS"`;
+- NULL as nil, everything else as text.
+
+```lua
+RegisterNetEvent("rp:newCharacter", function(name)
+    local owner = GetPlayerIdentifierByType(source, "key")
+    CreateThread(function()
+        local id = MySQL.insert.await("INSERT INTO characters (owner, name) VALUES (?, ?)", { owner, name })
+        local row = MySQL.single.await("SELECT * FROM characters WHERE id = @id", { id = id })
+        print(row.name)
+    end)
+end)
+
+MySQL.query("SELECT name, money FROM characters WHERE money > ?", { 1000 }, function(rows)
+    for _, r in ipairs(rows) do print(r.name, r.money) end
+end)
+```
+
+The connection has no TLS, so keep the database on the same machine or
+network. JavaScript and C# resources cannot reach it yet.
 
 ### Permissions
 
