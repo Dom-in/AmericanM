@@ -23,6 +23,7 @@ scope. For now these handles work with
 functions such as `GetEntityCoords` answer only for `PlayerPedId()`.
 
 On the server, the handle works with the entity functions
+[SET_ENTITY_COORDS](../PED/SET_ENTITY_COORDS.md) (moves the player),
 [DOES_ENTITY_EXIST](../ENTITY/DOES_ENTITY_EXIST.md),
 [GET_ENTITY_COORDS](../ENTITY/GET_ENTITY_COORDS.md),
 [GET_ENTITY_HEADING](../ENTITY/GET_ENTITY_HEADING.md),

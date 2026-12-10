@@ -82,6 +82,11 @@ pub enum Action {
         player: PlayerId,
         reason: String,
     },
+    /// `SetEntityCoords` on a player's ped: move their character.
+    Teleport {
+        player: PlayerId,
+        pos: [f32; 3],
+    },
     /// `ExecuteCommand`: a line for the server console.
     Command(String),
     /// What a `playerConnecting` handler decided for a joining player.
@@ -1178,10 +1183,27 @@ impl LuaResource {
                 n(vel[2]),
             ]))
         })?;
+        let s = self.shared.clone();
+        let teleport =
+            self.lua
+                .create_function(move |_, (id, x, y, z): (PlayerId, f32, f32, f32)| {
+                    let pos = [x, y, z];
+                    if !pos.iter().all(|v| v.is_finite()) {
+                        return Err(mlua::Error::runtime("coordinates must be numbers"));
+                    }
+                    if pos
+                        .iter()
+                        .any(|v| v.abs() > am_protocol::limits::WORLD_EXTENT)
+                    {
+                        return Err(mlua::Error::runtime("coordinates off the map"));
+                    }
+                    s.push(Action::Teleport { player: id, pos });
+                    Ok(())
+                })?;
         self.lua
             .load(PLAYER_PEDS_LUA)
             .set_name("=playerpeds")
-            .call::<()>(state)?;
+            .call::<()>((state, teleport))?;
         Ok(())
     }
 }
@@ -1190,7 +1212,7 @@ impl LuaResource {
 /// `GetPlayerPed(player)` is a handle above every entity id, and the entity
 /// functions answer for it from what the player's client last reported.
 const PLAYER_PEDS_LUA: &str = r#"
-local state = ...
+local state, teleport = ...
 local PEDS = 131072
 local function player_of(ped)
     ped = tonumber(ped)
@@ -1230,6 +1252,10 @@ end)
 over("GetEntityType", function() return 1 end)
 over("NetworkGetEntityOwner", function(id) return id end)
 over("GetEntityRoutingBucket", function(id) return GetPlayerRoutingBucket(id) end)
+over("SetEntityCoords", function(id, x, y, z)
+    if type(x) ~= "number" and x ~= nil then x, y, z = x.x, x.y, x.z end
+    teleport(id, x, y, z)
+end)
 "#;
 
 /// The entity and routing bucket functions, backed by `host`:
@@ -1696,6 +1722,44 @@ mod tests {
                 // Entities as before.
                 "1.0\t2\ttrue\t0.0",
             ]
+        );
+    }
+
+    #[test]
+    fn set_entity_coords_moves_a_players_character() {
+        let r = LuaResource::new("admin").unwrap();
+        r.install_entities(Arc::new(OneCar)).unwrap();
+        r.set_world(Arc::new(World {
+            players: vec![PlayerView {
+                id: 3,
+                position: Some([10.0, 20.0, 5.0]),
+                ..Default::default()
+            }],
+            connecting: vec![],
+        }));
+        let actions = r
+            .exec(
+                "server.lua",
+                r#"SetEntityCoords(GetPlayerPed(3), 1.5, -2.0, 30.0, false, false, false, true)
+                SetEntityCoords(GetPlayerPed("3"), vector3(4.0, 5.0, 6.0))
+                SetEntityCoords(131072 + 42, 1.0, 1.0, 1.0)"#,
+            )
+            .unwrap();
+        let moves: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Teleport { player, pos } => Some((*player, *pos)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves, [(3, [1.5, -2.0, 30.0]), (3, [4.0, 5.0, 6.0])]);
+        assert!(
+            r.exec("off.lua", "SetEntityCoords(GetPlayerPed(3), 1e9, 0, 0)")
+                .is_err()
+        );
+        assert!(
+            r.exec("nan.lua", "SetEntityCoords(GetPlayerPed(3), 0, 0/0, 0)")
+                .is_err()
         );
     }
 

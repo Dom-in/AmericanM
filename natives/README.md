@@ -149,7 +149,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [IS_PED_DEAD_OR_DYING](PED/IS_PED_DEAD_OR_DYING.md) (client)
 - [IS_PED_IN_ANY_VEHICLE](PED/IS_PED_IN_ANY_VEHICLE.md) (client)
 - [PLAYER_PED_ID](PED/PLAYER_PED_ID.md) (client)
-- [SET_ENTITY_COORDS](PED/SET_ENTITY_COORDS.md) (client)
+- [SET_ENTITY_COORDS](PED/SET_ENTITY_COORDS.md) (shared)
 
 ## PLAYER
 

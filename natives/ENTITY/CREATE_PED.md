@@ -10,7 +10,7 @@ apiset: server
 local id = CreatePed(pedType, model, x, y, z, heading?)
 ```
 
-Adds a ped to the server's entity registry. Players within 120 m of it see a character of that model standing there, facing `heading`; when the server moves it (`SetEntityCoords`), it is put at the new place. It does not walk or react yet. A model the game does not have is not shown.
+Adds a ped to the server's entity registry. Players within 120 m of it see a character of that model standing there, facing `heading`, held at the position the server has for it. Server scripts cannot move it yet. It does not walk or react yet. A model the game does not have is not shown.
 
 ## Parameters
 

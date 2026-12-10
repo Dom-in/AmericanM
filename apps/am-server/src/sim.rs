@@ -34,6 +34,9 @@ const EVENT_CHAIN: usize = 256;
 /// How often every player gets the shared clock again, so the game's own
 /// clock (a little faster or slower than the server's) stays close.
 const WORLD_RESEND: Duration = Duration::from_secs(30);
+/// How long after a server teleport a player's states may jump (the
+/// message on its way, the game moving them).
+const TELEPORT_GRACE: Duration = Duration::from_secs(3);
 /// Farthest a voice carries unless `voice_maxRange` says otherwise, in
 /// metres.
 const DEFAULT_VOICE_MAX_RANGE: f32 = 100.0;
@@ -44,6 +47,9 @@ struct Player {
     out: Sender<Out>,
     state: Option<(PlayerState, Instant)>,
     suspicious_moves: u32,
+    /// When a server script last moved this player (`SetEntityCoords`):
+    /// their next states may jump there.
+    teleported: Option<Instant>,
     /// The entities this player was told about.
     scope: Scope,
     /// The players in this player's scope at the last tick.
@@ -596,6 +602,7 @@ impl Sim {
                 out,
                 state: None,
                 suspicious_moves: 0,
+                teleported: None,
                 scope: Scope::default(),
                 seen: BTreeSet::new(),
                 ping,
@@ -799,7 +806,10 @@ impl Sim {
             if s.seq <= prev.seq && prev.seq.wrapping_sub(s.seq) < u32::MAX / 2 {
                 return;
             }
-            if !s.reachable_from(&prev, now.duration_since(at).as_secs_f32()) {
+            let moved = p
+                .teleported
+                .is_some_and(|t| now.duration_since(t) < TELEPORT_GRACE);
+            if !moved && !s.reachable_from(&prev, now.duration_since(at).as_secs_f32()) {
                 p.suspicious_moves += 1;
                 if p.suspicious_moves.is_power_of_two() {
                     warn!(
@@ -1308,6 +1318,12 @@ impl Sim {
                 }
                 Action::Drop { player, reason } => {
                     self.kick(player, &reason);
+                }
+                Action::Teleport { player, pos } => {
+                    if let Some(p) = self.players.get_mut(&player) {
+                        p.teleported = Some(Instant::now());
+                        self.send(player, ServerMsg::Teleport { pos });
+                    }
                 }
                 Action::Command(line) => {
                     // A command that runs `ExecuteCommand` of itself would

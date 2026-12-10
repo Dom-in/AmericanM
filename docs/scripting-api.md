@@ -399,7 +399,7 @@ the players that can see it.
 | Function | Notes |
 |---|---|
 | `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
-| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`; it is put back when the server moves it. It does not walk or react yet |
+| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`, held at the position the server has for it (server scripts cannot move it yet). It does not walk or react yet |
 | `CreateObject(model, x, y, z)` | |
 | `DeleteEntity(id)` | true if it existed |
 | `DoesEntityExist(id)` | |
@@ -408,7 +408,7 @@ the players that can see it.
 | `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
 | `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
-| `GetPlayerPed(id)` | A joined player's character, or 0. `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`, `GetEntityVelocity` (a `vector3`, metres per second), `GetEntityType` (1), `NetworkGetEntityOwner` (the player) and `GetEntityRoutingBucket` take it, from the state the player last sent. `GetAllPeds()` does not list players |
+| `GetPlayerPed(id)` | A joined player's character, or 0. `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`, `GetEntityVelocity` (a `vector3`, metres per second), `GetEntityType` (1), `NetworkGetEntityOwner` (the player) and `GetEntityRoutingBucket` take it, from the state the player last sent; `SetEntityCoords(ped, x, y, z)` moves the player there. `GetAllPeds()` does not list players |
 | `SetEntityRoutingBucket(id, bucket)`, `GetEntityRoutingBucket(id)` | |
 | `SetPlayerRoutingBucket(id, bucket)`, `GetPlayerRoutingBucket(id)` | |
 | `SetEntityOrphanMode(id, mode)`, `GetEntityOrphanMode(id)` | `mode`: 0 delete when nobody can own it, 1 delete when its owner leaves, 2 keep. Other modes raise an error. The setter returns true if the entity exists; the getter nil if not |

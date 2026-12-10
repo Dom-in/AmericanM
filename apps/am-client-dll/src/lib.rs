@@ -1486,6 +1486,10 @@ fn session(
                     log.line(&format!("kicked: {reason}"));
                     break SessionEnd::Kicked(reason);
                 }
+                ServerMsg::Teleport { pos } => {
+                    log.line(&format!("the server moves us to {pos:?}"));
+                    boot::request_teleport(pos);
+                }
                 other => log.line(&format!("{other:?}")),
             }
         };
