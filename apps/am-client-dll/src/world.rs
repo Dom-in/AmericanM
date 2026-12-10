@@ -28,9 +28,10 @@ const WEATHER_STRIDE: usize = 0x38;
 const WEATHER_FORCED: usize = 0x0ab4_61cc;
 const SET_WEATHER: usize = 0x0237_1e60;
 
-/// The game clock is put right when it is this many game seconds off; the
-/// two clocks run at slightly different rates, and small corrections
-/// would only make the sun jump.
+/// The game clock is put right when it is this many game seconds off. It
+/// runs at its own rate (about 5000 ms per game minute by day, twice as
+/// fast at night) and does not keep a time written every frame; small
+/// corrections would only make the sun jump.
 const CLOCK_SLACK: i64 = 90;
 
 struct State {
@@ -66,7 +67,6 @@ pub unsafe fn tick(image: usize) {
     }
 }
 
-/// A new shared state from the server.
 /// Forgets the shared world (the session ended): the game's own clock
 /// and weather carry on from where they are.
 pub fn clear() {
@@ -75,6 +75,7 @@ pub fn clear() {
     }
 }
 
+/// A new shared state from the server.
 pub fn set(world: WorldState) {
     if !world.valid() {
         return;
@@ -106,9 +107,19 @@ unsafe fn read_clock(image: usize) -> [u32; 6] {
     std::array::from_fn(|i| unsafe { clock.add(i).read_volatile() })
 }
 
-/// The game clock as players see it: day (1-31), month (0-11), year, hour,
-/// minute, second; `None` while it reads as no date.
+/// The clock for scripts: day (1-31), month (0-11), year, hour, minute,
+/// second. In a session it is the shared time the server keeps, so it
+/// never runs backwards when the game clock is put right and all players
+/// read the same; otherwise the game clock, `None` while it reads as no
+/// date.
 pub fn clock(mem: &dyn am_memscan::Memory, image: usize) -> Option<[u32; 6]> {
+    if let Some(t) = STATE
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().map(|s| s.world.time_after(s.at.elapsed())))
+    {
+        return Some(clock_fields(t));
+    }
     let mut b = [0u8; 24];
     if !mem.read(image + CLOCK, &mut b) {
         return None;
@@ -298,4 +309,35 @@ mod tests {
         assert_eq!(clock_time(f), Some(1_563_717_909));
         assert_eq!(clock_time([0, 6, 2019, 14, 5, 9]), None);
     }
+}
+
+#[test]
+fn scripts_read_the_shared_clock_in_a_session() {
+    /// Game memory where the clock reads 2019-07-21 03:00:00.
+    struct Game;
+    impl am_memscan::Memory for Game {
+        fn regions(&self) -> Vec<am_memscan::Region> {
+            Vec::new()
+        }
+        fn read(&self, addr: usize, buf: &mut [u8]) -> bool {
+            if addr != CLOCK || buf.len() != 24 {
+                return false;
+            }
+            for (i, v) in [21u32, 6, 2019, 3, 0, 0].iter().enumerate() {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            true
+        }
+    }
+    clear();
+    assert_eq!(clock(&Game, 0), Some([21, 6, 2019, 3, 0, 0]));
+    // The server's 14:05:09; its clock stands still, so the test is exact.
+    set(WorldState {
+        time: 1_563_717_909,
+        minute_ms: 0,
+        weather: "SUNNY".into(),
+    });
+    assert_eq!(clock(&Game, 0), Some([21, 6, 2019, 14, 5, 9]));
+    clear();
+    assert_eq!(clock(&Game, 0), Some([21, 6, 2019, 3, 0, 0]));
 }
