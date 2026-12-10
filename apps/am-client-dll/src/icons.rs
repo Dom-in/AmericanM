@@ -27,6 +27,51 @@ const KEEP: [u32; 7] = [
     0x3d60_ed16,
     0x9d9c_bba2,
 ];
+/// Whether [`hide_all`] is over (done or given up).
+static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the game's icons are hidden by now (or will not be).
+pub fn settled() -> bool {
+    SETTLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The records hidden, with their own keys (for [`unhide`]).
+static HIDDEN: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Gives the records of style key `key` their key back, so icons that use
+/// it (a resource's) are drawn again. Returns how many.
+pub fn unhide(key: u32) -> usize {
+    let Ok(mut hidden) = HIDDEN.lock() else {
+        return 0;
+    };
+    if key == 0 {
+        return 0;
+    }
+    let mut n = 0;
+    hidden.retain(|&(a, k)| {
+        if k != key {
+            return true;
+        }
+        // SAFETY: a style record hidden by `hide_all`, kept for the
+        // session; its key field.
+        unsafe { ((a + KEY) as *mut u32).write_volatile(k) };
+        n += 1;
+        false
+    });
+    n
+}
+
+/// The style record at `at`'s own key, hidden or not.
+pub fn own_key(at: usize) -> u32 {
+    if let Ok(hidden) = HIDDEN.lock()
+        && let Some(&(_, k)) = hidden.iter().find(|&&(a, _)| a == at)
+    {
+        return k;
+    }
+    // SAFETY: a style record the caller found; its key field.
+    unsafe { ((at + KEY) as *const u32).read_volatile() }
+}
+
 /// The game reads in fewer than this many records only while starting.
 const MIN_RECORDS: usize = 1000;
 
@@ -84,16 +129,20 @@ pub fn hide_all(base: usize) -> String {
         // Two scans in a row with the same count: all of them are in.
         if found.len() >= MIN_RECORDS && found.len() == last {
             let mut hidden = 0;
+            let mut list = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
             for (i, &a) in found.iter().enumerate() {
                 let mut k = [0u8; 4];
                 if !mem.read(a + KEY, &mut k) || KEEP.contains(&u32::from_le_bytes(k)) {
                     continue;
                 }
+                list.push((a, u32::from_le_bytes(k)));
                 // SAFETY: a style record found above (its vtable checked),
                 // which the game keeps for the whole session; a u32 field.
                 unsafe { ((a + KEY) as *mut u32).write_volatile(hidden_key(i)) };
                 hidden += 1;
             }
+            drop(list);
+            SETTLED.store(true, std::sync::atomic::Ordering::Release);
             return format!(
                 "map icons: {hidden} of {} styles hidden after {:.1} s",
                 found.len(),
@@ -102,6 +151,7 @@ pub fn hide_all(base: usize) -> String {
         }
         last = found.len();
         if t0.elapsed() > std::time::Duration::from_secs(120) {
+            SETTLED.store(true, std::sync::atomic::Ordering::Release);
             return format!("map icons: only {last} styles found; left as they are");
         }
         std::thread::sleep(std::time::Duration::from_millis(500));

@@ -272,6 +272,8 @@ fn tick() {
             unsafe { crate::world::tick(IMAGE.load(Ordering::Acquire)) };
             // SAFETY: as above.
             unsafe { crate::health::tick(IMAGE.load(Ordering::Acquire)) };
+            // SAFETY: as above.
+            unsafe { crate::blips::tick(IMAGE.load(Ordering::Acquire)) };
             let image = IMAGE.load(Ordering::Acquire);
             crate::debug::tick(image, spawn_point(), |[x, y, z]| {
                 // SAFETY: this build's global and function, on the main thread.

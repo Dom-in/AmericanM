@@ -163,13 +163,31 @@ pub enum Output {
         pos: [f32; 3],
         heading: f32,
     },
+    /// A map icon (blip) of this resource.
+    Blip(BlipOp),
     /// `SetAutoRespawnEnabled`: whether a dead player comes back at the
     /// spawn point by itself; off for this resource (false) or back on.
     AutoRespawn(bool),
 }
 
+/// What a script does with a map icon. Ids are unique on this client.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlipOp {
+    /// `AddBlipForCoord`: a new icon at a place.
+    Add { id: u32, pos: [f32; 3] },
+    /// `SetBlipSprite`: the icon's style (a hash of the style's name).
+    Sprite { id: u32, style: u32 },
+    /// `RemoveBlip`.
+    Remove { id: u32 },
+}
+
+/// The next blip id on this client (shared by every resource).
+static NEXT_BLIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 struct Shared {
     resource: String,
+    /// This resource's blips.
+    blips: Mutex<HashSet<u32>>,
     out: Mutex<Vec<Output>>,
     view: Mutex<GameView>,
     deadline: Mutex<Instant>,
@@ -219,6 +237,7 @@ impl ClientScript {
             net_events: Mutex::new(HashSet::new()),
             commands: Mutex::new(HashMap::new()),
             nui_callbacks: Mutex::new(HashMap::new()),
+            blips: Mutex::new(HashSet::new()),
         });
         {
             let s = shared.clone();
@@ -451,6 +470,54 @@ impl ClientScript {
                     Ok(())
                 },
             )?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "AddBlipForCoord",
+            lua.create_function(move |_, (x, y, z): (f64, f64, f64)| {
+                if ![x, y, z].iter().all(|v| v.is_finite()) {
+                    return Err(mlua::Error::runtime("the place must be numbers"));
+                }
+                let id = NEXT_BLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                s.blips.lock().unwrap().insert(id);
+                s.push(Output::Blip(BlipOp::Add {
+                    id,
+                    pos: [x as f32, y as f32, z as f32],
+                }));
+                Ok(id)
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetBlipSprite",
+            // A style's name or its hash (`GetHashKey(name)`).
+            lua.create_function(move |_, (id, sprite): (u32, mlua::Value)| {
+                let style = match sprite {
+                    mlua::Value::String(n) => am_protocol::joaat(&n.to_str()?),
+                    mlua::Value::Integer(h) => h as u32,
+                    mlua::Value::Number(h) if h.fract() == 0.0 => h as i64 as u32,
+                    _ => return Err(mlua::Error::runtime("a sprite is a style name or hash")),
+                };
+                if s.blips.lock().unwrap().contains(&id) {
+                    s.push(Output::Blip(BlipOp::Sprite { id, style }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "RemoveBlip",
+            lua.create_function(move |_, id: u32| {
+                if s.blips.lock().unwrap().remove(&id) {
+                    s.push(Output::Blip(BlipOp::Remove { id }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "DoesBlipExist",
+            lua.create_function(move |_, id: u32| Ok(s.blips.lock().unwrap().contains(&id)))?,
         )?;
         let s = self.shared.clone();
         g.set(
@@ -1712,6 +1779,53 @@ mod tests {
             s.exec("c.lua", "SetEntityHealth(PlayerPedId(), -1)")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn blips_belong_to_their_resource() {
+        let mut a = ClientScript::new("a").unwrap();
+        let mut b = ClientScript::new("b").unwrap();
+        let out = a
+            .exec(
+                "a.lua",
+                r#"local blip = AddBlipForCoord(1, 2, 3)
+                SetBlipSprite(blip, "blip_waypoint")
+                SetBlipSprite(blip, 7)
+                print(DoesBlipExist(blip))
+                RemoveBlip(blip)
+                print(DoesBlipExist(blip))
+                RemoveBlip(blip)"#,
+            )
+            .unwrap();
+        let Output::Blip(BlipOp::Add { id, pos }) = out[0] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(pos, [1.0, 2.0, 3.0]);
+        assert_eq!(
+            out[1..],
+            [
+                Output::Blip(BlipOp::Sprite {
+                    id,
+                    style: 0x9d9c_bba2
+                }),
+                Output::Blip(BlipOp::Sprite { id, style: 7 }),
+                Output::Log("[a] true".into()),
+                Output::Blip(BlipOp::Remove { id }),
+                Output::Log("[a] false".into()),
+            ]
+        );
+        // Another resource's blip is not this one's to change.
+        let out = a.exec("b.lua", "AddBlipForCoord(0, 0, 0)").unwrap();
+        let Output::Blip(BlipOp::Add { id, .. }) = out[0] else {
+            panic!()
+        };
+        let out = b
+            .exec(
+                "c.lua",
+                &format!("RemoveBlip({id}) print(DoesBlipExist({id}))"),
+            )
+            .unwrap();
+        assert_eq!(out, [Output::Log("[b] false".into())]);
     }
 
     #[test]

@@ -20,6 +20,11 @@ use am_protocol::{ClientResource, Value};
 pub enum Effect {
     /// The local player's health, set by a script.
     Health(f32),
+    /// A resource's map icon.
+    Blip {
+        resource: String,
+        op: am_client_script::BlipOp,
+    },
     /// Bring the local player back at a place.
     Revive {
         pos: [f32; 3],
@@ -408,6 +413,10 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
         Output::Voice(req) => Effect::Voice(req),
         Output::Health(h) => Effect::Health(h),
         Output::Revive { pos, heading } => Effect::Revive { pos, heading },
+        Output::Blip(op) => Effect::Blip {
+            resource: resource.to_owned(),
+            op,
+        },
         Output::AutoRespawn(on) => Effect::AutoRespawn {
             resource: resource.to_owned(),
             on,
