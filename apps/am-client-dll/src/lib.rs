@@ -84,6 +84,7 @@ mod popups;
 mod probe;
 #[cfg(windows)]
 mod remote;
+mod screens;
 pub mod scripts;
 mod text;
 #[cfg(windows)]
@@ -2077,7 +2078,12 @@ fn sync(
         }
         voice::set_listener(reading.map(|r| r.pos));
         voice::set_paused(paused);
+        let menus = screens::names(&screens::open());
         if let Ok(mut v) = view.lock() {
+            if v.menus != menus {
+                log.line(&format!("menus open: {menus:?}"));
+                v.menus = menus;
+            }
             v.pos = reading.map(|r| r.pos);
             v.heading = reading.map_or(0.0, |r| r.heading);
             v.speed = speed;
