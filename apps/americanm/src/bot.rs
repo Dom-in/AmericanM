@@ -75,6 +75,7 @@ pub fn run(
         let conn = s.conn.clone();
         let follow = !o.fixed;
         let seen = target.clone();
+        let moved = target.clone();
         tokio::spawn(async move {
             let mut last = Instant::now() - Duration::from_secs(2);
             while let Ok(d) = conn.read_datagram().await {
@@ -173,6 +174,13 @@ pub fn run(
                         None => println!("the server refused the car"),
                     }
                     *car_id.lock().unwrap() = id;
+                }
+                M::Teleport { pos } => {
+                    println!(
+                        "moved by the server to ({:.1}, {:.1}, {:.1})",
+                        pos[0], pos[1], pos[2]
+                    );
+                    *moved.lock().unwrap() = Some(pos);
                 }
                 _ => {}
             }

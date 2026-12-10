@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -242,6 +242,11 @@ pub enum ServerMsg {
     EntityMade {
         token: u32,
         id: Option<EntityId>,
+    },
+    /// A server script moved the receiver's character there
+    /// (`SetEntityCoords` on its ped).
+    Teleport {
+        pos: [f32; 3],
     },
 }
 
