@@ -17,8 +17,6 @@ const ACCOUNT_SKIP_NOW: [u8; 2] = [0xeb, 0x27];
 pub fn install(image: usize) -> Result<(), String> {
     // SAFETY: this build's code, checked before it is changed; no menu is
     // being built yet.
-    unsafe {
-        crate::hook::patch_bytes(image + ACCOUNT_SKIP, &ACCOUNT_SKIP_WAS, &ACCOUNT_SKIP_NOW)
-    }
-    .map_err(|e| format!("account tab branch: {e:?}"))
+    unsafe { crate::hook::patch_bytes(image + ACCOUNT_SKIP, &ACCOUNT_SKIP_WAS, &ACCOUNT_SKIP_NOW) }
+        .map_err(|e| format!("account tab branch: {e:?}"))
 }

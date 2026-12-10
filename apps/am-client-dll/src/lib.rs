@@ -85,9 +85,9 @@ mod probe;
 #[cfg(windows)]
 mod remote;
 mod screens;
+pub mod scripts;
 #[cfg(windows)]
 mod settings;
-pub mod scripts;
 mod text;
 #[cfg(windows)]
 mod ui;
