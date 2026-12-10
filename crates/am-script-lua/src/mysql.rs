@@ -477,7 +477,7 @@ local function api(kind)
         end,
     }, {
         __call = function(_, sql, params, cb)
-            run(kind, sql, params, cb)
+            return run(kind, sql, params, cb)
         end,
     })
 end
