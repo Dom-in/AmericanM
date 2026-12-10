@@ -16,7 +16,9 @@ const SCOPE_GRACE: Duration = Duration::from_secs(2);
 struct Players {
     me: PlayerId,
     names: BTreeMap<PlayerId, String>,
-    seen: HashMap<PlayerId, Instant>,
+    /// When each player's position last arrived, and where it was: position,
+    /// heading (radians from +y, counter-clockwise).
+    seen: HashMap<PlayerId, (Instant, [f32; 3], f32)>,
 }
 
 static PLAYERS: Mutex<Option<Players>> = Mutex::new(None);
@@ -52,23 +54,40 @@ pub fn name(id: PlayerId) -> Option<String> {
     with(|p| p.names.get(&id).cloned())
 }
 
-/// Players whose positions just arrived.
-pub fn seen(ids: impl IntoIterator<Item = PlayerId>) {
+/// Players whose positions just arrived: id, position, heading (radians
+/// from +y, counter-clockwise).
+pub fn seen(players: impl IntoIterator<Item = (PlayerId, [f32; 3], f32)>) {
     let now = Instant::now();
     with(|p| {
-        for id in ids {
+        for (id, pos, heading) in players {
             if p.names.contains_key(&id) {
-                p.seen.insert(id, now);
+                p.seen.insert(id, (now, pos, heading));
             }
         }
     });
+}
+
+/// The other players in this player's scope: id, position, heading.
+pub fn places(now: Instant) -> Vec<(PlayerId, [f32; 3], f32)> {
+    with(|p| {
+        let mut out: Vec<_> = p
+            .seen
+            .iter()
+            .filter(|(id, (t, _, _))| {
+                **id != p.me && now.saturating_duration_since(*t) <= SCOPE_GRACE
+            })
+            .map(|(id, (_, pos, h))| (*id, *pos, *h))
+            .collect();
+        out.sort_by_key(|o| o.0);
+        out
+    })
 }
 
 /// This player first, then the players in its scope, by id.
 pub fn active(now: Instant) -> Vec<(PlayerId, String)> {
     with(|p| {
         p.seen
-            .retain(|_, t| now.saturating_duration_since(*t) <= SCOPE_GRACE);
+            .retain(|_, (t, _, _)| now.saturating_duration_since(*t) <= SCOPE_GRACE);
         let mut out = Vec::new();
         if let Some(n) = p.names.get(&p.me) {
             out.push((p.me, n.clone()));
@@ -93,11 +112,17 @@ mod tests {
         joined(5, "Bob".into());
         let now = Instant::now();
         assert_eq!(active(now), [(2, "Me".into())]);
-        seen([1, 5, 9]);
+        seen([1, 2, 5, 9].map(|id| (id, [id as f32, 0.0, 0.0], 0.5)));
         assert_eq!(
             active(Instant::now()),
             [(2, "Me".into()), (1, "Ann".into()), (5, "Bob".into())]
         );
+        // Others only, known players only.
+        assert_eq!(
+            places(Instant::now()),
+            [(1, [1.0, 0.0, 0.0], 0.5), (5, [5.0, 0.0, 0.0], 0.5)]
+        );
+        assert!(places(now + SCOPE_GRACE * 3).is_empty());
         left(1);
         assert_eq!(active(Instant::now()).len(), 2);
         assert_eq!(name(5).as_deref(), Some("Bob"));
