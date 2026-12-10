@@ -334,7 +334,7 @@ the players that can see it.
 | Function | Notes |
 |---|---|
 | `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
-| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored |
+| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`; it is put back when the server moves it. It does not walk or react yet |
 | `CreateObject(model, x, y, z)` | |
 | `DeleteEntity(id)` | true if it existed |
 | `DoesEntityExist(id)` | |
