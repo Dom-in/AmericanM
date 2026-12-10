@@ -444,6 +444,8 @@ struct Net {
     waiting: std::collections::HashMap<EntityId, (u32, std::time::Instant)>,
     /// Requests whose entity went away meanwhile: the car becomes a spare.
     orphans: Vec<u32>,
+    /// Our cars a server script moved (`MoveEntity`), to be put there.
+    moves: Vec<(EntityId, [f32; 3])>,
     /// Creations tried per entity (one that keeps failing is let be).
     tries: std::collections::HashMap<EntityId, u32>,
     last_status: Option<std::time::Instant>,
@@ -456,6 +458,12 @@ static NET: Mutex<Option<Net>> = Mutex::new(None);
 fn net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     let mut g = NET.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Net::default))
+}
+
+/// A server script moved a car we simulate: it is put there on the next
+/// frame (and so is anyone in it).
+pub fn move_own(id: EntityId, pos: [f32; 3]) {
+    net(|n| n.moves.push((id, pos)));
 }
 
 /// Other players' cars shown here: (the player who drives them, game handle).
@@ -620,6 +628,16 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
     let mem = &am_memscan::SelfProcess;
     let mut g = NET.lock().unwrap_or_else(|e| e.into_inner());
     let n = g.get_or_insert_with(Net::default);
+    for (id, pos) in std::mem::take(&mut n.moves) {
+        if let Some((record, handle)) = n.own.key_of(id)
+            && alive(record, handle)
+        {
+            teleport(record, pos);
+            // SAFETY: a live car of ours, on the main thread.
+            unsafe { wake(record) };
+            note(format!("car {id} moved by the server to {pos:?}"));
+        }
+    }
     // Every car the server has in our scope but those our game made (a
     // script's car we own is made here, then simulated by us).
     let mut owners = std::collections::HashMap::new();

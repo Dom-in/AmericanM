@@ -1023,6 +1023,9 @@ impl Sim {
             .collect();
         let mut msgs: Vec<(PlayerId, ServerMsg)> = Vec::new();
         let mut owner_events = Vec::new();
+        for (owner, id, pos) in std::mem::take(&mut hub.moves) {
+            msgs.push((owner, ServerMsg::MoveEntity { id, pos }));
+        }
         for c in hub.registry.rebalance(&viewers, entities::FOCUS_RADIUS) {
             if let entities::Change::Owner { id, owner, old } = c {
                 for (pid, p) in &self.players {
@@ -1055,7 +1058,10 @@ impl Sim {
                 .known()
                 .filter_map(|id| {
                     let e = hub.registry.get(id)?;
-                    (e.owner != Some(*pid)).then_some((id, e.state))
+                    // Only cars are simulated by their owner; peds and objects
+                    // stand where the server has them, for the owner too.
+                    (e.owner != Some(*pid) || e.kind != am_protocol::EntityKind::Vehicle)
+                        .then_some((id, e.state))
                 })
                 .collect();
             states.sort_unstable_by_key(|(id, _)| *id);

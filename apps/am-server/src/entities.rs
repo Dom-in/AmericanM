@@ -220,6 +220,23 @@ impl Registry {
         }
     }
 
+    /// Puts an entity at `pos`, standing still (a server script's
+    /// `SetEntityCoords`). A car a player simulates is theirs to move: that
+    /// player is returned, to be told; everything else changes here, and its
+    /// state counts up so every client moves its copy. `None`: no such entity.
+    pub fn move_to(&mut self, id: EntityId, pos: [f32; 3]) -> Option<Option<PlayerId>> {
+        let e = self.entities.get_mut(&id)?;
+        e.state.pos = pos;
+        e.state.vel = [0.0; 3];
+        if e.kind == EntityKind::Vehicle
+            && let Some(owner) = e.owner
+        {
+            return Some(Some(owner));
+        }
+        e.state.seq = e.state.seq.wrapping_add(1);
+        Some(None)
+    }
+
     /// Moves an entity to another routing bucket (its owner is checked at
     /// the next [`Registry::rebalance`]).
     pub fn set_bucket(&mut self, id: EntityId, bucket: u32) -> bool {
@@ -376,6 +393,9 @@ pub struct Hub {
     pub registry: Registry,
     /// Every player's bucket (0 unless a script moved them).
     pub buckets: std::collections::HashMap<PlayerId, u32>,
+    /// Cars scripts moved that players simulate: the player to tell, the
+    /// car and where.
+    pub moves: Vec<(PlayerId, EntityId, [f32; 3])>,
 }
 
 impl Hub {
@@ -457,6 +477,18 @@ impl am_script_lua::EntityHost for Host {
 
     fn entity_bucket(&self, id: EntityId) -> Option<u32> {
         self.hub().registry.get(id).map(|e| e.bucket)
+    }
+
+    fn set_coords(&self, id: EntityId, pos: [f32; 3]) -> bool {
+        let mut hub = self.hub();
+        match hub.registry.move_to(id, pos) {
+            Some(Some(owner)) => {
+                hub.moves.push((owner, id, pos));
+                true
+            }
+            Some(None) => true,
+            None => false,
+        }
     }
 
     fn set_entity_bucket(&self, id: EntityId, bucket: u32) -> bool {
@@ -627,6 +659,39 @@ mod tests {
         assert!(!r.update(id, 1, s(501)), "the old owner is ignored");
     }
 
+    #[test]
+    fn scripts_move_entities_and_owned_cars_through_their_owner() {
+        let mut r = Registry::new();
+        let free = r.create(car([0.0; 3], None, Orphan::Keep)).unwrap();
+        let driven = r.create(car([0.0; 3], Some(4), Orphan::Keep)).unwrap();
+        let ped = r
+            .create(Entity {
+                kind: EntityKind::Ped,
+                ..car([0.0; 3], Some(4), Orphan::Keep)
+            })
+            .unwrap();
+        let to = [10.0, 20.0, 30.0];
+        // Nobody simulates it: moved here, and clients see a new state.
+        assert_eq!(r.move_to(free, to), Some(None));
+        assert_eq!(r.get(free).unwrap().state.pos, to);
+        assert_eq!(r.get(free).unwrap().state.seq, 1);
+        // Player 4 drives it: they are told, and their next state counts.
+        assert_eq!(r.move_to(driven, to), Some(Some(4)));
+        assert_eq!(r.get(driven).unwrap().state.seq, 0);
+        assert!(r.update(
+            driven,
+            4,
+            EntityState {
+                seq: 1,
+                pos: to,
+                ..Default::default()
+            }
+        ));
+        // Peds are not simulated by their owner: moved here.
+        assert_eq!(r.move_to(ped, to), Some(None));
+        assert_eq!(r.get(ped).unwrap().state.pos, to);
+        assert_eq!(r.move_to(999, to), None);
+    }
     #[test]
     fn orphans_are_deleted_or_kept_per_mode_and_kept_ones_get_an_owner_back() {
         let mut r = Registry::new();

@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -246,6 +246,12 @@ pub enum ServerMsg {
     /// A server script moved the receiver's character there
     /// (`SetEntityCoords` on its ped).
     Teleport {
+        pos: [f32; 3],
+    },
+    /// A server script moved a car the receiver simulates (`SetEntityCoords`):
+    /// it puts the car there and carries on from there.
+    MoveEntity {
+        id: EntityId,
         pos: [f32; 3],
     },
 }
