@@ -59,6 +59,8 @@ pub struct Target {
 
 /// After this long (s) without a state, a character stops walking.
 const STALE: f32 = 1.0;
+/// How long getting in or out of a car holds before it can change back.
+const SEAT_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// How fast (m/s, horizontal) a character's walk plays: its player's
 /// speed, or none once the states have stopped coming.
@@ -96,6 +98,8 @@ struct State {
     ordered: HashMap<u32, (std::time::Instant, [f32; 3], f32)>,
     /// The car each character sits in.
     seated: HashMap<u32, crate::vehicles::Car>,
+    /// When each character last got in or out (see `SEAT_SETTLE`).
+    seat_changed: HashMap<u32, std::time::Instant>,
     /// The walk speed each character was last shown at.
     speeds: HashMap<u32, f32>,
     /// Each player's recent states, played back (`interp`), and the
@@ -133,6 +137,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         peds: HashMap::new(),
         placed: HashMap::new(),
         seated: HashMap::new(),
+        seat_changed: HashMap::new(),
         ordered: HashMap::new(),
         speeds: HashMap::new(),
         tracks: HashMap::new(),
@@ -418,7 +423,16 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     // Wider once in, so a lagging car does not throw them out.
                     let reach = if s.seated.contains_key(&id) { 8.0 } else { 3.0 };
                     let car = crate::vehicles::driven_by(id, pose.pos, reach);
-                    if car != s.seated.get(&id).copied() {
+                    let seated = s.seated.get(&id).copied();
+                    // A car shoved by a crash can be far from the driver for a
+                    // moment: in or out holds for a while, unless the car is gone.
+                    let settling = s
+                        .seat_changed
+                        .get(&id)
+                        .is_some_and(|t| now.duration_since(*t) < SEAT_SETTLE);
+                    let gone = seated.is_some_and(|(v, h)| !crate::vehicles::alive(v, h));
+                    if car != seated && (!settling || gone) {
+                        s.seat_changed.insert(id, now);
                         // SAFETY: a character we made and a live car we show,
                         // on the main thread.
                         match car {
@@ -427,7 +441,16 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         }
                         s.notes.push(match car {
                             Some((c, _)) => format!("player {id} sits in car {c:#x}"),
-                            None => format!("player {id} is out of the car"),
+                            None => format!(
+                                "player {id} is out of the car ({})",
+                                seated.and_then(crate::vehicles::shown_pos).map_or(
+                                    "gone".into(),
+                                    |c| format!(
+                                        "{:.1} m away",
+                                        (c[0] - pose.pos[0]).hypot(c[1] - pose.pos[1])
+                                    )
+                                )
+                            ),
                         });
                         match car {
                             Some(c) => s.seated.insert(id, c),
@@ -435,7 +458,8 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         };
                         s.placed.remove(&id);
                     }
-                    if car.is_some() {
+                    // In a car (or held in one): the game moves the character.
+                    if s.seated.contains_key(&id) {
                         continue;
                     }
                     let to = pose.pos;
