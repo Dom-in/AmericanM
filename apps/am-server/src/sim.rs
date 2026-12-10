@@ -100,6 +100,8 @@ struct Stats {
     tick_max: Duration,
     inbound: u64,
     since: Option<Instant>,
+    /// The server's UDP byte totals (sent, received) at `since`.
+    net: (u64, u64),
 }
 
 pub struct Sim {
@@ -125,6 +127,10 @@ pub struct Sim {
     weather: String,
     world_sent: Instant,
     stats: Stats,
+    /// How long each resource's scripts ran since `resmon` last showed it
+    /// (an export call counts for its caller).
+    script_time: BTreeMap<String, Duration>,
+    script_since: Instant,
     quit: bool,
     /// ConVars and state bags, shared by every resource.
     store: SharedStore,
@@ -326,6 +332,8 @@ impl Sim {
                 since: Some(Instant::now()),
                 ..Default::default()
             },
+            script_time: BTreeMap::new(),
+            script_since: Instant::now(),
             quit: false,
             store,
             hub: SharedHub::default(),
@@ -1164,7 +1172,9 @@ impl Sim {
                 }
                 accepted |= res.lua.has_handlers(&name);
                 res.lua.set_world(world.clone());
+                let t = Instant::now();
                 let (acts, errs) = res.lua.dispatch(&name, source, &args);
+                *self.script_time.entry(r.clone()).or_default() += t.elapsed();
                 for e in errs {
                     warn!(resource = %r, event = %name, "script error: {e}");
                 }
@@ -1201,7 +1211,9 @@ impl Sim {
                 continue;
             }
             res.lua.set_world(world.clone());
+            let t = Instant::now();
             let (acts, errs) = res.lua.tick(now);
+            *self.script_time.entry(r.clone()).or_default() += t.elapsed();
             for e in errs {
                 warn!(resource = %r, "script thread stopped: {e}");
             }
@@ -1367,7 +1379,10 @@ impl Sim {
         let world = self.world();
         let res = &self.running[&owner];
         res.lua.set_world(world);
-        if let Some((mut actions, err)) = res.lua.run_command(&name, source, &args, line.trim()) {
+        let t = Instant::now();
+        let ran = res.lua.run_command(&name, source, &args, line.trim());
+        *self.script_time.entry(owner.clone()).or_default() += t.elapsed();
+        if let Some((mut actions, err)) = ran {
             if let Some(e) = err {
                 warn!(resource = %owner, command = %name, "script error: {e}");
             }
@@ -1600,6 +1615,15 @@ impl Sim {
 
     // ----- console -----
 
+    /// The server's UDP byte totals so far: (sent, received).
+    fn net_totals(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.shared.sent.load(Relaxed),
+            self.shared.received.load(Relaxed),
+        )
+    }
+
     fn console(&mut self, line: &str) {
         let (cmd, args) = split_command(line);
         let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
@@ -1608,7 +1632,7 @@ impl Sim {
             "" => {}
             "help" => info!(
                 "commands: status, players, time [HH[:MM]], timescale <ms>, weather <name>, say <text>, kick <id> [reason], ban <id> [reason], unban <key:...>, \
-                 set|setr <convar> <value>, convars, state,                  resources, start|stop|restart|ensure <resource>, refresh, add_ace|remove_ace <who> <permission> allow, add_principal|remove_principal <who> group.<name>, perf, quit; anything else runs a resource command"
+                 set|setr <convar> <value>, convars, state, resources, start|stop|restart|ensure <resource>, refresh, add_ace|remove_ace <who> <permission> allow, add_principal|remove_principal <who> group.<name>, perf, resmon, quit; anything else runs a resource command"
             ),
             "set" | "setr" => {
                 let r = self
@@ -1802,6 +1826,36 @@ impl Sim {
                     None => {}
                 }
             }
+            "resmon" => {
+                let secs = self.script_since.elapsed().as_secs_f64().max(1e-3);
+                let mut rows: Vec<_> = self
+                    .order
+                    .iter()
+                    .map(|r| {
+                        let ms = self
+                            .script_time
+                            .get(r)
+                            .map_or(0.0, |d| d.as_secs_f64() * 1e3);
+                        let res = &self.running[r];
+                        let mem = res.lua.memory_used()
+                            + res
+                                .js
+                                .as_ref()
+                                .map_or(0, am_script_js::JsResource::memory_used);
+                        (ms / secs, mem, r)
+                    })
+                    .collect();
+                rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+                info!("resource                  ms/s   memory, Lua and JS (last {secs:.0} s)");
+                for (ms, mem, r) in rows {
+                    info!(
+                        "{r:<24} {ms:>6.2} {:>7.1} MiB",
+                        mem as f64 / (1 << 20) as f64
+                    );
+                }
+                self.script_time.clear();
+                self.script_since = Instant::now();
+            }
             "perf" => {
                 let s = &self.stats;
                 let secs = s.since.map_or(1.0, |t| t.elapsed().as_secs_f64()).max(1e-3);
@@ -1816,16 +1870,21 @@ impl Sim {
                     .values()
                     .filter_map(|r| r.js.as_ref().map(am_script_js::JsResource::memory_used))
                     .sum();
+                let net = self.net_totals();
+                let kib = |now: u64, then: u64| now.saturating_sub(then) as f64 / 1024.0 / secs;
                 info!(
-                    "ticks {} | tick avg {avg:.3} ms, max {:.3} ms | inbound {:.1}/s | lua memory {:.1} MiB | js memory {:.1} MiB",
+                    "ticks {} | tick avg {avg:.3} ms, max {:.3} ms | inbound {:.1}/s | network out {:.1} KiB/s, in {:.1} KiB/s | lua memory {:.1} MiB | js memory {:.1} MiB",
                     s.ticks,
                     s.tick_max.as_secs_f64() * 1e3,
                     s.inbound as f64 / secs,
+                    kib(net.0, s.net.0),
+                    kib(net.1, s.net.1),
                     lua_mb as f64 / (1 << 20) as f64,
                     js_mb as f64 / (1 << 20) as f64
                 );
                 self.stats = Stats {
                     since: Some(Instant::now()),
+                    net,
                     ..Default::default()
                 };
             }
