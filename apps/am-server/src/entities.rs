@@ -71,6 +71,8 @@ pub struct Entity {
     pub radius: Option<f32>,
     /// The player whose game made it (`None`: a server script).
     pub creator: Option<PlayerId>,
+    /// The resource whose script made it: deleted when that resource stops.
+    pub resource: Option<String>,
 }
 
 impl Entity {
@@ -165,6 +167,20 @@ impl Registry {
         self.entities.remove(&id)
     }
 
+    /// Deletes the entities a resource's scripts made (it stopped).
+    pub fn remove_resource(&mut self, resource: &str) -> Vec<EntityId> {
+        let ids: Vec<EntityId> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.resource.as_deref() == Some(resource))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.entities.remove(id);
+        }
+        ids
+    }
+
     /// Registers an entity `player`'s game made (its car): the player owns
     /// it, in its bucket; it goes when the player leaves. Only vehicles,
     /// with a plausible state, at most [`CLIENT_MAX`] per player.
@@ -196,6 +212,7 @@ impl Registry {
             orphan: Orphan::DeleteOnDisconnect,
             radius: None,
             creator: Some(player),
+            resource: None,
         })
     }
 
@@ -417,12 +434,16 @@ impl Hub {
 
 pub type SharedHub = std::sync::Arc<std::sync::Mutex<Hub>>;
 
-/// What scripts reach: [`am_script_lua::EntityHost`] over the hub.
-pub struct Host(pub SharedHub);
+/// What one resource's scripts reach: [`am_script_lua::EntityHost`] over
+/// the hub. Entities it creates are marked as the resource's.
+pub struct Host {
+    pub hub: SharedHub,
+    pub resource: String,
+}
 
 impl Host {
     fn hub(&self) -> std::sync::MutexGuard<'_, Hub> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.hub.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -452,6 +473,7 @@ impl am_script_lua::EntityHost for Host {
             orphan: Orphan::Keep,
             radius: None,
             creator: None,
+            resource: Some(self.resource.clone()),
         })
     }
 
@@ -539,6 +561,7 @@ mod tests {
             orphan,
             radius: None,
             creator: None,
+            resource: None,
         }
     }
 
@@ -659,6 +682,23 @@ mod tests {
         assert!(!r.update(id, 1, s(501)), "the old owner is ignored");
     }
 
+    #[test]
+    fn a_stopped_resource_takes_its_entities_along() {
+        let mut r = Registry::new();
+        let made_by = |resource: Option<&str>| Entity {
+            resource: resource.map(str::to_owned),
+            ..car([0.0; 3], None, Orphan::Keep)
+        };
+        let a = r.create(made_by(Some("cars"))).unwrap();
+        let b = r.create(made_by(Some("peds"))).unwrap();
+        let c = r.create(made_by(Some("cars"))).unwrap();
+        let players = r.create(made_by(None)).unwrap();
+        let mut gone = r.remove_resource("cars");
+        gone.sort_unstable();
+        assert_eq!(gone, [a, c]);
+        assert!(r.get(b).is_some() && r.get(players).is_some());
+        assert!(r.remove_resource("cars").is_empty());
+    }
     #[test]
     fn scripts_move_entities_and_owned_cars_through_their_owner() {
         let mut r = Registry::new();
