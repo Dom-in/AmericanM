@@ -8,8 +8,12 @@ players near you hear you, quieter the farther they are.
 - **Push-to-talk: N.** Hold it to talk. Change it in `keybinds.txt`
   (`push_to_talk = CapsLock`, for example). It does nothing while a page has
   the keyboard (chat, console).
-- While your voice goes out, a microphone shows on the left of the screen;
-  the names of other players talking show under it.
+- **Range: F11** steps through Whisper (5 m), Normal (15 m) and Shouting
+  (30 m). Change the key with `voice_range` in `keybinds.txt`. A script can
+  set another range (`NetworkSetTalkerProximity`).
+- Bottom right, small text shows the range (`Voice: Normal`); it lights up
+  while your voice goes out. The names of other players talking show above
+  it.
 - `voice.txt` in the AmericanM folder (`key = value` lines, `#` comments):
 
   | Setting | Default | |
@@ -31,7 +35,8 @@ players near you hear you, quieter the farther they are.
   in `voice.txt` (then only while the gate hears speech).
 - The microphone stream stays open during a session (so the first word is
   not cut off), but samples not sent are thrown away at once.
-- The on-screen microphone shows whenever your voice goes out.
+- The `Voice:` text in the bottom right lights up whenever your voice goes
+  out.
 - Nothing is recorded: no voice is written to disk, on the client or the
   server. The server only forwards frames; it does not decode them.
 

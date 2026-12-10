@@ -138,6 +138,7 @@ const K_NUM4: u8 = 0x64;
 const K_NUM5: u8 = 0x65;
 const K_NUM6: u8 = 0x66;
 const K_NUM8: u8 = 0x68;
+const K_F11: u8 = 0x7a;
 
 /// Every action, with the default keys: GTA V's PC layout, on this game's
 /// pad buttons (checked in game: A jumps and climbs, X held sprints).
@@ -193,6 +194,7 @@ pub const ACTIONS: &[Action] = &[
     act("map", PLAYING, Out::Button(VIEW), b"M"),
     // Voice chat: read by the voice thread, not the game.
     act("push_to_talk", PLAYING | MENUS, Out::Held, b"N"),
+    act("voice_range", PLAYING, Out::Held, &[K_F11]),
     // Menus.
     act("menu_accept", MENUS, Out::Button(A), &[K_ENTER]),
     act("menu_back", MENUS, Out::Button(B), &[K_BACK, K_ESC]),
