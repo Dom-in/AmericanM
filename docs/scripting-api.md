@@ -337,8 +337,22 @@ MySQL.query("SELECT name, money FROM characters WHERE money > ?", { 1000 }, func
 end)
 ```
 
+JavaScript server scripts have the same `MySQL` with oxmysql's JavaScript
+names: `query`, `single`, `scalar`, `insert`, `update`, `transaction`,
+`prepare`, `execute` and `ready` each return a promise (and also take a
+callback); a failed query rejects it with an `Error`. Rows are objects,
+lists are arrays.
+
+```js
+onNet("rp:balance", async () => {
+    const player = source;
+    const money = await MySQL.scalar("SELECT money FROM characters WHERE owner = ?", [GetPlayerIdentifierByType(player, "key")]);
+    emitNet("rp:balance", player, money);
+});
+```
+
 The connection has no TLS, so keep the database on the same machine or
-network. JavaScript and C# resources cannot reach it yet.
+network. C# resources cannot reach it yet.
 
 ### Permissions
 

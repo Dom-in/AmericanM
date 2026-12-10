@@ -129,6 +129,29 @@ const PRELUDE: &str = r#"
 
     Object.defineProperty(g, "source", { get: () => get("source"), configurable: true });
 
+    // Server scripts: the database with oxmysql's JavaScript names; each
+    // call returns a promise and also takes a callback.
+    if (call("__js_has_mysql")) {
+        const run = (kind) => (sql, params, cb) => {
+            if (typeof params === "function") { cb = params; params = undefined; }
+            return new Promise((resolve, reject) => call("__js_mysql", kind, sql, params,
+                (result) => { if (cb) cb(result); resolve(result); },
+                (error) => {
+                    if (kind === "transaction" && cb) cb(false);
+                    reject(new Error(String(error)));
+                }));
+        };
+        g.MySQL = {
+            query: run("query"), single: run("single"), scalar: run("scalar"),
+            insert: run("insert"), update: run("update"), transaction: run("transaction"),
+            prepare: run("query"), execute: run("query"),
+            ready: (cb) => new Promise((resolve) => call("__js_mysql_ready", () => {
+                if (cb) cb();
+                resolve();
+            })),
+        };
+    }
+
     const print = (...a) => call("print", ...a.map((v) => typeof v === "string" ? v : JSON.stringify(v)));
     g.console = { log: print, info: print, warn: print, error: print, debug: print };
 })();
@@ -138,6 +161,9 @@ const PRELUDE: &str = r#"
 const LUA_HELPERS: &str = r#"
 function __js_export_add(name, fn) exports(name, fn) end
 function __js_export_call(resource, name, ...) return exports[resource][name](...) end
+function __js_has_mysql() return type(rawget(_G, "MySQL")) == "table" end
+function __js_mysql(kind, sql, params, ok, fail) MySQL[kind](sql, params):next(ok, fail) end
+function __js_mysql_ready(cb) MySQL.ready(cb) end
 "#;
 
 /// A JavaScript function kept for Lua. QuickJS values are not `Send`, but
