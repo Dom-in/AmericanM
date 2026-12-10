@@ -112,7 +112,7 @@ What FiveM does, and what carries over to AmericanM:
 | Permissions | ACE: principals, groups, `add_ace`, `IsPlayerAceAllowed` | Same idea (`am-server/src/perms.rs`) |
 | Identity | Cfx.re and Rockstar tickets, identifiers (license, steam, discord) | Ed25519 key per player; challenge-response; no central service |
 | Server list | Master list with heartbeats, join codes | Direct query done; a master list is milestone M5 |
-| Tools | txAdmin, resmon, profiler | Server console `perf` done; more planned |
+| Tools | txAdmin, resmon, profiler | Server console `perf` (tick time, events, network, script memory) and `resmon` (time and memory per resource) done; more planned |
 | Licence and ownership | Custom licence (GitHub reports "Other"); Cfx.re has been part of Rockstar Games since 2023 | **No FiveM code is used**, only architectural ideas |
 
 ## The game's own online code (checked 2026-12-08, build b99f876b)

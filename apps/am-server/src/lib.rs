@@ -93,6 +93,9 @@ pub(crate) struct Shared {
     /// Files clients may download, by BLAKE3.
     pub files: RwLock<HashMap<[u8; 32], PathBuf>>,
     pub password: Option<String>,
+    /// UDP bytes sent and received over all connections, for `perf`.
+    pub sent: std::sync::atomic::AtomicU64,
+    pub received: std::sync::atomic::AtomicU64,
 }
 
 pub struct ServerHandle {
@@ -154,6 +157,8 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
         }),
         files: RwLock::new(HashMap::new()),
         password: cfg.password.clone(),
+        sent: Default::default(),
+        received: Default::default(),
     });
     let (tx, rx) = std::sync::mpsc::channel();
     runtime.spawn(net::accept_loop(endpoint, shared.clone(), tx.clone()));

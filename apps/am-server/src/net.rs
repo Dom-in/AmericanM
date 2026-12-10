@@ -136,13 +136,16 @@ async fn session(
     };
     write_frame(&mut send, &welcome).await?;
 
+    // UDP bytes of this connection already added to the server's totals.
+    let mut counted = (0, 0);
     let reason = tokio::select! {
         r = read_control(recv, player, &inbound) => r,
         r = read_states(&conn, player, &inbound) => r,
         r = serve_files(&conn, &shared) => r,
         r = write_out(send, &conn, out_rx) => r,
-        r = measure_ping(&conn, &ping) => r,
+        r = measure_ping(&conn, &ping, &shared, &mut counted) => r,
     };
+    count_traffic(&conn, &shared, &mut counted);
     let _ = inbound.send(Inbound::Left {
         player,
         reason: reason.clone(),
@@ -281,11 +284,31 @@ async fn write_out(
 }
 
 /// Keeps `ping` at the connection's round-trip time (ms), once a second,
-/// for `GetPlayerPing`. Never ends by itself.
-async fn measure_ping(conn: &Connection, ping: &std::sync::atomic::AtomicU32) -> String {
+/// for `GetPlayerPing`, and adds its traffic to the server's totals. Never
+/// ends by itself.
+async fn measure_ping(
+    conn: &Connection,
+    ping: &std::sync::atomic::AtomicU32,
+    shared: &Shared,
+    counted: &mut (u64, u64),
+) -> String {
     loop {
+        count_traffic(conn, shared, counted);
         let ms = u32::try_from(conn.rtt().as_millis()).unwrap_or(u32::MAX);
         ping.store(ms, std::sync::atomic::Ordering::Relaxed);
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
+}
+
+/// Adds what `conn` sent and received since the last call to the server's
+/// totals.
+fn count_traffic(conn: &Connection, shared: &Shared, counted: &mut (u64, u64)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = conn.stats();
+    let (tx, rx) = (s.udp_tx.bytes, s.udp_rx.bytes);
+    shared.sent.fetch_add(tx.saturating_sub(counted.0), Relaxed);
+    shared
+        .received
+        .fetch_add(rx.saturating_sub(counted.1), Relaxed);
+    *counted = (tx, rx);
 }
