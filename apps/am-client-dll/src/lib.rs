@@ -31,6 +31,8 @@ mod anim;
 mod blips;
 #[cfg(windows)]
 pub mod boot;
+#[cfg(windows)]
+mod camera;
 pub mod car;
 #[cfg(windows)]
 mod console;
@@ -1669,6 +1671,7 @@ fn script_loop(
             {
                 v.pressed = input::pressed().into_iter().map(str::to_owned).collect();
                 v.voice = voice::view();
+                v.camera = camera::read(boot::image());
             }
             v.players = players::active(Instant::now());
         }
