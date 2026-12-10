@@ -409,6 +409,8 @@ after the call.
 | `AddBlipForCoord(x, y, z)`, `SetBlipSprite(blip, style)`, `SetBlipColour(blip, colour)`, `SetBlipScale(blip, scale)`, `RemoveBlip(blip)`, `DoesBlipExist(blip)` | Map icons on the pause map and the minimap, drawn by the game. A blip starts as a dot; a style (hash or name) changes the icon, see [SET_BLIP_SPRITE](../natives/HUD/SET_BLIP_SPRITE.md). Colours are numbered as FiveM's common ones ([SET_BLIP_COLOUR](../natives/HUD/SET_BLIP_COLOUR.md)). A resource's blips go when it stops. No names yet (#91) |
 | `SetGameDeathScreenEnabled(enabled)` | The game's own death screen (its big word in the middle) on for this resource. Off by default (sandbox); back off when the resource stops. The red filter at death is not part of it |
 | `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
+| `GetGameplayCamCoord()`, `GetGameplayCamRot()`, `GetGameplayCamFov()` (and their `GetFinalRenderedCam…` names) | The camera the game drew its last frame with: a `vector3` position, a `vector3` rotation in degrees (pitch, roll, yaw), and the vertical field of view in degrees |
+| `World3dToScreen2d(x, y, z)`, `GetScreenCoordFromWorldCoord(x, y, z)` | Where a point (or a `vector3`) shows on screen: `true, x, y` with x and y from 0 to 1 across the window, else `false, -1, -1`. For NUI labels over places and entities |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
 | `DoesEntityExist(id)`, `GetEntityCoords(id)`, `GetEntityHeading(id)`, `GetEntityModel(id)`, `GetEntityType(id)`, `NetworkGetEntityOwner(id)` | As on the server, from this client's copy: positions are what the owner last sent. Clients cannot create, delete or move entities, or change buckets |
 | `PlayerPedId()`, `GetPlayerPed(-1)`, `PlayerId()` | FiveM's names for this player's character and this player (`GetPlayerServerId(PlayerId())` works). The entity functions take the ped too: `GetEntityCoords`, `GetEntityHeading` (degrees, 0 north, counter-clockwise), `GetEntitySpeed`, `GetEntityType` (1), `DoesEntityExist`, `IsPedInAnyVehicle(ped, false)`, `IsEntityDead(ped)`, `IsPedDeadOrDying(ped, true)` (both as `IsPlayerDead()`), `GetEntityHealth(ped)` (130 for a fresh character, 0 dead; as `GetPlayerHealth()`), `SetEntityHealth(ped, health)` (0 to 10000, does not revive; as `SetPlayerHealth`) and `SetEntityCoords(ped, x, y, z)` (as `SetPlayerCoords`; other entities cannot be moved from a client) |
@@ -667,10 +669,11 @@ Functions can't be sent.
 
 ## Not available yet
 
-Anything that acts on the game world on the client, such as spawning
-vehicles or peds in the game (the server already tracks them, see
-[Entities and routing buckets](#entities-and-routing-buckets)),
-teleporting other players, setting the weather from a script, or playing animations. The game's own
+Most things that act on the game world from a client script, such as
+spawning a car only for this player, teleporting other players, setting
+the weather from a script, or playing animations. (Cars and peds a
+server script makes do show in the game: see
+[Entities and routing buckets](#entities-and-routing-buckets).) The game's own
 gameplay systems are switched off in the sandbox. Functions for these
 arrive as the matching game functions are found and tested, never as
 stubs.
