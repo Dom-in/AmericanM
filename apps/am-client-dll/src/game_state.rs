@@ -309,16 +309,22 @@ fn vehicle_seat_comp(r: &R, base: usize, veh_handle: u32) -> Option<usize> {
     ecs_slot(r, ent_idx, stride, map, pools, slot as usize)
 }
 
+fn driver(r: &R, base: usize, veh: usize) -> Option<usize> {
+    let seats = vehicle_seat_comp(r, base, r.u32(veh + 0x9c)?)? + 0x40;
+    let driver_seat = r.u8(seats)? as usize;
+    if driver_seat > 0x0f {
+        return None;
+    }
+    ped_from_pool_ref(r, base, r.u32(seats + 0x44 + driver_seat * 4)?)
+}
+
 fn is_driver(r: &R, base: usize, veh: usize, player: usize) -> bool {
-    let driver = || {
-        let seats = vehicle_seat_comp(r, base, r.u32(veh + 0x9c)?)? + 0x40;
-        let driver_seat = r.u8(seats)? as usize;
-        if driver_seat > 0x0f {
-            return None;
-        }
-        ped_from_pool_ref(r, base, r.u32(seats + 0x44 + driver_seat * 4)?)
-    };
-    driver() == Some(player)
+    driver(r, base, veh) == Some(player)
+}
+
+/// The character in a vehicle's driver's seat, if any.
+pub fn driver_of(mem: &dyn Memory, base: usize, veh: usize) -> Option<usize> {
+    driver(&R(mem), base, veh)
 }
 
 fn is_aircraft(r: &R, veh: usize) -> bool {

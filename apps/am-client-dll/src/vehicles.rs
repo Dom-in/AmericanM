@@ -444,6 +444,8 @@ struct Net {
     /// Creations tried per entity (one that keeps failing is let be).
     tries: std::collections::HashMap<EntityId, u32>,
     last_status: Option<std::time::Instant>,
+    /// Our cars with nobody at the wheel, as last update.
+    empty: std::collections::HashMap<EntityId, Empty>,
 }
 
 static NET: Mutex<Option<Net>> = Mutex::new(None);
@@ -676,6 +678,9 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
     }
     for (id, model, state, mine) in wanted {
         if own_ids.contains(&id) {
+            if let Some(v) = n.own.record_of(id) {
+                hold_if_driverless(image, id, v, &mut n.empty, teleport);
+            }
             continue;
         }
         let rows = car::rows(state.rot);
@@ -813,6 +818,96 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
     }
 }
 
+/// The title sometimes drives a car of ours off along the road by itself,
+/// with nobody in it (one put down on a traffic lane, at random). It then
+/// moves the car without a physics body; a body-less car otherwise only
+/// falls (or stands asleep). Such a car is put back where it stood and
+/// woken; one with a body that speeds up with nobody at the wheel is
+/// stopped (pushed or hit, it only slows down).
+fn hold_if_driverless(
+    image: usize,
+    id: EntityId,
+    veh: usize,
+    empty: &mut std::collections::HashMap<EntityId, Empty>,
+    teleport: &dyn Fn(usize, [f32; 3]),
+) {
+    let mem = &am_memscan::SelfProcess;
+    let handle = read::<u32>(veh + HANDLE).unwrap_or(0);
+    let driven = crate::game_state::driver_of(mem, image, veh).is_some();
+    let Some(c) = car::read(mem, veh).filter(|_| !driven && alive(veh, handle)) else {
+        empty.remove(&id);
+        return;
+    };
+    let body = car::body(mem, veh).is_some();
+    let speed = c.vel[0].hypot(c.vel[1]);
+    let last = empty.get(&id).copied();
+    let mut now = Empty {
+        rest: c.pos,
+        rows: c.rows,
+        speed,
+    };
+    let why = match last {
+        // Without a body only falling is its own doing.
+        Some(l) if !body => {
+            now.rest = [l.rest[0], l.rest[1], c.pos[2]];
+            now.rows = l.rows;
+            if (c.pos[0] - l.rest[0]).hypot(c.pos[1] - l.rest[1]) > DRIVEN_OFF {
+                teleport(veh, now.rest);
+                // SAFETY: a live vehicle of ours, on the main thread.
+                unsafe {
+                    set_rows(veh, &l.rows);
+                    wake(veh);
+                }
+                Some("moved with nobody in it; put back")
+            } else {
+                None
+            }
+        }
+        Some(l) if speeds_up_alone(Some(l.speed), speed) => {
+            // SAFETY: as above.
+            unsafe { set_velocity(veh, [0.0, 0.0, c.vel[2]], [0.0; 3]) };
+            now.speed = 0.0;
+            Some("sped up with nobody in it; stopped")
+        }
+        Some(_) => None,
+        // First seen: woken, so that it falls onto the ground (the title
+        // sometimes leaves a new car hanging where it was put).
+        None => {
+            // SAFETY: as above.
+            unsafe { wake(veh) };
+            None
+        }
+    };
+    empty.insert(id, now);
+    if let Some(why) = why {
+        static TOLD: Mutex<Vec<(EntityId, &str)>> = Mutex::new(Vec::new());
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if !told.contains(&(id, why)) {
+            told.push((id, why));
+            note(format!("car {id}: {why}"));
+        }
+    }
+}
+
+/// How far (m, flat) a car of ours with no body may get from where it
+/// stood before it is put back.
+const DRIVEN_OFF: f32 = 0.15;
+
+/// A car of ours with nobody at the wheel, last update.
+#[derive(Clone, Copy)]
+struct Empty {
+    /// Where it stands (with a body: where it is).
+    rest: [f32; 3],
+    rows: car::Rows,
+    /// m/s, flat.
+    speed: f32,
+}
+
+/// Faster than walking and faster than the update before.
+fn speeds_up_alone(last: Option<f32>, now: f32) -> bool {
+    now > 1.0 && last.is_some_and(|l| now > l + 0.01)
+}
+
 /// A car's record and handle.
 pub type Car = (usize, u32);
 
@@ -878,5 +973,19 @@ pub unsafe fn unseat(ped: usize) {
             let leave: extern "C" fn(usize, u64) = std::mem::transmute(image + LEAVE);
             leave(at, LEAVE_FLAGS);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::speeds_up_alone;
+
+    #[test]
+    fn only_an_empty_car_speeding_up_is_stopped() {
+        assert!(speeds_up_alone(Some(2.0), 2.5));
+        // Hit and slowing down, rolling slowly, or just seen.
+        assert!(!speeds_up_alone(Some(6.0), 5.5));
+        assert!(!speeds_up_alone(Some(0.5), 0.8));
+        assert!(!speeds_up_alone(None, 4.0));
     }
 }
