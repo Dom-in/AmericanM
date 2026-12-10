@@ -259,6 +259,44 @@ fn scope_data(viewer: PlayerId, other: PlayerId) -> Value {
     ])
 }
 
+/// A convar's value as the log shows it, passwords hidden: all of it when
+/// the name sounds secret, else a URL's password (`mysql://user:****@host`)
+/// and the `password=`/`pwd=` parts of a `key=value;` string.
+fn for_log(name: &str, value: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if [
+        "password", "secret", "token", "apikey", "api_key", "license",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+    {
+        return "****".into();
+    }
+    let mut out = value.to_owned();
+    if let Some(scheme) = out.find("://") {
+        let start = scheme + 3;
+        let end = out[start..]
+            .find(['/', '?'])
+            .map_or(out.len(), |e| start + e);
+        if let Some(at) = out[start..end].rfind('@').map(|a| start + a)
+            && let Some(colon) = out[start..at].find(':').map(|c| start + c)
+        {
+            out.replace_range(colon + 1..at, "****");
+        }
+    }
+    out.split(';')
+        .map(|part| match part.split_once('=') {
+            Some((k, _))
+                if ["password", "pwd"].contains(&k.trim().to_ascii_lowercase().as_str()) =>
+            {
+                format!("{k}=****")
+            }
+            _ => part.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn split_command(line: &str) -> (String, Vec<String>) {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -1685,7 +1723,7 @@ impl Sim {
                     .set_convar(arg(0), &rest(1), cmd == "setr");
                 match r {
                     Ok(()) => {
-                        info!("{} = {:?}", arg(0), rest(1));
+                        info!("{} = {:?}", arg(0), for_log(arg(0), &rest(1)));
                         for (name, source, args, from_net) in self.flush_store() {
                             self.emit(&name, source, args, from_net);
                         }
@@ -1695,6 +1733,7 @@ impl Sim {
             }
             "convars" => {
                 for (name, value, replicated) in self.store.lock().unwrap().convars() {
+                    let value = for_log(name, value);
                     info!(
                         "{}{name} = {value:?}",
                         if replicated { "setr " } else { "set " }
@@ -1948,7 +1987,24 @@ impl Sim {
 
 #[cfg(test)]
 mod tests {
-    use super::split_command;
+    use super::{for_log, split_command};
+
+    #[test]
+    fn passwords_stay_out_of_the_log() {
+        let c = "mysql_connection_string";
+        assert_eq!(
+            for_log(c, "mysql://user:pa:ss@db.lan:3306/game?charset=utf8mb4"),
+            "mysql://user:****@db.lan:3306/game?charset=utf8mb4"
+        );
+        assert_eq!(
+            for_log(c, "server=db;userid=me;Password=hunter2;database=x"),
+            "server=db;userid=me;Password=****;database=x"
+        );
+        assert_eq!(for_log(c, "mysql://user@db/x"), "mysql://user@db/x");
+        assert_eq!(for_log("sv_licenseKey", "abc"), "****");
+        assert_eq!(for_log("my_api_token", "abc"), "****");
+        assert_eq!(for_log("sv_hostname", "Leonida RP"), "Leonida RP");
+    }
 
     #[test]
     fn console_arguments_in_quotes_stay_whole() {
