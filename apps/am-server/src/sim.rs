@@ -1464,8 +1464,11 @@ impl Sim {
             .ok_or_else(|| format!("no resource named {name}"))?
             .clone();
         let lua = LuaResource::with_store(name, self.store.clone()).map_err(|e| e.to_string())?;
-        lua.install_entities(Arc::new(Host(self.hub.clone())))
-            .map_err(|e| e.to_string())?;
+        lua.install_entities(Arc::new(Host {
+            hub: self.hub.clone(),
+            resource: name.to_owned(),
+        }))
+        .map_err(|e| e.to_string())?;
         lua.install_resources(Arc::new(self.resource_index.clone()))
             .map_err(|e| e.to_string())?;
         lua.install_exports(self.exports.clone())
@@ -1613,6 +1616,21 @@ impl Sim {
     fn stop_one(&mut self, name: &str) {
         for event in ["onResourceStop", "onServerResourceStop"] {
             self.emit(event, None, vec![Value::Str(name.into())], false);
+        }
+        // As in FiveM: what its scripts made goes with it (players see it
+        // leave their scope at the next step).
+        let gone = self
+            .hub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .registry
+            .remove_resource(name);
+        if !gone.is_empty() {
+            info!(
+                resource = name,
+                count = gone.len(),
+                "entities it made deleted"
+            );
         }
         self.exports.remove(name);
         if let Some(r) = self.running.remove(name)

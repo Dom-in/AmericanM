@@ -406,6 +406,9 @@ the players that can see it.
   range, for seeing and owning it.
 - **Routing buckets.** Players and entities only see others in the same
   bucket (0 by default).
+- **Resources.** Entities a resource's scripts create are deleted when
+  that resource stops (after its `onResourceStop` handlers), as in FiveM;
+  players' own cars are not.
 - **Players.** A player gets the positions of the players in its bucket
   within `stream_radius` (`server.toml`, 400 m by default; the nearest
   128). `playerEnteredScope` and
