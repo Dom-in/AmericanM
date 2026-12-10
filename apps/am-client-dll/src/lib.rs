@@ -85,6 +85,8 @@ mod probe;
 #[cfg(windows)]
 mod remote;
 mod screens;
+#[cfg(windows)]
+mod settings;
 pub mod scripts;
 mod text;
 #[cfg(windows)]
@@ -578,6 +580,11 @@ fn install_input(log: &mut Log, base: usize) {
             "game screens trimmed: pause menu {menu}, map only {map_only}, no death screen ({n} calls watched)"
         )),
         Err(e) => log.line(&format!("game screens as they are: {e}")),
+    }
+    // The settings without the account tab.
+    match settings::install(base) {
+        Ok(()) => log.line("settings: no account tab"),
+        Err(e) => log.line(&format!("settings as they are: {e}")),
     }
     if let Some(home) = home.clone()
         && std::env::var_os("AMERICANM_PAD_TAPS").is_some_and(|v| v == "1")

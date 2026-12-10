@@ -316,3 +316,27 @@ mod tests {
         }
     }
 }
+
+/// Writes `new` over the code at `site`, which must hold `expected`.
+///
+/// # Safety
+/// `site` must be code in this process that no thread is executing now.
+pub unsafe fn patch_bytes(site: usize, expected: &[u8], new: &[u8]) -> Result<(), Error> {
+    assert_eq!(expected.len(), new.len());
+    // SAFETY: the caller's promise covers reading the site.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, expected.len()) };
+    if found != expected {
+        return Err(Error::NotACall);
+    }
+    let mut old = PAGE_PROTECTION_FLAGS::default();
+    // SAFETY: changing protection of the title's code around one write.
+    unsafe {
+        VirtualProtect(site as *const _, new.len(), PAGE_EXECUTE_READWRITE, &mut old)
+            .map_err(|_| Error::Protect)?;
+        std::ptr::copy_nonoverlapping(new.as_ptr(), site as *mut u8, new.len());
+        let mut tmp = PAGE_PROTECTION_FLAGS::default();
+        let _ = VirtualProtect(site as *const _, new.len(), old, &mut tmp);
+        let _ = FlushInstructionCache(GetCurrentProcess(), Some(site as *const _), new.len());
+    }
+    Ok(())
+}
