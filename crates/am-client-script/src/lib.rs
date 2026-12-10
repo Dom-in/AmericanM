@@ -1041,6 +1041,7 @@ impl ClientScript {
     /// entity functions answer for it from the game view.
     fn install_local_ped(&self) -> Result<()> {
         self.lua.load(LOCAL_PED_LUA).set_name("=localped").exec()?;
+        am_script_lua::compat::coords_as_vectors(&self.lua, &["GetEntityCoords"])?;
         Ok(())
     }
 
@@ -1194,6 +1195,12 @@ fn display(v: &mlua::Value) -> String {
         mlua::Value::Integer(i) => i.to_string(),
         mlua::Value::Number(n) => n.to_string(),
         mlua::Value::String(s) => s.to_string_lossy(),
+        // A vector (or anything else that says how it is written).
+        mlua::Value::Table(t) => t
+            .metatable()
+            .and_then(|m| m.get::<mlua::Function>("__tostring").ok())
+            .and_then(|f| f.call::<String>(t.clone()).ok())
+            .unwrap_or_else(|| "<table>".into()),
         other => format!("<{}>", other.type_name()),
     }
 }
@@ -1385,8 +1392,8 @@ mod tests {
             r#"
             CreateThread(function()
                 local ped = PlayerPedId()
-                local x, y, z = GetEntityCoords(ped)
-                print(ped == GetPlayerPed(-1), GetPlayerServerId(PlayerId()), x, z,
+                local at = GetEntityCoords(ped)
+                print(ped == GetPlayerPed(-1), GetPlayerServerId(PlayerId()), at.x, at.z,
                       math.floor(GetEntityHeading(ped) + 0.5), GetEntitySpeed(ped),
                       IsPedInAnyVehicle(ped, false), GetEntityType(ped), DoesEntityExist(ped),
                       GetEntityCoords(5), DoesEntityExist(5), GetEntityType(5))
@@ -1401,7 +1408,10 @@ mod tests {
             Output::Log(t) => t.clone(),
             o => panic!("{o:?}"),
         };
-        assert_eq!(log(0), "[compat] true	3	10	3	29	25	true	1	true	nil	false	0");
+        assert_eq!(
+            log(0),
+            "[compat] true	3	10	3	29	25	true	1	true	vector3(0.0, 0.0, 0.0)	false	0"
+        );
         assert_eq!(out[1], Output::Teleport([1.0, 2.0, 3.0]));
         assert!(log(2).contains("false") && log(2).contains("own ped"));
     }

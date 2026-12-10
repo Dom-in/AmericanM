@@ -396,7 +396,7 @@ async fn entities_owners_scope_and_buckets() {
             SendChatMessage(src, "car " .. CAR .. " " .. GetEntityType(CAR) .. " " .. string.format("%08x", GetEntityModel(CAR) & 0xffffffff) .. " " .. tostring(GetEntityModel(CAR) == GetHashKey("adder")))
         end)
         RegisterCommand("where", function(src)
-            local x, y, z = GetEntityCoords(CAR)
+            local x, y, z = table.unpack(GetEntityCoords(CAR))
             SendChatMessage(src, string.format("%.0f %.0f %.0f owner %s", x, y, z, tostring(NetworkGetEntityOwner(CAR))))
         end)
         RegisterCommand("hide", function(src)
@@ -1042,7 +1042,7 @@ async fn entity_owners_migrate_orphan_modes_and_culling_radius() {
             SetEntityDistanceCullingRadius(FAR, 0)
         end)
         RegisterCommand("where", function(src)
-            local x, y, z = GetEntityCoords(KEEP)
+            local x, y, z = table.unpack(GetEntityCoords(KEEP))
             SendChatMessage(src, string.format("%.0f %.0f %.0f owner %s cars %d", x, y, z,
                 tostring(NetworkGetEntityOwner(KEEP)), #GetAllVehicles()))
         end)

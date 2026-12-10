@@ -652,7 +652,7 @@ mod tests {
                 dir.path(),
                 "client.lua",
                 r#"local v = GetAllVehicles()
-                local x = GetEntityCoords(v[1])
+                local x = GetEntityCoords(v[1]).x
                 print(#v, x, GetEntityModel(v[1]), NetworkGetEntityOwner(v[1]), CreateVehicle == nil)"#,
             )],
             scripts: vec!["client.lua".into()],

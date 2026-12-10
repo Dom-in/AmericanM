@@ -39,8 +39,7 @@ CreateThread(function()
         local ped = PlayerPedId()
         local now = IsPedDeadOrDying(ped, true)
         if now and not dead then
-            local x, y, z = GetEntityCoords(ped)
-            local at = { x or 0.0, y or 0.0, z or 0.0 }
+            local at = { table.unpack(GetEntityCoords(ped)) }
             TriggerEvent("baseevents:onPlayerDied", -1, at)
             TriggerServerEvent("baseevents:onPlayerDied", -1, at)
             TriggerEvent("baseevents:onPlayerWasted", at)

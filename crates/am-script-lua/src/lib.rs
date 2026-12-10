@@ -1352,6 +1352,7 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
                 g.set(name, mlua::Value::Nil)?;
             }
         }
+        compat::coords_as_vectors(lua, &["GetEntityCoords"])?;
         Ok(())
     }
 }
@@ -1377,6 +1378,12 @@ fn display(v: &mlua::Value) -> String {
         }
         mlua::Value::Number(n) => n.to_string(),
         mlua::Value::String(s) => s.to_string_lossy(),
+        // A vector (or anything else that says how it is written).
+        mlua::Value::Table(t) => t
+            .metatable()
+            .and_then(|m| m.get::<mlua::Function>("__tostring").ok())
+            .and_then(|f| f.call::<String>(t.clone()).ok())
+            .unwrap_or_else(|| "<table>".into()),
         other => format!("<{}>", other.type_name()),
     }
 }
@@ -1534,8 +1541,8 @@ mod tests {
         let actions = r
             .exec(
                 "client.lua",
-                r#"local x, y, z = GetEntityCoords(GetAllVehicles()[1])
-                print(x, z, GetEntityModel(4), NetworkGetEntityOwner(4), GetEntityType(4))
+                r#"local at = GetEntityCoords(GetAllVehicles()[1])
+                print(at.x, at.z, GetEntityModel(4), NetworkGetEntityOwner(4), GetEntityType(4))
                 print(CreateVehicle == nil, DeleteEntity == nil, SetPlayerRoutingBucket == nil, SetEntityOrphanMode == nil, GetEntityOrphanMode == nil, SetEntityDistanceCullingRadius == nil)"#,
             )
             .unwrap();

@@ -208,6 +208,11 @@ when it stops.
 | `Citizen.Await(p)`, `Await(p)` | Inside a thread: waits for `p` and returns its value, or raises its error. Outside a thread only a settled promise can be awaited |
 | `RegisterServerEvent(name)` | Server: the old name of `RegisterNetEvent` |
 | `TriggerLatentClientEvent(name, target, bps, ...)`, `TriggerLatentServerEvent(name, bps, ...)` | Sent at once, like `TriggerClientEvent` and `TriggerServerEvent`; `bps` is ignored |
+| `vector2(x, y)`, `vector3(x, y, z)`, `vector4(x, y, z, w)`, `vec2`..`vec4`, `vec(...)` | Vectors. A vector argument counts as its numbers (`vector4(v3, w)`); one number fills them all. `vec` picks the size from the count |
+| `v.x`, `v.xy`, `v.zyx`, `v[1]` | Fields and swizzles (a new vector). Fields cannot be added |
+| `a + b`, `a - b`, `a * b`, `a / b`, `-v`, `a == b` | Per number, for vectors of one size or a vector and a number |
+| `#v`, `norm(v)` | The length, and the vector at length 1 |
+| `tostring(v)`, `type(v)`, `table.unpack(v)` | `"vector3(1.0, 2.0, 3.0)"`, `"vector3"`, and the numbers |
 
 Nesting in JSON is limited to 32 levels.
 
@@ -338,7 +343,7 @@ the players that can see it.
 | `CreateObject(model, x, y, z)` | |
 | `DeleteEntity(id)` | true if it existed |
 | `DoesEntityExist(id)` | |
-| `GetEntityCoords(id)` | x, y, z, or nils |
+| `GetEntityCoords(id)` | A `vector3`; (0, 0, 0) without such an entity, as in FiveM |
 | `GetEntityHeading(id)`, `GetEntityModel(id)` | The model is a signed 32-bit hash, as FiveM's: `GetEntityModel(car) == GetHashKey("adder")` |
 | `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
 | `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
@@ -641,7 +646,8 @@ console.log(GetPlayerName(1));
 | `source` | `source` |
 | `console.log` | `print` |
 
-Promises and `async` functions work. Each entry into JavaScript (a
+A vector a function gives is an array (`const [x, y, z] =
+GetEntityCoords(ped)`), as in FiveM. Promises and `async` functions work. Each entry into JavaScript (a
 script, an event, a timer) may run for 250 ms, and a resource's
 JavaScript may use 64 MiB. A JavaScript resource also has the Lua
 resource's own limits, because the calls go through it.
@@ -653,6 +659,9 @@ Not yet: `removeEventListener`, and Node.js modules (`require`, `fs`).
 These cross events and live in state bags:
 - nil, booleans, integers, floats and strings;
 - tables: lists (keys exactly 1..n) or maps, nested at most 16 levels.
+
+A vector is sent as a map with `x`, `y`, `z` (and `w`); it arrives as a
+plain table (`vector3(t.x, t.y, t.z)` makes it a vector again).
 
 Functions can't be sent.
 
