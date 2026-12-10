@@ -33,6 +33,11 @@ blake3.workspace = true
 am-client-core.workspace = true
 am-voice.workspace = true
 tempfile.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "grid"
+harness = false
 
 [lints]
 workspace = true
