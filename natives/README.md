@@ -83,6 +83,8 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [ADD_BLIP_FOR_COORD](HUD/ADD_BLIP_FOR_COORD.md) (client)
 - [DOES_BLIP_EXIST](HUD/DOES_BLIP_EXIST.md) (client)
 - [REMOVE_BLIP](HUD/REMOVE_BLIP.md) (client)
+- [SET_BLIP_COLOUR](HUD/SET_BLIP_COLOUR.md) (client)
+- [SET_BLIP_SCALE](HUD/SET_BLIP_SCALE.md) (client)
 - [SET_BLIP_SPRITE](HUD/SET_BLIP_SPRITE.md) (client)
 
 ## KVP

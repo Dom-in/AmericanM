@@ -23,6 +23,10 @@ const ALLOC: usize = 0x4f9_7130;
 const COORD_TARGET_VT: usize = 0x66e_0090;
 /// Where a blip keeps its handle.
 const HANDLE_AT: usize = 0x140;
+/// A blip's colours: four RGBA words; icons fill with the first two.
+const COLOURS_AT: usize = 0xf0;
+/// A blip's size on the map (two floats, 1.0 by default).
+const SCALE_AT: usize = 0xe8;
 /// Where a blip keeps its style record, once the game has set it up.
 const RECORD_AT: usize = 0xe0;
 /// The style records' vtable (see [`crate::icons`]).
@@ -46,6 +50,16 @@ pub enum Request {
     Remove {
         id: u32,
     },
+    /// The icon's colour (red, green, blue).
+    Colour {
+        id: u32,
+        rgb: [u8; 3],
+    },
+    /// The icon's size (1.0 as the game draws it).
+    Scale {
+        id: u32,
+        scale: f32,
+    },
     /// Every blip of a resource (it stopped).
     RemoveAll {
         resource: String,
@@ -61,6 +75,8 @@ struct Made {
     blip: Option<(usize, u32)>,
     /// Frames until its style records are given back and it is made again.
     settle: Option<u8>,
+    colour: Option<[u8; 3]>,
+    scale: Option<f32>,
 }
 
 static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
@@ -99,7 +115,11 @@ pub unsafe fn tick(image: usize) {
         .unwrap_or_default();
     let Ok(mut made) = MADE.lock() else { return };
     let made = made.get_or_insert_with(HashMap::new);
-    if todo.is_empty() && made.values().all(|m| m.settle.is_none()) {
+    if todo.is_empty()
+        && made
+            .values()
+            .all(|m| m.settle.is_none() && m.colour.is_none() && m.scale.is_none())
+    {
         return;
     }
     for r in todo {
@@ -115,6 +135,8 @@ pub unsafe fn tick(image: usize) {
                     style: DEFAULT_STYLE,
                     blip: None,
                     settle: None,
+                    colour: None,
+                    scale: None,
                 };
                 // SAFETY: as above.
                 unsafe { make(image, &mut m) };
@@ -130,6 +152,16 @@ pub unsafe fn tick(image: usize) {
                         m.style = style;
                         make(image, m);
                     }
+                }
+            }
+            Request::Colour { id, rgb } => {
+                if let Some(m) = made.get_mut(&id) {
+                    m.colour = Some(rgb);
+                }
+            }
+            Request::Scale { id, scale } => {
+                if let Some(m) = made.get_mut(&id) {
+                    m.scale = Some(scale);
                 }
             }
             Request::Remove { id } => {
@@ -169,7 +201,33 @@ pub unsafe fn tick(image: usize) {
                 m.settle = None;
             }
             Some(n) => m.settle = Some(n - 1),
-            None => {}
+            None => {
+                // The game sets these from the style when it takes a blip
+                // in, and again now and then: kept every frame.
+                if let Some((blip, _)) = m.blip {
+                    // SAFETY: as above; a settled blip of the game's.
+                    unsafe { dress(blip, m.colour, m.scale) };
+                }
+            }
+        }
+    }
+}
+
+/// Writes a script's colour and size into a blip.
+///
+/// # Safety
+/// `blip` is a live blip of the game's.
+unsafe fn dress(blip: usize, colour: Option<[u8; 3]>, scale: Option<f32>) {
+    // SAFETY: the caller's promise; fields inside the blip.
+    unsafe {
+        if let Some([r, g, b]) = colour {
+            let word = u32::from_le_bytes([r, g, b, 0xff]);
+            for i in 0..2 {
+                ((blip + COLOURS_AT + 4 * i) as *mut u32).write_unaligned(word);
+            }
+        }
+        if let Some(s) = scale {
+            ((blip + SCALE_AT) as *mut [f32; 2]).write_unaligned([s, s]);
         }
     }
 }
