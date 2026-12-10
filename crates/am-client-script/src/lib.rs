@@ -133,6 +133,9 @@ pub struct GameView {
     pub pressed: Vec<String>,
     /// This player first, then the players in its scope: server id, name.
     pub players: Vec<(u32, String)>,
+    /// The other players in scope: server id, position, heading (radians
+    /// from +y, counter-clockwise).
+    pub places: Vec<(u32, [f32; 3], f32)>,
     pub voice: VoiceView,
     /// Once the world is drawn.
     pub camera: Option<Camera>,
@@ -241,6 +244,8 @@ pub enum BlipOp {
     Colour { id: u32, rgb: [u8; 3] },
     /// `SetBlipScale`: the icon's size (1.0 as the game draws it).
     Scale { id: u32, scale: f32 },
+    /// `SetBlipCoords`, or the entity a blip follows moved.
+    Coords { id: u32, pos: [f32; 3] },
     /// `RemoveBlip`.
     Remove { id: u32 },
 }
@@ -271,7 +276,7 @@ static NEXT_BLIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 struct Shared {
     resource: String,
     /// This resource's blips.
-    blips: Mutex<HashSet<u32>>,
+    blips: Mutex<HashMap<u32, [f32; 3]>>,
     out: Mutex<Vec<Output>>,
     view: Mutex<GameView>,
     deadline: Mutex<Instant>,
@@ -321,7 +326,7 @@ impl ClientScript {
             net_events: Mutex::new(HashSet::new()),
             commands: Mutex::new(HashMap::new()),
             nui_callbacks: Mutex::new(HashMap::new()),
-            blips: Mutex::new(HashSet::new()),
+            blips: Mutex::new(HashMap::new()),
         });
         {
             let s = shared.clone();
@@ -655,7 +660,10 @@ impl ClientScript {
                     return Err(mlua::Error::runtime("the place must be numbers"));
                 }
                 let id = NEXT_BLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                s.blips.lock().unwrap().insert(id);
+                s.blips
+                    .lock()
+                    .unwrap()
+                    .insert(id, [x as f32, y as f32, z as f32]);
                 s.push(Output::Blip(BlipOp::Add {
                     id,
                     pos: [x as f32, y as f32, z as f32],
@@ -674,7 +682,7 @@ impl ClientScript {
                     mlua::Value::Number(h) if h.fract() == 0.0 => h as i64 as u32,
                     _ => return Err(mlua::Error::runtime("a sprite is a style name or hash")),
                 };
-                if s.blips.lock().unwrap().contains(&id) {
+                if s.blips.lock().unwrap().contains_key(&id) {
                     s.push(Output::Blip(BlipOp::Sprite { id, style }));
                 }
                 Ok(())
@@ -686,7 +694,7 @@ impl ClientScript {
             lua.create_function(move |_, (id, colour): (u32, i64)| {
                 let rgb = blip_colour(colour)
                     .ok_or_else(|| mlua::Error::runtime(format!("no blip colour {colour}")))?;
-                if s.blips.lock().unwrap().contains(&id) {
+                if s.blips.lock().unwrap().contains_key(&id) {
                     s.push(Output::Blip(BlipOp::Colour { id, rgb }));
                 }
                 Ok(())
@@ -699,7 +707,7 @@ impl ClientScript {
                 if !(0.1..=10.0).contains(&scale) {
                     return Err(mlua::Error::runtime("a blip's scale is 0.1 to 10"));
                 }
-                if s.blips.lock().unwrap().contains(&id) {
+                if s.blips.lock().unwrap().contains_key(&id) {
                     s.push(Output::Blip(BlipOp::Scale {
                         id,
                         scale: scale as f32,
@@ -712,7 +720,7 @@ impl ClientScript {
         g.set(
             "RemoveBlip",
             lua.create_function(move |_, id: u32| {
-                if s.blips.lock().unwrap().remove(&id) {
+                if s.blips.lock().unwrap().remove(&id).is_some() {
                     s.push(Output::Blip(BlipOp::Remove { id }));
                 }
                 Ok(())
@@ -721,8 +729,33 @@ impl ClientScript {
         let s = self.shared.clone();
         g.set(
             "DoesBlipExist",
-            lua.create_function(move |_, id: u32| Ok(s.blips.lock().unwrap().contains(&id)))?,
+            lua.create_function(move |_, id: u32| Ok(s.blips.lock().unwrap().contains_key(&id)))?,
         )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetBlipCoords",
+            lua.create_function(move |_, (id, args): (u32, mlua::MultiValue)| {
+                let pos = point(&args)?;
+                let mut blips = s.blips.lock().unwrap();
+                if let Some(at) = blips.get_mut(&id)
+                    && *at != pos
+                {
+                    *at = pos;
+                    drop(blips);
+                    s.push(Output::Blip(BlipOp::Coords { id, pos }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetBlipCoords",
+            lua.create_function(move |_, id: u32| {
+                let p = s.blips.lock().unwrap().get(&id).copied();
+                Ok((p.map(|p| p[0]), p.map(|p| p[1]), p.map(|p| p[2])))
+            })?,
+        )?;
+        lua.load(ENTITY_BLIPS_LUA).set_name("=entityblips").exec()?;
         let s = self.shared.clone();
         g.set(
             "SetAutoRespawnEnabled",
@@ -1203,10 +1236,22 @@ impl ClientScript {
                 _ => (None, None, false),
             })
         })?;
+        // Where another player in scope is: x, y, z, heading, or nothing.
+        let s = self.shared.clone();
+        let place = self.lua.create_function(move |_, id: i64| {
+            let v = s.view.lock().unwrap();
+            let at = v.places.iter().find(|p| i64::from(p.0) == id);
+            Ok((
+                at.map(|a| a.1[0]),
+                at.map(|a| a.1[1]),
+                at.map(|a| a.1[2]),
+                at.map(|a| a.2),
+            ))
+        })?;
         self.lua
             .load(LOCAL_PED_LUA)
             .set_name("=localped")
-            .call::<()>(killer)?;
+            .call::<()>((killer, place))?;
         am_script_lua::compat::coords_as_vectors(
             &self.lua,
             &[
@@ -1215,6 +1260,8 @@ impl ClientScript {
                 "GetFinalRenderedCamCoord",
                 "GetGameplayCamRot",
                 "GetFinalRenderedCamRot",
+                "GetBlipCoords",
+                "GetBlipInfoIdCoord",
             ],
         )?;
         Ok(())
@@ -1339,7 +1386,7 @@ local function over(name, mine, none)
 end
 -- Other players' characters: OTHERS + their server id, while in scope.
 local OTHERS = 131072
-local killer = ...
+local killer, place = ...
 function PlayerPedId() return PED end
 -- The local player: as in `GetPlayerServerId(PlayerId())`.
 function PlayerId() return 0 end
@@ -1393,6 +1440,68 @@ function SetEntityCoords(id, x, y, z)
     if id ~= PED then error("a client can only move its own ped (PlayerPedId())", 2) end
     set_coords(x, y, z)
 end
+-- Other players' characters while in scope: where their client last said
+-- they were.
+local function others(name, f)
+    local under = rawget(_G, name)
+    _G[name] = function(id, ...)
+        if math.type(id) == "integer" and id > OTHERS then
+            local x, y, z, h = place(id - OTHERS)
+            if x then return f(x, y, z, h) end
+        end
+        if under then return under(id, ...) end
+    end
+end
+others("DoesEntityExist", function() return true end)
+others("GetEntityCoords", function(x, y, z) return x, y, z end)
+others("GetEntityHeading", function(_, _, _, h) return math.deg(h) % 360 end)
+others("GetEntityType", function() return 1 end)
+"#;
+
+/// Blips that follow an entity (FiveM's names): a blip at the entity's
+/// place, moved after it a few times a second and removed when the entity
+/// is gone from this client (deleted, or out of scope).
+const ENTITY_BLIPS_LUA: &str = r#"
+local followed = {}
+local running = false
+local add, remove, exists, move = AddBlipForCoord, RemoveBlip, DoesBlipExist, SetBlipCoords
+local function follow()
+    while next(followed) do
+        for blip, entity in pairs(followed) do
+            if not exists(blip) then
+                followed[blip] = nil
+            elseif not DoesEntityExist(entity) then
+                followed[blip] = nil
+                remove(blip)
+            else
+                local c = GetEntityCoords(entity)
+                if c then move(blip, c) end
+            end
+        end
+        Wait(200)
+    end
+    running = false
+end
+function AddBlipForEntity(entity)
+    if not DoesEntityExist(entity) then return 0 end
+    local c = GetEntityCoords(entity)
+    if not c then return 0 end
+    local blip = add(c.x, c.y, c.z)
+    followed[blip] = entity
+    if not running then
+        running = true
+        CreateThread(follow)
+    end
+    return blip
+end
+function GetBlipFromEntity(entity)
+    for blip, e in pairs(followed) do
+        if e == entity and exists(blip) then return blip end
+    end
+    return 0
+end
+function GetBlipInfoIdEntityIndex(blip) return followed[blip] or 0 end
+GetBlipInfoIdCoord = GetBlipCoords
 "#;
 
 /// The day of the week of a date (0 is Sunday).
@@ -1557,6 +1666,7 @@ mod tests {
             paused: false,
             pressed: vec!["horn".into()],
             players: vec![(3, "Me".into())],
+            places: Vec::new(),
             voice: VoiceView::default(),
             camera: None,
             clock: None,
@@ -1952,6 +2062,78 @@ mod tests {
             [Output::Log(
                 "[k] 0\t7\t0\t7\t-1\ttrue\tfalse\ttrue\t0\tfalse".into()
             )]
+        );
+    }
+
+    #[test]
+    fn blips_follow_other_players() {
+        let mut s = ClientScript::new("b").unwrap();
+        s.install_local_ped().unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                local ann = GetPlayerPed(7)
+                local at = GetEntityCoords(ann)
+                print(DoesEntityExist(ann), at.x, at.y, at.z, math.floor(GetEntityHeading(ann) + 0.5))
+                local blip = AddBlipForEntity(ann)
+                print(GetBlipFromEntity(ann) == blip, GetBlipInfoIdEntityIndex(blip) == ann,
+                      GetBlipCoords(blip).y, AddBlipForEntity(GetPlayerPed(9)))
+                SetBlipCoords(blip, vector3(1, 2, 3))
+                print(GetBlipCoords(blip))
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut view = GameView {
+            server_id: 3,
+            players: vec![(3, "Me".into()), (7, "Ann".into())],
+            places: vec![(7, [10.0, 20.0, 30.0], std::f32::consts::FRAC_PI_2)],
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let out = s.tick(t0, &view);
+        let Some(Output::Blip(BlipOp::Add { id, pos })) = out.get(1).cloned() else {
+            panic!("{out:?}")
+        };
+        assert_eq!(pos, [10.0, 20.0, 30.0]);
+        assert_eq!(
+            out,
+            [
+                Output::Log("[b] true\t10\t20\t30\t90".into()),
+                Output::Blip(BlipOp::Add { id, pos }),
+                Output::Log("[b] true\ttrue\t20\t0".into()),
+                Output::Blip(BlipOp::Coords {
+                    id,
+                    pos: [1.0, 2.0, 3.0]
+                }),
+                Output::Log("[b] vector3(1.0, 2.0, 3.0)".into()),
+            ]
+        );
+        // The follower puts it back on Ann, then after her.
+        let out = s.tick(t0 + Duration::from_millis(10), &view);
+        assert_eq!(
+            out,
+            [Output::Blip(BlipOp::Coords {
+                id,
+                pos: [10.0, 20.0, 30.0]
+            })]
+        );
+        view.places[0].1 = [11.0, 20.0, 30.0];
+        assert!(s.tick(t0 + Duration::from_millis(100), &view).is_empty());
+        assert_eq!(
+            s.tick(t0 + Duration::from_millis(400), &view),
+            [Output::Blip(BlipOp::Coords {
+                id,
+                pos: [11.0, 20.0, 30.0]
+            })]
+        );
+        // Out of scope: gone, as FiveM's blip on a deleted entity.
+        view.places.clear();
+        view.players.truncate(1);
+        assert_eq!(
+            s.tick(t0 + Duration::from_millis(800), &view),
+            [Output::Blip(BlipOp::Remove { id })]
         );
     }
 

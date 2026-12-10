@@ -1219,7 +1219,7 @@ fn session(
                     }
                     _ => continue,
                 };
-                players::seen(players.iter().map(|(id, _)| *id));
+                players::seen(players.iter().map(|(id, st)| (*id, st.pos, st.heading)));
                 #[cfg(windows)]
                 {
                     voice::positions(players.iter().map(|(id, st)| (*id, st.pos)));
@@ -1680,6 +1680,7 @@ fn script_loop(
                 v.camera = camera::read(boot::image());
             }
             v.players = players::active(Instant::now());
+            v.places = players::places(Instant::now());
         }
         let v = view.lock().map(|v| v.clone()).unwrap_or_default();
         fx.extend(host.tick(now, &v));
@@ -1759,6 +1760,7 @@ impl Overlay {
                         id: *id,
                         scale: *scale,
                     },
+                    BlipOp::Coords { id, pos } => blips::Request::Move { id: *id, pos: *pos },
                     BlipOp::Remove { id } => blips::Request::Remove { id: *id },
                 });
                 return;

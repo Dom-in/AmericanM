@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use am_memscan::Memory;
+
 /// The title's blip manager (a pointer to it).
 const MANAGER: usize = 0x999_abd0;
 /// The title's "make a blip" (manager, style hash, &target) -> blip.
@@ -59,6 +61,11 @@ pub enum Request {
     Scale {
         id: u32,
         scale: f32,
+    },
+    /// The icon's place (`SetBlipCoords`, or the entity it follows moved).
+    Move {
+        id: u32,
+        pos: [f32; 3],
     },
     /// Every blip of a resource (it stopped).
     RemoveAll {
@@ -164,6 +171,24 @@ pub unsafe fn tick(image: usize) {
                     m.scale = Some(scale);
                 }
             }
+            Request::Move { id, pos } => {
+                if let Some(m) = made.get_mut(&id)
+                    && m.pos != pos
+                {
+                    m.pos = pos;
+                    // SAFETY: as above.
+                    let moved = m
+                        .blip
+                        .is_some_and(|(blip, _)| unsafe { place(image, blip, pos) });
+                    if !moved && m.blip.is_some() {
+                        // SAFETY: as above.
+                        unsafe {
+                            drop_blip(image, m);
+                            make(image, m);
+                        }
+                    }
+                }
+            }
             Request::Remove { id } => {
                 if let Some(m) = made.remove(&id) {
                     // SAFETY: as above.
@@ -211,6 +236,35 @@ pub unsafe fn tick(image: usize) {
             }
         }
     }
+}
+
+/// How far into a blip its target pointer is looked for.
+const TARGET_SEARCH: usize = 0xe0;
+
+/// Moves a blip made for a place: the place lives in the target the game
+/// took from [`create`] (+0x10), which the blip points to. False when no
+/// such target is found in it.
+///
+/// # Safety
+/// As [`tick`]; `blip` is a live blip of the game's.
+unsafe fn place(image: usize, blip: usize, pos: [f32; 3]) -> bool {
+    for at in (0..TARGET_SEARCH).step_by(8) {
+        // SAFETY: the caller's promise; inside the blip.
+        let p = unsafe { ((blip + at) as *const usize).read_unaligned() };
+        if p < 0x10000 || p % 8 != 0 {
+            continue;
+        }
+        let mut vt = [0u8; 8];
+        if !am_memscan::SelfProcess.read(p, &mut vt)
+            || usize::from_le_bytes(vt) != image + COORD_TARGET_VT
+        {
+            continue;
+        }
+        // SAFETY: a target of ours (its vtable checked), 0x20 bytes.
+        unsafe { ((p + 0x10) as *mut [f32; 3]).write_unaligned(pos) };
+        return true;
+    }
+    false
 }
 
 /// Writes a script's colour and size into a blip.
