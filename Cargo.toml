@@ -24,6 +24,7 @@ am-client-script = { path = "crates/am-client-script" }
 am-nui = { path = "crates/am-nui" }
 am-voice = { path = "crates/am-voice" }
 am-script-js = { path = "crates/am-script-js" }
+am-script-cs = { path = "crates/am-script-cs" }
 
 anyhow = "1"
 thiserror = "2"
@@ -49,6 +50,7 @@ zip = { version = "6", default-features = false, features = ["deflate"] }
 mlua = { version = "0.11", features = ["lua54", "vendored", "send"] }
 rquickjs = { version = "0.10", features = ["parallel"] }
 windows = "0.62"
+libloading = "0.8"
 tempfile = "3"
 bytes = "1"
 

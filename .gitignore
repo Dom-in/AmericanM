@@ -5,3 +5,6 @@
 *.xvd
 *.ttpf
 /local/
+# .NET build output (C# runtime and test resource).
+/dotnet/**/bin/
+/dotnet/**/obj/

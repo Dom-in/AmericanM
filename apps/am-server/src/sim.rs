@@ -67,10 +67,20 @@ struct Connecting {
     deadline: Instant,
 }
 
+/// Where `AmericanM.Runtime.dll` is: `AMERICANM_DOTNET_DIR`, else `dotnet/`
+/// next to the server.
+fn csharp_runtime_dir() -> PathBuf {
+    std::env::var_os("AMERICANM_DOTNET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(am_script_cs::default_runtime_dir)
+}
+
 /// How long resources may hold a join.
 const CONNECT_HOLD: Duration = Duration::from_secs(600);
 
 struct Running {
+    /// The resource's C#, if it lists assemblies; let go first.
+    _cs: Option<am_script_cs::CsResource>,
     lua: LuaResource,
     /// The resource's JavaScript, if it has `.js` scripts.
     js: Option<am_script_js::JsResource>,
@@ -1432,12 +1442,31 @@ impl Sim {
         lua.set_world(self.world());
         let mut actions = Vec::new();
         let mut js: Option<am_script_js::JsResource> = None;
+        let mut cs: Option<am_script_cs::CsResource> = None;
         for script in res.server_scripts() {
             let language = language_of(script);
             match language {
                 Some(Language::Lua | Language::JavaScript) => {}
-                Some(other) => {
-                    return Err(format!("{script}: {other:?} scripts are not supported yet"));
+                Some(Language::CSharp) => {
+                    if !script.to_ascii_lowercase().ends_with(".dll") {
+                        return Err(format!(
+                            "{script}: C# runs compiled: list the built .dll (see docs/csharp.md)"
+                        ));
+                    }
+                    if cs.is_none() {
+                        am_script_cs::start(&csharp_runtime_dir())
+                            .map_err(|e| format!("{script}: C# is not available: {e}"))?;
+                        cs = Some(
+                            am_script_cs::CsResource::new(lua.lua())
+                                .map_err(|e| format!("{script}: {e}"))?,
+                        );
+                    }
+                    if let Some(c) = &cs {
+                        c.load(&res.dir.join(script))
+                            .map_err(|e| format!("{script}: {e}"))?;
+                    }
+                    actions.extend(lua.take_pending());
+                    continue;
                 }
                 None => return Err(format!("{script}: unknown language")),
             }
@@ -1465,6 +1494,7 @@ impl Sim {
         self.running.insert(
             name.to_owned(),
             Running {
+                _cs: cs,
                 lua,
                 js,
                 view: view.clone(),
