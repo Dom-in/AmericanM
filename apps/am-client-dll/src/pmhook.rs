@@ -45,6 +45,11 @@ const DROP: [u64; 4] = [
 /// and the tabs (the journal and the progress are the story's).
 const MAP_DROP: [u64; 2] = [0x2a1b_76ec_8646_b488, 0xfea1_fa60_8646_b488];
 
+/// A key hint the HUD shows for a few seconds after the player is put in
+/// the world (a key cap, `1` with the keyboard prompts, an arrow before):
+/// a story hint with nothing behind it here (#132).
+const HUD_DROP: [u64; 1] = [0x9c91_f55c_99de_b9c4];
+
 /// The game's death screen (its big word over the picture): the screen's
 /// frame and the band the word sits in. Off unless a script wants it.
 const DEATH_DROP: [u64; 2] = [0xee6e_a1a4_f54e_1c4a, 0x6875_344a_f54e_1c4a];
@@ -145,7 +150,10 @@ extern "system" fn on_panel(slot: u32, this: usize) {
     unsafe {
         let id = ((this + PANEL_ID) as *const u64).read();
         let shown = (this + PANEL_SHOWN) as *mut u16;
-        if (DROP.contains(&id) && trimmed()) || (MAP_DROP.contains(&id) && map_only()) {
+        if (DROP.contains(&id) && trimmed())
+            || (MAP_DROP.contains(&id) && map_only())
+            || HUD_DROP.contains(&id)
+        {
             shown.write(0);
         } else if DEATH_DROP.contains(&id) {
             // The death screen is built while the game loads, before any
