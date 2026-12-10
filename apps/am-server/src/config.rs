@@ -85,8 +85,9 @@ pub struct WorldConfig {
     pub date: String,
     /// `HH:MM`.
     pub time: String,
-    /// Real milliseconds per game minute; 0 stops the clock. The game's
-    /// own clock runs at about 5500.
+    /// Real milliseconds per game minute; 0 stops the clock. Players' games
+    /// are put right when 90 game seconds off (the game's own clock runs at
+    /// about 5000 by day and twice as fast at night); scripts read this one.
     pub minute_ms: u32,
     /// Weather type, such as SUNNY, CLOUDS, OVERCAST, RAIN, THUNDER.
     pub weather: String,
