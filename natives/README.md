@@ -41,6 +41,12 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [TRIGGER_SERVER_EVENT](ANM/TRIGGER_SERVER_EVENT.md) (client)
 - [WAIT](ANM/WAIT.md) (shared)
 
+## CAM
+
+- [GET_GAMEPLAY_CAM_COORD](CAM/GET_GAMEPLAY_CAM_COORD.md) (client)
+- [GET_GAMEPLAY_CAM_FOV](CAM/GET_GAMEPLAY_CAM_FOV.md) (client)
+- [GET_GAMEPLAY_CAM_ROT](CAM/GET_GAMEPLAY_CAM_ROT.md) (client)
+
 ## CONTROLS
 
 - [IS_CONTROL_PRESSED](CONTROLS/IS_CONTROL_PRESSED.md) (client)
@@ -77,6 +83,10 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [SET_ENTITY_HEALTH](ENTITY/SET_ENTITY_HEALTH.md) (client)
 - [SET_ENTITY_ORPHAN_MODE](ENTITY/SET_ENTITY_ORPHAN_MODE.md) (server)
 - [SET_ENTITY_ROUTING_BUCKET](ENTITY/SET_ENTITY_ROUTING_BUCKET.md) (server)
+
+## GRAPHICS
+
+- [GET_SCREEN_COORD_FROM_WORLD_COORD](GRAPHICS/GET_SCREEN_COORD_FROM_WORLD_COORD.md) (client)
 
 ## HUD
 

@@ -56,6 +56,46 @@ impl Seat {
     }
 }
 
+/// The camera the game drew its last frame with.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Camera {
+    pub pos: [f32; 3],
+    /// Its right, forward and up directions in the world (unit length).
+    pub axes: [[f32; 3]; 3],
+    /// The vertical field of view, degrees.
+    pub fov: f32,
+    /// The game window's width over its height.
+    pub aspect: f32,
+}
+
+impl Camera {
+    /// Pitch, roll and yaw in degrees, as FiveM gives a camera's rotation:
+    /// yaw 0 north, counter-clockwise; pitch up positive.
+    pub fn rotation(&self) -> [f32; 3] {
+        let [right, fwd, up] = self.axes;
+        let pitch = fwd[2].clamp(-1.0, 1.0).asin().to_degrees();
+        let roll = (-right[2]).atan2(up[2]).to_degrees();
+        let yaw = (-fwd[0]).atan2(fwd[1]).to_degrees();
+        [pitch, roll, yaw]
+    }
+
+    /// Where a world point is drawn: x right and y down, 0 to 1 across the
+    /// window. `None` behind the camera; values past 0..1 are off screen.
+    pub fn to_screen(&self, p: [f32; 3]) -> Option<[f32; 2]> {
+        let d = [p[0] - self.pos[0], p[1] - self.pos[1], p[2] - self.pos[2]];
+        let dot = |a: [f32; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+        let [right, fwd, up] = self.axes;
+        let depth = dot(fwd);
+        if depth < 0.01 || !(1.0..179.0).contains(&self.fov) || self.aspect <= 0.0 {
+            return None;
+        }
+        let t = (self.fov.to_radians() / 2.0).tan();
+        let x = dot(right) / (depth * t * self.aspect);
+        let y = dot(up) / (depth * t);
+        Some([0.5 + x / 2.0, 0.5 - y / 2.0])
+    }
+}
+
 /// What scripts can know about the game this tick.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameView {
@@ -81,6 +121,8 @@ pub struct GameView {
     /// This player first, then the players in its scope: server id, name.
     pub players: Vec<(u32, String)>,
     pub voice: VoiceView,
+    /// Once the world is drawn.
+    pub camera: Option<Camera>,
 }
 
 /// Voice chat as scripts see it.
@@ -411,6 +453,54 @@ impl ClientScript {
             "GetPlayerSpeed",
             lua.create_function(move |_, ()| Ok(view(&s).speed))?,
         )?;
+        for name in ["GetGameplayCamCoord", "GetFinalRenderedCamCoord"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| {
+                    Ok(match view(&s).camera {
+                        Some(c) => (Some(c.pos[0]), Some(c.pos[1]), Some(c.pos[2])),
+                        None => (None, None, None),
+                    })
+                })?,
+            )?;
+        }
+        for name in ["GetGameplayCamRot", "GetFinalRenderedCamRot"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                // The rotation order argument is ignored.
+                lua.create_function(move |_, _order: mlua::Value| {
+                    Ok(match view(&s).camera.map(|c| c.rotation()) {
+                        Some([p, r, y]) => (Some(p), Some(r), Some(y)),
+                        None => (None, None, None),
+                    })
+                })?,
+            )?;
+        }
+        for name in ["GetGameplayCamFov", "GetFinalRenderedCamFov"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| Ok(view(&s).camera.map_or(0.0, |c| c.fov)))?,
+            )?;
+        }
+        for name in ["GetScreenCoordFromWorldCoord", "World3dToScreen2d"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, args: mlua::MultiValue| {
+                    let p = point(&args)?;
+                    let at = view(&s).camera.and_then(|c| c.to_screen(p));
+                    Ok(match at {
+                        Some([x, y]) if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => {
+                            (true, x, y)
+                        }
+                        _ => (false, -1.0, -1.0),
+                    })
+                })?,
+            )?;
+        }
         let s = self.shared.clone();
         g.set(
             "IsPlayerInVehicle",
@@ -1041,7 +1131,16 @@ impl ClientScript {
     /// entity functions answer for it from the game view.
     fn install_local_ped(&self) -> Result<()> {
         self.lua.load(LOCAL_PED_LUA).set_name("=localped").exec()?;
-        am_script_lua::compat::coords_as_vectors(&self.lua, &["GetEntityCoords"])?;
+        am_script_lua::compat::coords_as_vectors(
+            &self.lua,
+            &[
+                "GetEntityCoords",
+                "GetGameplayCamCoord",
+                "GetFinalRenderedCamCoord",
+                "GetGameplayCamRot",
+                "GetFinalRenderedCamRot",
+            ],
+        )?;
         Ok(())
     }
 
@@ -1188,6 +1287,31 @@ function SetEntityCoords(id, x, y, z)
 end
 "#;
 
+/// A point given as x, y, z or as a vector.
+fn point(args: &mlua::MultiValue) -> mlua::Result<[f32; 3]> {
+    let num = |v: Option<&mlua::Value>| -> Option<f32> {
+        match v? {
+            mlua::Value::Integer(i) => Some(*i as f32),
+            mlua::Value::Number(n) => Some(*n as f32),
+            _ => None,
+        }
+    };
+    let p = match args.front() {
+        Some(mlua::Value::Table(t)) => [
+            t.raw_get::<f32>("x").ok(),
+            t.raw_get::<f32>("y").ok(),
+            t.raw_get::<f32>("z").ok(),
+        ],
+        _ => [num(args.front()), num(args.get(1)), num(args.get(2))],
+    };
+    match p {
+        [Some(x), Some(y), Some(z)] if x.is_finite() && y.is_finite() && z.is_finite() => {
+            Ok([x, y, z])
+        }
+        _ => Err(mlua::Error::runtime("expected x, y, z or a vector3")),
+    }
+}
+
 fn display(v: &mlua::Value) -> String {
     match v {
         mlua::Value::Nil => "nil".into(),
@@ -1314,7 +1438,86 @@ mod tests {
             pressed: vec!["horn".into()],
             players: vec![(3, "Me".into())],
             voice: VoiceView::default(),
+            camera: None,
         }
+    }
+
+    /// As read in the game: behind the player, looking north and 8 degrees
+    /// down, in a 926 x 540 window.
+    fn camera() -> Camera {
+        Camera {
+            pos: [-1820.1, -2006.7, 5.59],
+            axes: [
+                [1.0, 0.0, 0.0],
+                [0.0, 0.9903, -0.1392],
+                [0.0, 0.1392, 0.9903],
+            ],
+            fov: 49.55,
+            aspect: 926.0 / 540.0,
+        }
+    }
+
+    #[test]
+    fn the_camera_projects_like_the_game_draws() {
+        let c = camera();
+        // The player's root, drawn at her hips (375, 367 of 926 x 540 then).
+        let [x, y] = c.to_screen([-1820.5, -2004.5, 4.9]).unwrap();
+        assert!((x * 926.0 - 361.0).abs() < 8.0, "{x}");
+        assert!((y * 540.0 - 367.0).abs() < 8.0, "{y}");
+        // Straight ahead is the middle; behind is nowhere.
+        let ahead = [c.pos[0], c.pos[1] + 9.903, c.pos[2] - 1.392];
+        let [x, y] = c.to_screen(ahead).unwrap();
+        assert!((x - 0.5).abs() < 1e-4 && (y - 0.5).abs() < 1e-4);
+        assert_eq!(c.to_screen([c.pos[0], c.pos[1] - 5.0, c.pos[2]]), None);
+        let [pitch, roll, yaw] = c.rotation();
+        assert!((pitch + 8.0).abs() < 0.1 && roll.abs() < 0.01 && yaw.abs() < 0.01);
+        let west = Camera {
+            axes: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ..c
+        };
+        assert!((west.rotation()[2] - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn scripts_read_the_camera_and_project_points() {
+        let mut s = ClientScript::new("cam").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                local at = GetGameplayCamCoord()
+                local rot = GetFinalRenderedCamRot(2)
+                local on, x, y = World3dToScreen2d(-1820.1, -1996.797, 4.198)
+                local on2, x2 = GetScreenCoordFromWorldCoord(vector3(-1820.1, -2016.7, 5.59))
+                print(type(at), math.floor(at.y), math.floor(rot.x), math.floor(GetGameplayCamFov()),
+                      on, math.floor(x * 100 + 0.5), math.floor(y * 100 + 0.5), on2, x2)
+                print(pcall(World3dToScreen2d, "a"))
+            end)
+            "#,
+        )
+        .unwrap();
+        let view = GameView {
+            camera: Some(camera()),
+            ..driving()
+        };
+        let out = s.tick(Instant::now(), &view);
+        let log = |i: usize| match &out[i] {
+            Output::Log(t) => t.clone(),
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(log(0), "[cam] vector3	-2007	-9	49	true	50	50	false	-1");
+        assert!(log(1).starts_with("[cam] false"), "{}", log(1));
+        let mut none = ClientScript::new("nocam").unwrap();
+        none.exec(
+            "b.lua",
+            "CreateThread(function() print(GetGameplayCamCoord(), World3dToScreen2d(1, 2, 3)) end)",
+        )
+        .unwrap();
+        let out = none.tick(Instant::now(), &driving());
+        assert_eq!(
+            out[0],
+            Output::Log("[nocam] vector3(0.0, 0.0, 0.0)	false	-1	-1".into())
+        );
     }
 
     #[test]

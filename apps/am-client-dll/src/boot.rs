@@ -113,6 +113,11 @@ pub const LOAD_SCREEN_TYPE: usize = 0x0745_3ed0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 
+/// Where the title is mapped (0 before, or in a host without it).
+pub fn image() -> usize {
+    IMAGE.load(Ordering::Acquire)
+}
+
 /// Whether the boot hooks went in (false in a host without the title).
 pub fn installed() -> bool {
     IMAGE.load(Ordering::Acquire) != 0
