@@ -200,6 +200,218 @@ else
 end
 "#;
 
+/// FiveM's vector types, as tables with x, y, z and w fields and shared
+/// metatables: `vector2`, `vector3`, `vector4` (and `vec2`..`vec4`, `vec`),
+/// arithmetic with vectors of the same size and with numbers, `==`, `#v`
+/// for the length, swizzles (`v.xy`, `v.zyx`), `tostring`, `norm(v)`, and
+/// `type(v)` giving `"vector3"` and so on.
+const VECTORS_LUA: &str = r##"
+local raw_type, sqrt, select, error, setmetatable, getmetatable =
+    type, math.sqrt, select, error, setmetatable, getmetatable
+local tostring, concat = tostring, table.concat
+local AXES = { "x", "y", "z", "w" }
+local SLOT = { x = 1, y = 2, z = 3, w = 4 }
+local meta, size = {}, {}
+
+local function new(n, c)
+    local v = { x = c[1] + 0.0, y = c[2] + 0.0 }
+    if n >= 3 then v.z = c[3] + 0.0 end
+    if n == 4 then v.w = c[4] + 0.0 end
+    return setmetatable(v, meta[n])
+end
+
+local function parts(v)
+    local n = size[getmetatable(v)]
+    if n == 2 then return n, { v.x, v.y } end
+    if n == 3 then return n, { v.x, v.y, v.z } end
+    return n, { v.x, v.y, v.z, v.w }
+end
+
+local function is_vector(v)
+    return raw_type(v) == "table" and size[getmetatable(v)] ~= nil
+end
+
+-- Numbers and vectors flattened into one list of numbers.
+local function collect(name, ...)
+    local c = {}
+    for i = 1, select("#", ...) do
+        local a = select(i, ...)
+        if raw_type(a) == "number" then
+            c[#c + 1] = a
+        elseif is_vector(a) then
+            local _, p = parts(a)
+            for _, x in ipairs(p) do c[#c + 1] = x end
+        else
+            error(name .. ": argument " .. i .. " is a " .. raw_type(a) .. ", not a number or vector", 3)
+        end
+    end
+    return c
+end
+
+local function maker(n)
+    local name = "vector" .. n
+    return function(...)
+        local c = collect(name, ...)
+        if #c == 1 then
+            for i = 2, n do c[i] = c[1] end
+        elseif #c < n then
+            error(name .. ": needs " .. n .. " numbers, got " .. #c, 2)
+        end
+        return new(n, c)
+    end
+end
+
+-- a op b for two vectors of one size, or a vector and a number (either side).
+local function binary(op, symbol)
+    return function(a, b)
+        local va, vb = is_vector(a), is_vector(b)
+        local n, pa, pb
+        if va and vb then
+            local na, nb
+            na, pa = parts(a)
+            nb, pb = parts(b)
+            if na ~= nb then
+                error("cannot use " .. symbol .. " on a vector" .. na .. " and a vector" .. nb, 2)
+            end
+            n = na
+        elseif va and raw_type(b) == "number" then
+            n, pa = parts(a)
+            pb = { b, b, b, b }
+        elseif vb and raw_type(a) == "number" then
+            n, pb = parts(b)
+            pa = { a, a, a, a }
+        else
+            error("cannot use " .. symbol .. " on a " .. raw_type(a) .. " and a " .. raw_type(b), 2)
+        end
+        local c = {}
+        for i = 1, n do c[i] = op(pa[i], pb[i]) end
+        return new(n, c)
+    end
+end
+
+local function length(v)
+    local _, p = parts(v)
+    local s = 0
+    for _, x in ipairs(p) do s = s + x * x end
+    return sqrt(s)
+end
+
+for n = 2, 4 do
+    local m = { __name = "vector" .. n }
+    m.__index = function(v, k)
+        if raw_type(k) == "number" then
+            local axis = AXES[k]
+            return axis and k <= n and rawget(v, axis) or nil
+        end
+        if raw_type(k) ~= "string" or #k < 2 or #k > 4 then return nil end
+        local c = {}
+        for i = 1, #k do
+            local slot = SLOT[k:sub(i, i)]
+            if not slot or slot > n then return nil end
+            c[i] = rawget(v, AXES[slot])
+        end
+        return new(#k, c)
+    end
+    m.__newindex = function(_, k)
+        error("vector" .. n .. " has no field " .. tostring(k), 2)
+    end
+    m.__add = binary(function(a, b) return a + b end, "+")
+    m.__sub = binary(function(a, b) return a - b end, "-")
+    m.__mul = binary(function(a, b) return a * b end, "*")
+    m.__div = binary(function(a, b) return a / b end, "/")
+    m.__unm = function(v)
+        local k, p = parts(v)
+        for i = 1, k do p[i] = -p[i] end
+        return new(k, p)
+    end
+    m.__eq = function(a, b)
+        local na, pa = parts(a)
+        local nb, pb = parts(b)
+        if na ~= nb then return false end
+        for i = 1, na do
+            if pa[i] ~= pb[i] then return false end
+        end
+        return true
+    end
+    m.__len = length
+    m.__tostring = function(v)
+        local k, p = parts(v)
+        local s = {}
+        for i = 1, k do s[i] = tostring(p[i]) end
+        return "vector" .. k .. "(" .. concat(s, ", ") .. ")"
+    end
+    m.__concat = function(a, b) return tostring(a) .. tostring(b) end
+    meta[n], size[m] = m, n
+end
+
+vector2, vector3, vector4 = maker(2), maker(3), maker(4)
+vec2, vec3, vec4 = vector2, vector3, vector4
+function vec(...)
+    local c = collect("vec", ...)
+    if #c < 2 or #c > 4 then error("vec: needs 2 to 4 numbers, got " .. #c, 2) end
+    return new(#c, c)
+end
+function norm(v)
+    if not is_vector(v) then error("norm: not a vector", 2) end
+    local l = length(v)
+    if l == 0 then return v end
+    return v / l
+end
+-- `table.unpack(v)` gives a vector's numbers.
+local raw_unpack = table.unpack
+table.unpack = function(t, i, j)
+    if is_vector(t) then
+        local n, p = parts(t)
+        return raw_unpack(p, i or 1, j or n)
+    end
+    return raw_unpack(t, i, j)
+end
+function type(v)
+    local t = raw_type(v)
+    if t == "table" then
+        local n = size[getmetatable(v)]
+        if n then return "vector" .. n end
+    end
+    return t
+end
+-- For the host: functions that gave x, y, z give a vector3 instead (0, 0, 0
+-- for nothing, as FiveM).
+local function as_vector3(f)
+    return function(...)
+        local x, y, z = f(...)
+        if is_vector(x) then return x end
+        if x == nil then return new(3, { 0.0, 0.0, 0.0 }) end
+        return new(3, { x, y, z })
+    end
+end
+return as_vector3
+"##;
+
+/// Defines the vector globals (once per state) and gives the wrapper that
+/// turns a function's x, y, z into a `vector3`.
+fn vectors(lua: &Lua) -> mlua::Result<mlua::Function> {
+    const KEY: &str = "americanm.as_vector3";
+    if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(KEY)? {
+        return Ok(f);
+    }
+    let f: mlua::Function = lua.load(VECTORS_LUA).set_name("=vectors").call(())?;
+    lua.set_named_registry_value(KEY, f.clone())?;
+    Ok(f)
+}
+
+/// Makes the global functions `names` (each giving x, y, z) give a
+/// `vector3` instead, as FiveM's do. Names not defined are left out.
+pub fn coords_as_vectors(lua: &Lua, names: &[&str]) -> mlua::Result<()> {
+    let wrap = vectors(lua)?;
+    let g = lua.globals();
+    for name in names {
+        if let mlua::Value::Function(f) = g.get::<mlua::Value>(*name)? {
+            g.set(*name, wrap.call::<mlua::Function>(f)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Puts the FiveM compatibility globals into `lua`; `server` for the
 /// server's side.
 pub fn install(lua: &Lua, server: bool) -> mlua::Result<()> {
@@ -234,6 +446,7 @@ pub fn install(lua: &Lua, server: bool) -> mlua::Result<()> {
         "GetHashKey",
         lua.create_function(|_, name: String| Ok(am_protocol::joaat(&name) as i32))?,
     )?;
+    vectors(lua)?;
     lua.load(ALIASES_LUA).set_name("=compat").call::<()>(server)
 }
 
@@ -276,6 +489,92 @@ mod tests {
         assert!(err("json.encode({ f = print })").contains("cannot be encoded"));
         assert!(err("json.encode(0/0)").contains("finite"));
         assert!(err("json.decode('{bad')").contains("json.decode"));
+    }
+
+    #[test]
+    fn vectors_work_as_in_fivem() {
+        let l = lua(true);
+        let eval = |code: &str| -> String { l.load(code).eval::<String>().unwrap() };
+        assert_eq!(
+            eval("return tostring(vector3(1, 2, 3))"),
+            "vector3(1.0, 2.0, 3.0)"
+        );
+        assert_eq!(
+            eval("return tostring(vector3(1, 2, 3) + vector3(1, 1, 1) * 2 - 1)"),
+            "vector3(2.0, 3.0, 4.0)"
+        );
+        assert_eq!(
+            eval("return tostring(-vec(1, 2) / 2)"),
+            "vector2(-0.5, -1.0)"
+        );
+        assert_eq!(
+            eval("return tostring(2 * vector2(1, 2))"),
+            "vector2(2.0, 4.0)"
+        );
+        assert_eq!(eval("return tostring(#vector3(3, 4, 0))"), "5.0");
+        assert_eq!(
+            eval("return tostring(vector3(1, 2, 3).zyx)"),
+            "vector3(3.0, 2.0, 1.0)"
+        );
+        assert_eq!(
+            eval("return tostring(vector4(vector3(1, 2, 3), 4).xy)"),
+            "vector2(1.0, 2.0)"
+        );
+        assert_eq!(
+            eval("return tostring(vector3(7))"),
+            "vector3(7.0, 7.0, 7.0)"
+        );
+        assert_eq!(
+            eval("return tostring(norm(vector2(0, 5)))"),
+            "vector2(0.0, 1.0)"
+        );
+        assert_eq!(
+            eval("return type(vector3(1, 2, 3)) .. type(vec(1, 2, 3, 4)) .. type({})"),
+            "vector3vector4table"
+        );
+        assert_eq!(
+            eval("local v = vector3(1, 2, 3) return v.x .. v[3] .. tostring(v.q)"),
+            "1.03.0nil"
+        );
+        assert_eq!(
+            eval(
+                "return tostring(vector3(1, 2, 3) == vector3(1, 2, 3)) .. tostring(vector2(1, 2) == vector3(1, 2, 0))"
+            ),
+            "truefalse"
+        );
+        assert_eq!(
+            eval("local x, y, z = table.unpack(vector3(1, 2, 3)) return x + y + z .. ''"),
+            "6.0"
+        );
+        assert_eq!(
+            eval("return 'at ' .. vector2(1, 2)"),
+            "at vector2(1.0, 2.0)"
+        );
+        assert_eq!(
+            eval("return json.encode(vector3(1, 2, 3))"),
+            r#"{"x":1,"y":2,"z":3}"#
+        );
+        let err = |code: &str| l.load(code).exec().unwrap_err().to_string();
+        assert!(err("return vector3(1, 2)").contains("needs 3 numbers"));
+        assert!(err("return vector3(1, 2, 3) + vector2(1, 2)").contains("vector3 and a vector2"));
+        assert!(err("return vector3('a', 2, 3)").contains("not a number or vector"));
+        assert!(err("local v = vector3(1, 2, 3) v.q = 1").contains("no field"));
+    }
+
+    #[test]
+    fn host_coordinates_become_vectors() {
+        let l = lua(true);
+        l.load("function Pos(id) if id == 1 then return 1.5, 2, 3 end end function Name() return 'x' end")
+            .exec()
+            .unwrap();
+        coords_as_vectors(&l, &["Pos", "Missing"]).unwrap();
+        coords_as_vectors(&l, &["Pos"]).unwrap();
+        let (a, b): (String, String) = l
+            .load("return tostring(Pos(1)), tostring(Pos(2))")
+            .eval()
+            .unwrap();
+        assert_eq!(a, "vector3(1.5, 2.0, 3.0)");
+        assert_eq!(b, "vector3(0.0, 0.0, 0.0)");
     }
 
     #[test]

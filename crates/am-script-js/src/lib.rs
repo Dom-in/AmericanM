@@ -434,6 +434,21 @@ fn to_lua<'js>(
     })
 }
 
+/// A Lua `vector2`..`vector4`'s numbers.
+fn vector_parts(t: &mlua::Table) -> Option<Vec<f64>> {
+    let name: String = t.metatable()?.raw_get("__name").ok()?;
+    let n = match name.as_str() {
+        "vector2" => 2,
+        "vector3" => 3,
+        "vector4" => 4,
+        _ => return None,
+    };
+    ["x", "y", "z", "w"][..n]
+        .iter()
+        .map(|k| t.raw_get::<f64>(*k).ok())
+        .collect()
+}
+
 fn to_js<'js>(
     ctx: &Ctx<'js>,
     b: &Bridge,
@@ -454,6 +469,14 @@ fn to_js<'js>(
         },
         mlua::Value::Number(f) => rquickjs::Value::new_float(c, f),
         mlua::Value::String(s) => rquickjs::String::from_str(c, &s.to_string_lossy())?.into_value(),
+        // A Lua vector is an array here, as FiveM's JavaScript gives them.
+        mlua::Value::Table(t) if vector_parts(&t).is_some() => {
+            let a = rquickjs::Array::new(c)?;
+            for (i, x) in vector_parts(&t).unwrap_or_default().into_iter().enumerate() {
+                a.set(i, x)?;
+            }
+            a.into_value()
+        }
         mlua::Value::Table(t) => {
             let n = t.raw_len();
             let is_array = n > 0
@@ -582,6 +605,23 @@ mod tests {
         ] {
             assert!(got.contains(part), "{got}");
         }
+    }
+
+    #[test]
+    fn lua_vectors_are_arrays() {
+        let (lua, lines) = lua();
+        lua.load(
+            r#"function Where() return setmetatable({ x = 1.5, y = 2.0, z = 3.0 }, { __name = "vector3" }) end"#,
+        )
+        .exec()
+        .unwrap();
+        let js = JsResource::new(&lua).unwrap();
+        js.exec(
+            "v.js",
+            "const [x, y, z] = Where(); console.log(JSON.stringify([x, y, z]))",
+        )
+        .unwrap();
+        assert_eq!(lines.lock().unwrap()[0], "[1.5,2,3]");
     }
 
     #[test]

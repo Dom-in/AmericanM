@@ -4,22 +4,24 @@
 
 local spawning = 0
 
-local function dist2(ax, ay, az, bx, by, bz)
-    local dx, dy, dz = ax - bx, ay - by, az - bz
-    return dx * dx + dy * dy + dz * dz
+-- Where the player stands; nil while they are not in the world.
+local function here()
+    local ped = PlayerPedId()
+    if not DoesEntityExist(ped) then
+        return nil
+    end
+    return GetEntityCoords(ped)
 end
 
-local function near(x, y, z)
-    local px, py, pz = GetEntityCoords(PlayerPedId())
-    if not px then
-        return false
-    end
-    return dist2(px, py, pz, x, y, z) < 3 * 3
+local function near(at)
+    local p = here()
+    return p ~= nil and #(p - at) < 3
 end
 
 RegisterNetEvent("spawn:at", function(x, y, z)
     spawning = spawning + 1
     local mine = spawning
+    local at = vector3(x, y, z)
     SetPlayerCoords(x, y, z)
     CreateThread(function()
         -- Right after loading, the ground there can take a while to come
@@ -36,22 +38,22 @@ RegisterNetEvent("spawn:at", function(x, y, z)
             if spawning ~= mine then
                 return -- a newer spawn took over
             end
-            local px, py, pz = GetEntityCoords(PlayerPedId())
-            if px and still and dist2(px, py, pz, still[1], still[2], still[3]) < 0.5 * 0.5 then
+            local p = here()
+            if p and still and #(p - still) < 0.5 then
                 stillSince = stillSince or GetGameTimer()
             else
-                still, stillSince = px and { px, py, pz }, nil
+                still, stillSince = p, nil
             end
             local kept = stillSince and GetGameTimer() - stillSince >= 10000
-                and dist2(px, py, pz, x, y, z) < 12 * 12
-            if near(x, y, z) or kept then
+                and #(p - at) < 12
+            if near(at) or kept then
                 since = since or GetGameTimer()
                 if GetGameTimer() - since >= 5000 or kept then
-                    if not near(x, y, z) then
-                        x, y, z = px, py, pz -- where the game keeps them
+                    if not near(at) then
+                        at = p -- where the game keeps them
                     end
-                    TriggerEvent("playerSpawned", { x = x, y = y, z = z })
-                    TriggerServerEvent("spawn:spawned", x, y, z)
+                    TriggerEvent("playerSpawned", { x = at.x, y = at.y, z = at.z })
+                    TriggerServerEvent("spawn:spawned", at.x, at.y, at.z)
                     return
                 end
             else
@@ -61,18 +63,18 @@ RegisterNetEvent("spawn:at", function(x, y, z)
         -- The game kept the player elsewhere (a blocked point, or ground that
         -- never came in): they are in the world all the same, so the rest
         -- (loading screen, game modes) goes on from where they stand.
-        local px, py, pz = GetEntityCoords(PlayerPedId())
-        while not px do
+        local p = here()
+        while not p do
             -- The world is being (re)loaded: wait for the player.
             Wait(500)
             if spawning ~= mine then
                 return
             end
-            px, py, pz = GetEntityCoords(PlayerPedId())
+            p = here()
         end
         print(("spawn: did not reach %.1f,%.1f,%.1f; spawned where the player stands"):format(x, y, z))
-        TriggerEvent("playerSpawned", { x = px, y = py, z = pz })
-        TriggerServerEvent("spawn:spawned", px, py, pz)
+        TriggerEvent("playerSpawned", { x = p.x, y = p.y, z = p.z })
+        TriggerServerEvent("spawn:spawned", p.x, p.y, p.z)
     end)
 end)
 
