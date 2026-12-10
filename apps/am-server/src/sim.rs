@@ -1723,7 +1723,7 @@ impl Sim {
                     .set_convar(arg(0), &rest(1), cmd == "setr");
                 match r {
                     Ok(()) => {
-                        info!("{} = {:?}", arg(0), for_log(&arg(0), &rest(1)));
+                        info!("{} = {:?}", arg(0), for_log(arg(0), &rest(1)));
                         for (name, source, args, from_net) in self.flush_store() {
                             self.emit(&name, source, args, from_net);
                         }
@@ -1733,7 +1733,7 @@ impl Sim {
             }
             "convars" => {
                 for (name, value, replicated) in self.store.lock().unwrap().convars() {
-                    let value = for_log(&name, &value);
+                    let value = for_log(name, value);
                     info!(
                         "{}{name} = {value:?}",
                         if replicated { "setr " } else { "set " }
