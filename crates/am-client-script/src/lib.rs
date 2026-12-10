@@ -129,6 +129,9 @@ pub struct GameView {
     pub health: Option<f32>,
     /// Pause menu, front end or another full-screen menu is up.
     pub paused: bool,
+    /// The game's menu screens up now: `Map`, `Settings`, `Pause` (the
+    /// pause menu's list), in that order.
+    pub menus: Vec<String>,
     /// Controls (key actions) held at the last pad reading, by name.
     pub pressed: Vec<String>,
     /// This player first, then the players in its scope: server id, name.
@@ -825,6 +828,19 @@ impl ClientScript {
         g.set(
             "IsPauseMenuActive",
             lua.create_function(move |_, ()| Ok(view(&s).paused))?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "IsPauseMenuOpen",
+            // Any menu (the pause menu, the map, the settings), or one by
+            // name ("Map", "Settings", "Pause"; any case).
+            lua.create_function(move |_, which: Option<String>| {
+                let v = view(&s);
+                Ok(match which {
+                    None => v.paused || !v.menus.is_empty(),
+                    Some(name) => v.menus.iter().any(|m| m.eq_ignore_ascii_case(&name)),
+                })
+            })?,
         )?;
         // `LocalPlayer.state`: this player's bag (nil before joining).
         lua.load(
@@ -1664,6 +1680,7 @@ mod tests {
             killer: None,
             health: Some(130.0),
             paused: false,
+            menus: Vec::new(),
             pressed: vec!["horn".into()],
             players: vec![(3, "Me".into())],
             places: Vec::new(),
@@ -2134,6 +2151,40 @@ mod tests {
         assert_eq!(
             s.tick(t0 + Duration::from_millis(800), &view),
             [Output::Blip(BlipOp::Remove { id })]
+        );
+    }
+
+    #[test]
+    fn menus_are_asked_for_by_name() {
+        let mut s = ClientScript::new("m").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                print(IsPauseMenuOpen(), IsPauseMenuOpen("Map"), IsPauseMenuOpen("map"),
+                      IsPauseMenuOpen("Settings"), IsPauseMenuActive())
+            end)
+            "#,
+        )
+        .unwrap();
+        let view = GameView {
+            paused: true,
+            menus: vec!["Map".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            s.tick(Instant::now(), &view),
+            [Output::Log("[m] true\ttrue\ttrue\tfalse\ttrue".into())]
+        );
+        let mut s = ClientScript::new("n").unwrap();
+        s.exec(
+            "b.lua",
+            "CreateThread(function() print(IsPauseMenuOpen(), IsPauseMenuOpen('Pause')) end)",
+        )
+        .unwrap();
+        assert_eq!(
+            s.tick(Instant::now(), &GameView::default()),
+            [Output::Log("[n] false\tfalse".into())]
         );
     }
 

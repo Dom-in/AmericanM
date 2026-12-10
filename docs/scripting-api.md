@@ -466,6 +466,7 @@ after the call.
 | `IsPlayerDead(player?)` | This player (`PlayerId()`, -1 or no argument) is dead: true from a second after the character dies (a shorter blip of the game's flag is not a death) until it is brought back (by default at the spawn point five seconds later, see `SetAutoRespawnEnabled` and `americanm:gameRespawned`). Other players answer false |
 | `SetPlayerCoords(x, y, z)` | Moves this player there once the game has loaded the player; an error for points off the map |
 | `IsPauseMenuActive()` | The pause menu or another full-screen menu is up |
+| `IsPauseMenuOpen([name])` | Any of the game's menus is up; with `"Map"`, `"Settings"` or `"Pause"` only that one ([IS_PAUSE_MENU_OPEN](../natives/CONTROLS/IS_PAUSE_MENU_OPEN.md)) |
 | `GetGameTimer()` | Milliseconds since the resource started |
 | `SendNUIMessage(table)` | To the resource's `ui_page` as JSON; the page gets it as a `message` event (`event.data`) |
 | `SetNuiFocus(focus, cursor?)` | `true` hands keyboard and mouse to the resource's `ui_page` (the game stops reading them) until `SetNuiFocus(false)` or the resource stops. The F8 console and the pause menu still come first |
