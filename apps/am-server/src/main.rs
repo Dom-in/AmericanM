@@ -1,4 +1,4 @@
-//! `americanm-server [--dir <folder>] [--init | --new-resource <name> [--lang lua|js] [--ui]]`
+//! `americanm-server [--dir <folder>] [--init | --new-resource <name> [--lang lua|js|cs] [--ui]]`
 //!
 //! Reads `<folder>\server.toml`, starts, and reads console commands from
 //! standard input (`help` lists them).
@@ -21,7 +21,7 @@ struct Args {
     /// Make a resource to start from in the resources folder, then exit.
     #[arg(long, value_name = "NAME")]
     new_resource: Option<String>,
-    /// Language of `--new-resource`: lua or js.
+    /// Language of `--new-resource`: lua, js or cs (C# on the server).
     #[arg(long, default_value = "lua", requires = "new_resource")]
     lang: am_server::template::Lang,
     /// Give `--new-resource` a page over the game (HTML).
@@ -63,6 +63,12 @@ fn main() -> anyhow::Result<()> {
         };
         for p in am_server::template::create(&resources, name, args.lang, args.ui)? {
             println!("wrote {}", p.display());
+        }
+        if args.lang == am_server::template::Lang::Cs {
+            println!(
+                "Build it with `dotnet build {}` (it needs the server's dotnet/ folder, see docs/csharp.md).",
+                resources.join(name).join("src").display()
+            );
         }
         println!(
             "Add \"{name}\" to `ensure` in server.toml, or type `ensure {name}` in the console."

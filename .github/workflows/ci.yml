@@ -29,3 +29,7 @@ jobs:
       - run: cargo test --workspace
         env:
           AMERICANM_CS_TESTS: '1'
+      # The C# resource template builds against the runtime.
+      - run: |
+          cargo run -q -p am-server -- --dir "${{ runner.temp }}/cs-template" --new-resource demo --lang cs --ui
+          dotnet build "${{ runner.temp }}/cs-template/resources/demo/src" "-p:AmericanMRuntime=${{ github.workspace }}/target/dotnet/AmericanM.Runtime.dll"
