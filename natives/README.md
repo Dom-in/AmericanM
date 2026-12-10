@@ -30,6 +30,9 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [REGISTER_COMMAND](ANM/REGISTER_COMMAND.md) (shared)
 - [REGISTER_NET_EVENT](ANM/REGISTER_NET_EVENT.md) (shared)
 - [SEND_CHAT_MESSAGE](ANM/SEND_CHAT_MESSAGE.md) (server)
+- [SET_AUTO_RESPAWN_ENABLED](ANM/SET_AUTO_RESPAWN_ENABLED.md) (client)
+- [SET_GAME_DEATH_SCREEN_ENABLED](ANM/SET_GAME_DEATH_SCREEN_ENABLED.md) (client)
+- [SET_GAME_PHONE_ENABLED](ANM/SET_GAME_PHONE_ENABLED.md) (client)
 - [SET_GAME_TYPE](ANM/SET_GAME_TYPE.md) (server)
 - [SET_MAP_NAME](ANM/SET_MAP_NAME.md) (server)
 - [SET_TIMEOUT](ANM/SET_TIMEOUT.md) (shared)
@@ -88,6 +91,10 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [SET_RESOURCE_KVP_FLOAT](KVP/SET_RESOURCE_KVP_FLOAT.md) (server)
 - [SET_RESOURCE_KVP_INT](KVP/SET_RESOURCE_KVP_INT.md) (server)
 - [START_FIND_KVP](KVP/START_FIND_KVP.md) (server)
+
+## NETWORK
+
+- [NETWORK_RESURRECT_LOCAL_PLAYER](NETWORK/NETWORK_RESURRECT_LOCAL_PLAYER.md) (client)
 
 ## NUI
 

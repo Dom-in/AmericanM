@@ -378,7 +378,7 @@ after the call.
 | `GetPlayerSpeed()` | Metres a second |
 | `IsPlayerInVehicle()` | |
 | `GetPlayerVehicleSeat()` | `"driver"`, `"passenger"`, `"pilot"` or nil |
-| `IsPlayerDead(player?)` | This player (`PlayerId()`, -1 or no argument) is dead: true from a second after the character dies (a shorter blip of the game's flag is not a death) until the game brings it back (about ten seconds later, see `americanm:gameRespawned`). Other players answer false. There is no health value yet |
+| `IsPlayerDead(player?)` | This player (`PlayerId()`, -1 or no argument) is dead: true from a second after the character dies (a shorter blip of the game's flag is not a death) until it is brought back (by default at the spawn point five seconds later, see `SetAutoRespawnEnabled` and `americanm:gameRespawned`). Other players answer false |
 | `SetPlayerCoords(x, y, z)` | Moves this player there once the game has loaded the player; an error for points off the map |
 | `IsPauseMenuActive()` | The pause menu or another full-screen menu is up |
 | `GetGameTimer()` | Milliseconds since the resource started |
@@ -399,6 +399,8 @@ after the call.
 | `AddEventHandler(name, fn(...))` | |
 | `SetControlEnabled(name, enabled)` | Turns a control (see [Controls](#controls)) off or back on. Off, its keys do nothing and its pad button is held back too; it comes back on when the resource stops |
 | `SetGamePhoneEnabled(enabled)` | The game's own phone on or off for this resource. Off by default (sandbox); back off when the resource stops. See [controls](controls.md#the-phone) |
+| `SetAutoRespawnEnabled(enabled)` | Sessions keep no game saves, so the game never brings a dead player back by itself: AmericanM does, at the spawn point five seconds after death. `false` turns that off for this resource (it handles death itself, with `NetworkResurrectLocalPlayer`); back on when the resource stops |
+| `NetworkResurrectLocalPlayer(x, y, z, heading)` | Brings this player back at a place, dead or alive: the character is restored and stands there, facing `heading` (degrees). FiveM's further arguments are accepted and ignored |
 | `SetGameDeathScreenEnabled(enabled)` | The game's own death screen (its big word in the middle) on for this resource. Off by default (sandbox); back off when the resource stops. The red filter at death is not part of it |
 | `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
@@ -602,7 +604,7 @@ Built-in client events:
 
 | Event | Notes |
 |---|---|
-| `americanm:gameRespawned({ x, y, z })` | The player died (or fell out of the world) and the game brought them back at a place of its own, given here. The screen fades back in 1.5 s later; a resource that moves the player meanwhile keeps it black until they stand at the new spot |
+| `americanm:gameRespawned({ x, y, z })` | The player died (or fell out of the world) and was brought back at the place given here: by the automatic respawn (at the spawn point), a resource's `NetworkResurrectLocalPlayer`, or the game itself. The screen fades back in 1.5 s later; a resource that moves the player meanwhile keeps it black until they stand at the new spot |
 | `chatMessage(author, color, text)` | A chat line: a player's (from the `americanm` console's chat), or the server's `SendChatMessage` with an empty `author`; `color` is `{ 255, 255, 255 }`. Server resources can send the same with `TriggerClientEvent("chatMessage", …)` once the client calls `RegisterNetEvent("chatMessage")` |
 
 Events of the example `spawn` resource: on the client `playerSpawned({ x, y, z })` once the player stands at the spawn point, as in FiveM (or, if the game keeps them still at a place of its own within 12 m for 10 s, there; after 70 s wherever they are); on the server `spawn:playerSpawned(player, x, y, z)`. It sends the player back to a spawn point on `americanm:gameRespawned`.

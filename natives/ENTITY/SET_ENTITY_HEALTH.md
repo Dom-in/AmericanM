@@ -10,7 +10,7 @@ apiset: client
 SetEntityHealth(id, health)
 ```
 
-Sets the health of this player's character on the next game tick. A fresh character has 130. Setting 0 kills the character. A dead character is not brought back: setting health while dead does nothing, and the game respawns the player by itself.
+Sets the health of this player's character on the next game tick. A fresh character has 130. Setting 0 kills the character. A dead character is not brought back: setting health while dead does nothing. Use [NETWORK_RESURRECT_LOCAL_PLAYER](../NETWORK/NETWORK_RESURRECT_LOCAL_PLAYER.md) for that.
 
 ## Parameters
 

@@ -20,6 +20,16 @@ use am_protocol::{ClientResource, Value};
 pub enum Effect {
     /// The local player's health, set by a script.
     Health(f32),
+    /// Bring the local player back at a place.
+    Revive {
+        pos: [f32; 3],
+        heading: f32,
+    },
+    /// A resource turns the automatic respawn off (false) or back on.
+    AutoRespawn {
+        resource: String,
+        on: bool,
+    },
     /// A resource wants the game's own death screen (on) or no longer.
     DeathScreen {
         resource: String,
@@ -397,6 +407,11 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
         },
         Output::Voice(req) => Effect::Voice(req),
         Output::Health(h) => Effect::Health(h),
+        Output::Revive { pos, heading } => Effect::Revive { pos, heading },
+        Output::AutoRespawn(on) => Effect::AutoRespawn {
+            resource: resource.to_owned(),
+            on,
+        },
         Output::DeathScreen(on) => Effect::DeathScreen {
             resource: resource.to_owned(),
             on,
