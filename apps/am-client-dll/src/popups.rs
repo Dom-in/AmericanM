@@ -18,7 +18,11 @@ const POPUPS: [Popup; 4] = [
     (0x044c_c680, 0x8b6e_7a69_382f_1ce0, "phone messages"),
     (0x044c_1d30, 0xdec4_39a6_d950_2cab, "ticker lines"),
     (0x044c_1970, 0x808d_0c83_bece_7ace, "hints"),
-    (0x044c_25c0, 0x9388_a28d_14c3_4cc7, "the story's empty pause map"),
+    (
+        0x044c_25c0,
+        0x9388_a28d_14c3_4cc7,
+        "the story's empty pause map",
+    ),
 ];
 
 /// Turns the game's popups off; says which ones are. A handler that is not
