@@ -820,6 +820,16 @@ pub fn character_models() -> Vec<u32> {
 }
 
 /// A line for the debug menu: characters shown, and how many are stand-ins.
+/// The game handle of each remote player's character: (server id, handle).
+pub fn handles() -> Vec<(u32, u32)> {
+    with(|s| {
+        s.peds
+            .iter()
+            .filter_map(|(id, ped)| Some((*id, read::<u32>(*ped + 0x9c)?)))
+            .collect()
+    })
+}
+
 pub fn summary() -> String {
     with(|s| {
         let stand = s.peds.keys().filter(|id| stand_in(**id)).count();

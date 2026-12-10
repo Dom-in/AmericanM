@@ -96,6 +96,17 @@ impl Camera {
     }
 }
 
+/// What killed the local player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Killer {
+    /// Its own doing: a fall, drowning, its health set to 0.
+    Itself,
+    /// Another player (server id), and whether it was their car that hit.
+    Player { id: u32, in_vehicle: bool },
+    /// Something else, or not known.
+    Unknown,
+}
+
 /// What scripts can know about the game this tick.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameView {
@@ -111,6 +122,8 @@ pub struct GameView {
     /// The local player's character is dead: from a second after it dies until
     /// the game brings it back.
     pub dead: bool,
+    /// What killed it, while [`Self::dead`].
+    pub killer: Option<Killer>,
     /// The local player's health as the game keeps it (130 for a player at
     /// full health, 0 dead), once there is a player.
     pub health: Option<f32>,
@@ -1130,7 +1143,21 @@ impl ClientScript {
     /// handle above every server entity id (those are 16-bit), and the
     /// entity functions answer for it from the game view.
     fn install_local_ped(&self) -> Result<()> {
-        self.lua.load(LOCAL_PED_LUA).set_name("=localped").exec()?;
+        // What killed this player while it is dead: "self", or "player" with
+        // the server id and whether their car hit; else nothing.
+        let s = self.shared.clone();
+        let killer = self.lua.create_function(move |_, ()| {
+            let v = s.view.lock().unwrap().clone();
+            Ok(match v.killer.filter(|_| v.dead) {
+                Some(Killer::Itself) => (Some("self"), None, false),
+                Some(Killer::Player { id, in_vehicle }) => (Some("player"), Some(id), in_vehicle),
+                _ => (None, None, false),
+            })
+        })?;
+        self.lua
+            .load(LOCAL_PED_LUA)
+            .set_name("=localped")
+            .call::<()>(killer)?;
         am_script_lua::compat::coords_as_vectors(
             &self.lua,
             &[
@@ -1261,11 +1288,35 @@ local function over(name, mine, none)
         return none
     end
 end
+-- Other players' characters: OTHERS + their server id, while in scope.
+local OTHERS = 131072
+local killer = ...
 function PlayerPedId() return PED end
 -- The local player: as in `GetPlayerServerId(PlayerId())`.
 function PlayerId() return 0 end
 function GetPlayerPed(player)
     if player == -1 or player == 0 then return PED end
+    if math.type(player) == "integer" and player > 0 and NetworkIsPlayerActive(player) then
+        return OTHERS + player
+    end
+    return 0
+end
+function NetworkGetPlayerIndexFromPed(ped)
+    if ped == PED then return 0 end
+    if math.type(ped) == "integer" and ped > OTHERS and NetworkIsPlayerActive(ped - OTHERS) then
+        return ped - OTHERS
+    end
+    return -1
+end
+function IsPedAPlayer(ped) return NetworkGetPlayerIndexFromPed(ped) ~= -1 end
+-- Only the local player's own death is known: its own ped after a fall or
+-- the like, the ped of the player who killed it, else 0.
+function GetPedSourceOfDeath(ped)
+    if ped ~= PED then return 0 end
+    local kind, id = killer()
+    if kind == "self" then return PED end
+    if kind == "player" then return OTHERS + id end
+    return 0
 end
 over("DoesEntityExist", function() return (coords()) ~= nil end, false)
 over("GetEntityCoords", coords)
@@ -1274,6 +1325,14 @@ over("GetEntityHeading", function() return math.deg(heading()) % 360 end)
 over("GetEntitySpeed", speed, 0.0)
 over("GetEntityType", function() return 1 end, 0)
 over("IsPedInAnyVehicle", in_vehicle, false)
+-- Of other players, only the one who killed this player is known: whether
+-- it was their car that hit.
+local ped_in_vehicle = IsPedInAnyVehicle
+function IsPedInAnyVehicle(ped, ...)
+    local kind, id, car = killer()
+    if kind == "player" and ped == OTHERS + id then return car end
+    return ped_in_vehicle(ped, ...)
+end
 over("IsEntityDead", function() return dead() end, false)
 over("IsPedDeadOrDying", function() return dead() end, false)
 over("GetEntityHealth", function() return health() or 0 end, 0)
@@ -1433,6 +1492,7 @@ mod tests {
             speed: 25.0,
             seat: Some(Seat::Driver),
             dead: false,
+            killer: None,
             health: Some(130.0),
             paused: false,
             pressed: vec!["horn".into()],
@@ -1709,13 +1769,96 @@ mod tests {
                 "baseevents:onPlayerWasted".to_owned(),
                 vec![at.clone()],
             ),
-            (true, "baseevents:onPlayerWasted".to_owned(), vec![at]),
+            (
+                true,
+                "baseevents:onPlayerWasted".to_owned(),
+                vec![at.clone()],
+            ),
         ];
         assert_eq!(step(&dead), died);
         // Still dead: nothing more; alive again, then the next death.
         assert!(step(&dead).is_empty());
         assert!(step(&alive).is_empty());
         assert_eq!(step(&dead), died);
+        // A fall: the player's own doing.
+        assert!(step(&alive).is_empty());
+        let fell = GameView {
+            killer: Some(Killer::Itself),
+            ..dead.clone()
+        };
+        assert_eq!(step(&fell), died);
+        // Run over by player 7's car.
+        assert!(step(&alive).is_empty());
+        let run_over = GameView {
+            server_id: 3,
+            players: vec![(3, "Me".into()), (7, "Ann".into())],
+            killer: Some(Killer::Player {
+                id: 7,
+                in_vehicle: true,
+            }),
+            ..dead.clone()
+        };
+        let data = Value::Map(vec![
+            (Value::Str("deathCoords".into()), at.clone()),
+            (Value::Str("killerinveh".into()), Value::Bool(true)),
+        ]);
+        let killed = step(&run_over);
+        let names: Vec<&str> = killed.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "baseevents:onPlayerKilled",
+                "baseevents:onPlayerKilled",
+                "baseevents:onPlayerWasted",
+                "baseevents:onPlayerWasted"
+            ]
+        );
+        let (_, _, args) = &killed[1];
+        assert_eq!(args[0], Value::Int(7));
+        let Value::Map(got) = &args[1] else {
+            panic!("{args:?}")
+        };
+        let mut got = got.clone();
+        got.sort_by_key(|(k, _)| format!("{k:?}"));
+        assert_eq!(Value::Map(got), data);
+    }
+
+    #[test]
+    fn players_peds_and_the_killer_as_fivem_has_them() {
+        let mut s = ClientScript::new("k").unwrap();
+        // The game installs it again over its entity functions.
+        s.install_local_ped().unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                local me, ann = PlayerPedId(), GetPlayerPed(7)
+                print(GetPlayerPed(9), ann - 131072, NetworkGetPlayerIndexFromPed(me),
+                      NetworkGetPlayerIndexFromPed(ann), NetworkGetPlayerIndexFromPed(5),
+                      IsPedAPlayer(ann), IsPedAPlayer(5),
+                      GetPedSourceOfDeath(me) == ann, GetPedSourceOfDeath(ann),
+                      IsPedInAnyVehicle(ann, false))
+            end)
+            "#,
+        )
+        .unwrap();
+        let view = GameView {
+            server_id: 3,
+            players: vec![(3, "Me".into()), (7, "Ann".into())],
+            dead: true,
+            killer: Some(Killer::Player {
+                id: 7,
+                in_vehicle: false,
+            }),
+            ..Default::default()
+        };
+        let out = s.tick(Instant::now(), &view);
+        assert_eq!(
+            out,
+            [Output::Log(
+                "[k] 0\t7\t0\t7\t-1\ttrue\tfalse\ttrue\t0\tfalse".into()
+            )]
+        );
     }
 
     #[test]

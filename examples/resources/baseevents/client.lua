@@ -5,15 +5,18 @@
 --   RegisterNetEvent("baseevents:enteredVehicle", function(seat) ... end)
 --   RegisterNetEvent("baseevents:leftVehicle", function(seat) ... end)
 --   RegisterNetEvent("baseevents:onPlayerDied", function(killerType, deathCoords) ... end)
+--   RegisterNetEvent("baseevents:onPlayerKilled", function(killerId, data) ... end)
 --   RegisterNetEvent("baseevents:onPlayerWasted", function(deathCoords) ... end)
 -- where `source` is the player, `seat` is "driver", "passenger" or
 -- "pilot", and `deathCoords` is { x, y, z } (a list, as in FiveM:
--- deathCoords[1] is x). Client resources hear the two death events too
+-- deathCoords[1] is x). Client resources hear the death events too
 -- (AddEventHandler, same arguments).
 --
--- The game does not tell who or what killed the player, so every death is
--- `onPlayerDied` with killerType -1 (unknown); `onPlayerKilled` is never
--- sent.
+-- A death caused by another player is `onPlayerKilled`, with the killer's
+-- server id and data = { killerinveh = whether their car hit,
+-- deathCoords = ... }. Any other death (a fall, drowning, something that
+-- is not a player) is `onPlayerDied` with killerType -1. `onPlayerWasted`
+-- comes with every death.
 
 CreateThread(function()
     local seat = nil
@@ -40,8 +43,17 @@ CreateThread(function()
         local now = IsPedDeadOrDying(ped, true)
         if now and not dead then
             local at = { table.unpack(GetEntityCoords(ped)) }
-            TriggerEvent("baseevents:onPlayerDied", -1, at)
-            TriggerServerEvent("baseevents:onPlayerDied", -1, at)
+            local killer = GetPedSourceOfDeath(ped)
+            local player = NetworkGetPlayerIndexFromPed(killer)
+            if killer ~= ped and player ~= -1 then
+                local id = GetPlayerServerId(player)
+                local data = { killerinveh = IsPedInAnyVehicle(killer, false), deathCoords = at }
+                TriggerEvent("baseevents:onPlayerKilled", id, data)
+                TriggerServerEvent("baseevents:onPlayerKilled", id, data)
+            else
+                TriggerEvent("baseevents:onPlayerDied", -1, at)
+                TriggerServerEvent("baseevents:onPlayerDied", -1, at)
+            end
             TriggerEvent("baseevents:onPlayerWasted", at)
             TriggerServerEvent("baseevents:onPlayerWasted", at)
         end
