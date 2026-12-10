@@ -26,6 +26,6 @@ The entity id.
 
 ## Notes
 
-The car appears for players within 250 m. The nearest player simulates it:
+The car appears for players within 250 m. One player's game simulates it:
 the car falls onto the ground there and stays until someone gets in and
 drives it. A model the game does not have is shown as another car.
