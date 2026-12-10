@@ -70,6 +70,8 @@ mod natives;
 mod npc;
 #[cfg(windows)]
 mod pausemouse;
+#[cfg(windows)]
+mod peds;
 pub mod player;
 mod players;
 #[cfg(windows)]
@@ -698,6 +700,9 @@ pub fn run() {
                                     for n in vehicles::take_notes() {
                                         notes_log.line(&format!("vehicles: {n}"));
                                     }
+                                    for n in peds::take_notes() {
+                                        notes_log.line(&format!("peds: {n}"));
+                                    }
                                     for n in blips::take_notes() {
                                         notes_log.line(&format!("blips: {n}"));
                                     }
@@ -1250,6 +1255,7 @@ fn session(
         let car_control = outbox.clone();
         #[cfg(windows)]
         vehicles::set_session(Some((mirror.clone(), s.player_id)));
+        peds::set_session(Some((mirror.clone(), s.player_id)));
         let view = Arc::new(Mutex::new(GameView {
             server_id: s.player_id,
             ..Default::default()
@@ -1484,6 +1490,7 @@ fn session(
         // Closed for every thread that holds it (state sending ends too).
         #[cfg(windows)]
         vehicles::set_session(None);
+        peds::set_session(None);
         conn.close(0u32.into(), b"left");
         Ok::<_, Box<dyn std::error::Error>>((end, then))
     })

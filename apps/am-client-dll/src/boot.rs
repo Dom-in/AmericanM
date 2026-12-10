@@ -324,6 +324,7 @@ fn tick() {
             unsafe { f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(e, &pos) };
         };
         crate::vehicles::tick(IMAGE.load(Ordering::Acquire), settled(), &move_entity);
+        crate::peds::tick(IMAGE.load(Ordering::Acquire), settled(), &move_entity);
     }
 }
 
