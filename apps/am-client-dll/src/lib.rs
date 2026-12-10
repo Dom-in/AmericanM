@@ -28,6 +28,8 @@ use scripts::Effect;
 #[cfg(windows)]
 mod anim;
 #[cfg(windows)]
+mod blips;
+#[cfg(windows)]
 pub mod boot;
 pub mod car;
 #[cfg(windows)]
@@ -695,6 +697,9 @@ pub fn run() {
                                     }
                                     for n in vehicles::take_notes() {
                                         notes_log.line(&format!("vehicles: {n}"));
+                                    }
+                                    for n in blips::take_notes() {
+                                        notes_log.line(&format!("blips: {n}"));
                                     }
                                     for n in world::take_notes() {
                                         notes_log.line(&format!("world: {n}"));
@@ -1721,6 +1726,22 @@ impl Overlay {
                 health::set(*h);
                 return;
             }
+            Effect::Blip { resource, op } => {
+                use am_client_script::BlipOp;
+                blips::request(match op {
+                    BlipOp::Add { id, pos } => blips::Request::Add {
+                        resource: resource.clone(),
+                        id: *id,
+                        pos: *pos,
+                    },
+                    BlipOp::Sprite { id, style } => blips::Request::Style {
+                        id: *id,
+                        style: *style,
+                    },
+                    BlipOp::Remove { id } => blips::Request::Remove { id: *id },
+                });
+                return;
+            }
             Effect::Revive { pos, heading } => {
                 health::revive(*pos, *heading);
                 return;
@@ -1745,6 +1766,9 @@ impl Overlay {
                 input::resource_stopped(resource);
                 pmhook::want_death_screen(resource, false);
                 health::want_auto_respawn(resource, true);
+                blips::request(blips::Request::RemoveAll {
+                    resource: resource.clone(),
+                });
                 frontend::set_script_focus(resource, false);
                 if let Ok(mut k) = frontend::KEY_MAPS.lock() {
                     k.remove_resource(resource);

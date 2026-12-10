@@ -1,0 +1,275 @@
+//! Map icons (blips) that scripts add, made by the title's own blip manager
+//! on the main thread (build b99f876b only), so the game draws them on the
+//! pause map like its own.
+//!
+//! A blip is made for a fixed place with a style (the style decides the
+//! icon). The game's own icons are hidden by renaming their style records
+//! ([`crate::icons`]); a script's blip gets the records its style uses back
+//! and is then made once more, because the game looks the records up only
+//! when it first draws a blip.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// The title's blip manager (a pointer to it).
+const MANAGER: usize = 0x999_abd0;
+/// The title's "make a blip" (manager, style hash, &target) -> blip.
+const CREATE: usize = 0xc1_c150;
+/// The title's "remove a blip" (manager, handle).
+const REMOVE: usize = 0x1f_13d0;
+/// The title's allocator (size) -> memory.
+const ALLOC: usize = 0x4f9_7130;
+/// The vtable of a blip target that is a fixed place.
+const COORD_TARGET_VT: usize = 0x66e_0090;
+/// Where a blip keeps its handle.
+const HANDLE_AT: usize = 0x140;
+/// Where a blip keeps its style record, once the game has set it up.
+const RECORD_AT: usize = 0xe0;
+/// The style records' vtable (see [`crate::icons`]).
+const RECORD_VT: usize = 0x630_e580;
+
+/// A plain dot: the style a blip has until a script sets another.
+pub const DEFAULT_STYLE: u32 = 0xb10e_6543;
+
+/// A change asked for by a script, done at the next frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    Add {
+        resource: String,
+        id: u32,
+        pos: [f32; 3],
+    },
+    Style {
+        id: u32,
+        style: u32,
+    },
+    Remove {
+        id: u32,
+    },
+    /// Every blip of a resource (it stopped).
+    RemoveAll {
+        resource: String,
+    },
+}
+
+/// A script's blip as the game has it.
+struct Made {
+    resource: String,
+    pos: [f32; 3],
+    style: u32,
+    /// The game's blip and handle, if made.
+    blip: Option<(usize, u32)>,
+    /// Frames until its style records are given back and it is made again.
+    settle: Option<u8>,
+}
+
+static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+static MADE: Mutex<Option<HashMap<u32, Made>>> = Mutex::new(None);
+static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note(text: String) {
+    if let Ok(mut n) = NOTES.lock() {
+        n.push(text);
+    }
+}
+
+/// What happened since the last call, for the log.
+pub fn take_notes() -> Vec<String> {
+    NOTES
+        .lock()
+        .map(|mut n| std::mem::take(&mut *n))
+        .unwrap_or_default()
+}
+
+/// Asks for a change at the next frame.
+pub fn request(r: Request) {
+    if let Ok(mut q) = QUEUE.lock() {
+        q.push(r);
+    }
+}
+
+/// Does what scripts asked for.
+///
+/// # Safety
+/// The title's main thread, image `image` of build b99f876b.
+pub unsafe fn tick(image: usize) {
+    let todo = QUEUE
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    let Ok(mut made) = MADE.lock() else { return };
+    let made = made.get_or_insert_with(HashMap::new);
+    if todo.is_empty() && made.values().all(|m| m.settle.is_none()) {
+        return;
+    }
+    for r in todo {
+        match r {
+            Request::Add { resource, id, pos } => {
+                if let Some(old) = made.remove(&id) {
+                    // SAFETY: the caller's promise.
+                    unsafe { drop_blip(image, &old) };
+                }
+                let mut m = Made {
+                    resource,
+                    pos,
+                    style: DEFAULT_STYLE,
+                    blip: None,
+                    settle: None,
+                };
+                // SAFETY: as above.
+                unsafe { make(image, &mut m) };
+                made.insert(id, m);
+            }
+            Request::Style { id, style } => {
+                if let Some(m) = made.get_mut(&id)
+                    && m.style != style
+                {
+                    // SAFETY: as above.
+                    unsafe {
+                        drop_blip(image, m);
+                        m.style = style;
+                        make(image, m);
+                    }
+                }
+            }
+            Request::Remove { id } => {
+                if let Some(m) = made.remove(&id) {
+                    // SAFETY: as above.
+                    unsafe { drop_blip(image, &m) };
+                }
+            }
+            Request::RemoveAll { resource } => {
+                made.retain(|_, m| {
+                    if m.resource != resource {
+                        return true;
+                    }
+                    // SAFETY: as above.
+                    unsafe { drop_blip(image, m) };
+                    false
+                });
+            }
+        }
+    }
+    for m in made.values_mut() {
+        match m.settle {
+            // The game's icons are hidden once, a few seconds after load: a
+            // blip made before that waits, so the records it needs are
+            // given back after they were hidden.
+            Some(0) if !crate::icons::settled() => {}
+            Some(0) => {
+                // SAFETY: as above; a blip made frames ago.
+                unsafe {
+                    let shown = give_back_records(image, m);
+                    drop_blip(image, m);
+                    make(image, m);
+                    if shown > 0 {
+                        note(format!("style {:08x}: {shown} icon records back", m.style));
+                    }
+                }
+                m.settle = None;
+            }
+            Some(n) => m.settle = Some(n - 1),
+            None => {}
+        }
+    }
+}
+
+/// Makes `m`'s blip and plans its settling.
+///
+/// # Safety
+/// As [`tick`].
+unsafe fn make(image: usize, m: &mut Made) {
+    // SAFETY: the caller's promise.
+    m.blip = unsafe { create(image, m.pos, m.style) };
+    m.settle = m.blip.map(|_| 2);
+    if m.blip.is_none() {
+        note(format!("the game made no blip (style {:08x})", m.style));
+    }
+}
+
+/// # Safety
+/// As [`tick`].
+unsafe fn drop_blip(image: usize, m: &Made) {
+    if let Some((_, handle)) = m.blip {
+        // SAFETY: the caller's promise; a handle made here.
+        unsafe { remove(image, handle) };
+    }
+}
+
+/// Gives back every icon record the blip's style record names, so the game
+/// can draw it; returns how many records came back.
+///
+/// # Safety
+/// As [`tick`]; `m.blip` made at least a frame ago.
+unsafe fn give_back_records(image: usize, m: &Made) -> usize {
+    let Some((blip, _)) = m.blip else { return 0 };
+    // SAFETY: the caller's promise: a live blip of the game's.
+    let record = unsafe { ((blip + RECORD_AT) as *const usize).read_unaligned() };
+    if record == 0 {
+        return 0;
+    }
+    // SAFETY: a pointer the game set; checked to be a style record before
+    // reading more than its first qword.
+    let vt = unsafe { (record as *const usize).read_unaligned() };
+    if vt != image + RECORD_VT {
+        return 0;
+    }
+    let mut n = crate::icons::unhide(crate::icons::own_key(record));
+    for at in (8..0x70).step_by(4) {
+        // SAFETY: inside the 0x70-byte record.
+        let word = unsafe { ((record + at) as *const u32).read_unaligned() };
+        n += crate::icons::unhide(word);
+    }
+    n
+}
+
+/// # Safety
+/// As [`tick`].
+unsafe fn create(image: usize, pos: [f32; 3], style: u32) -> Option<(usize, u32)> {
+    // SAFETY: the caller's promise: this build's globals and functions.
+    unsafe {
+        let manager = ((image + MANAGER) as *const usize).read_volatile();
+        if manager == 0 {
+            return None;
+        }
+        let alloc: extern "C" fn(usize) -> *mut u8 = std::mem::transmute(image + ALLOC);
+        let target = alloc(0x20);
+        if target.is_null() {
+            return None;
+        }
+        // The target as the game builds one for a place: vtable, 0, the
+        // place at +0x10.
+        std::ptr::write_bytes(target, 0, 0x20);
+        (target as *mut usize).write_unaligned(image + COORD_TARGET_VT);
+        (target.add(0x10) as *mut [f32; 4]).write_unaligned([pos[0], pos[1], pos[2], 0.0]);
+        let mut slot = target;
+        let make: extern "C" fn(usize, u32, *mut *mut u8) -> *mut u8 =
+            std::mem::transmute(image + CREATE);
+        let blip = make(manager, style, &mut slot);
+        if !slot.is_null() {
+            // Not taken: its own destructor (vtable slot 4) frees it.
+            let vt = (slot as *const usize).read_unaligned();
+            let free: extern "C" fn(*mut u8, u32) =
+                std::mem::transmute((vt as *const usize).add(4).read_unaligned());
+            free(slot, 1);
+        }
+        if blip.is_null() {
+            return None;
+        }
+        let handle = (blip.add(HANDLE_AT) as *const u32).read_unaligned();
+        (handle != 0).then_some((blip as usize, handle))
+    }
+}
+
+/// # Safety
+/// As [`tick`]; `handle` from [`create`].
+unsafe fn remove(image: usize, handle: u32) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        let manager = ((image + MANAGER) as *const usize).read_volatile();
+        if manager != 0 {
+            let f: extern "C" fn(usize, i32) = std::mem::transmute(image + REMOVE);
+            f(manager, handle as i32);
+        }
+    }
+}

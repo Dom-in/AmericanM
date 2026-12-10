@@ -78,6 +78,13 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [SET_ENTITY_ORPHAN_MODE](ENTITY/SET_ENTITY_ORPHAN_MODE.md) (server)
 - [SET_ENTITY_ROUTING_BUCKET](ENTITY/SET_ENTITY_ROUTING_BUCKET.md) (server)
 
+## HUD
+
+- [ADD_BLIP_FOR_COORD](HUD/ADD_BLIP_FOR_COORD.md) (client)
+- [DOES_BLIP_EXIST](HUD/DOES_BLIP_EXIST.md) (client)
+- [REMOVE_BLIP](HUD/REMOVE_BLIP.md) (client)
+- [SET_BLIP_SPRITE](HUD/SET_BLIP_SPRITE.md) (client)
+
 ## KVP
 
 - [DELETE_RESOURCE_KVP](KVP/DELETE_RESOURCE_KVP.md) (server)
