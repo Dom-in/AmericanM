@@ -515,6 +515,15 @@ MySQL.Sync = {
     execute = MySQL.update.await,
     transaction = MySQL.transaction.await,
 }
+-- For C#: runs a query and reports `sink(token, ok, result or error)`.
+function __americanm_mysql(kind, sql, params, token, sink)
+    if kind == "ready" then
+        MySQL.ready(function() sink(token, true) end)
+        return
+    end
+    MySQL[kind](sql, params):next(function(r) sink(token, true, r) end,
+        function(e) sink(token, false, tostring(e)) end)
+end
 "#;
 
 /// Puts `MySQL` into the globals of a server resource's Lua.
