@@ -1738,6 +1738,11 @@ impl Overlay {
                         id: *id,
                         style: *style,
                     },
+                    BlipOp::Colour { id, rgb } => blips::Request::Colour { id: *id, rgb: *rgb },
+                    BlipOp::Scale { id, scale } => blips::Request::Scale {
+                        id: *id,
+                        scale: *scale,
+                    },
                     BlipOp::Remove { id } => blips::Request::Remove { id: *id },
                 });
                 return;

@@ -177,8 +177,32 @@ pub enum BlipOp {
     Add { id: u32, pos: [f32; 3] },
     /// `SetBlipSprite`: the icon's style (a hash of the style's name).
     Sprite { id: u32, style: u32 },
+    /// `SetBlipColour`: the icon's colour (red, green, blue).
+    Colour { id: u32, rgb: [u8; 3] },
+    /// `SetBlipScale`: the icon's size (1.0 as the game draws it).
+    Scale { id: u32, scale: f32 },
     /// `RemoveBlip`.
     Remove { id: u32 },
+}
+
+/// `SetBlipColour`'s colours by number (as FiveM numbers its common ones).
+pub fn blip_colour(n: i64) -> Option<[u8; 3]> {
+    Some(match n {
+        0 | 4 => [240, 240, 240],
+        1 => [224, 50, 50],
+        2 => [114, 204, 114],
+        3 => [93, 182, 229],
+        5 => [240, 200, 80],
+        6 => [194, 80, 80],
+        7 => [156, 110, 175],
+        8 => [255, 133, 255],
+        17 => [255, 140, 50],
+        25 => [60, 120, 60],
+        27 => [130, 60, 200],
+        29 => [40, 60, 160],
+        40 => [60, 60, 60],
+        _ => return None,
+    })
 }
 
 /// The next blip id on this client (shared by every resource).
@@ -500,6 +524,34 @@ impl ClientScript {
                 };
                 if s.blips.lock().unwrap().contains(&id) {
                     s.push(Output::Blip(BlipOp::Sprite { id, style }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetBlipColour",
+            lua.create_function(move |_, (id, colour): (u32, i64)| {
+                let rgb = blip_colour(colour)
+                    .ok_or_else(|| mlua::Error::runtime(format!("no blip colour {colour}")))?;
+                if s.blips.lock().unwrap().contains(&id) {
+                    s.push(Output::Blip(BlipOp::Colour { id, rgb }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetBlipScale",
+            lua.create_function(move |_, (id, scale): (u32, f64)| {
+                if !(0.1..=10.0).contains(&scale) {
+                    return Err(mlua::Error::runtime("a blip's scale is 0.1 to 10"));
+                }
+                if s.blips.lock().unwrap().contains(&id) {
+                    s.push(Output::Blip(BlipOp::Scale {
+                        id,
+                        scale: scale as f32,
+                    }));
                 }
                 Ok(())
             })?,
@@ -1791,6 +1843,8 @@ mod tests {
                 r#"local blip = AddBlipForCoord(1, 2, 3)
                 SetBlipSprite(blip, "blip_waypoint")
                 SetBlipSprite(blip, 7)
+                SetBlipColour(blip, 1)
+                SetBlipScale(blip, 1.5)
                 print(DoesBlipExist(blip))
                 RemoveBlip(blip)
                 print(DoesBlipExist(blip))
@@ -1809,6 +1863,11 @@ mod tests {
                     style: 0x9d9c_bba2
                 }),
                 Output::Blip(BlipOp::Sprite { id, style: 7 }),
+                Output::Blip(BlipOp::Colour {
+                    id,
+                    rgb: [224, 50, 50]
+                }),
+                Output::Blip(BlipOp::Scale { id, scale: 1.5 }),
                 Output::Log("[a] true".into()),
                 Output::Blip(BlipOp::Remove { id }),
                 Output::Log("[a] false".into()),
@@ -1826,6 +1885,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, [Output::Log("[b] false".into())]);
+        assert!(
+            a.exec("d.lua", &format!("SetBlipColour({id}, 999)"))
+                .is_err()
+        );
+        assert!(a.exec("e.lua", &format!("SetBlipScale({id}, 0)")).is_err());
     }
 
     #[test]
