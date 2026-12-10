@@ -129,6 +129,9 @@ pub struct PlayerView {
     pub principal: String,
     /// The last position its client reported, if any.
     pub position: Option<[f32; 3]>,
+    /// With it: radians from +y, counter-clockwise, and metres a second.
+    pub heading: Option<f32>,
+    pub velocity: Option<[f32; 3]>,
     /// Round-trip time in ms, live.
     pub ping: Arc<std::sync::atomic::AtomicU32>,
 }
@@ -1147,9 +1150,87 @@ impl LuaResource {
     /// The entity and routing bucket functions, backed by `host` (see
     /// [`install_entity_api`]).
     pub fn install_entities(&self, host: Arc<dyn EntityHost>) -> Result<()> {
-        Ok(install_entity_api(&self.lua, host)?)
+        install_entity_api(&self.lua, host)?;
+        // A joined player's state: exists, x, y, z, heading (degrees),
+        // velocity x, y, z; nothing the client has not reported yet.
+        let s = self.shared.clone();
+        let state = self.lua.create_function(move |_, id: Option<i64>| {
+            let w = s.world();
+            let Some(p) = id
+                .and_then(|i| PlayerId::try_from(i).ok())
+                .and_then(|i| w.players.iter().find(|p| p.id == i))
+            else {
+                return Ok(mlua::MultiValue::new());
+            };
+            let n =
+                |v: Option<f32>| v.map_or(mlua::Value::Nil, |x| mlua::Value::Number(f64::from(x)));
+            let pos = p.position.map_or([None; 3], |v| v.map(Some));
+            let vel = p.velocity.map_or([None; 3], |v| v.map(Some));
+            let deg = p.heading.map(|h| h.to_degrees().rem_euclid(360.0));
+            Ok(mlua::MultiValue::from_vec(vec![
+                mlua::Value::Boolean(true),
+                n(pos[0]),
+                n(pos[1]),
+                n(pos[2]),
+                n(deg),
+                n(vel[0]),
+                n(vel[1]),
+                n(vel[2]),
+            ]))
+        })?;
+        self.lua
+            .load(PLAYER_PEDS_LUA)
+            .set_name("=playerpeds")
+            .call::<()>(state)?;
+        Ok(())
     }
 }
+
+/// Players' characters on the server, as FiveM's server has them:
+/// `GetPlayerPed(player)` is a handle above every entity id, and the entity
+/// functions answer for it from what the player's client last reported.
+const PLAYER_PEDS_LUA: &str = r#"
+local state = ...
+local PEDS = 131072
+local function player_of(ped)
+    ped = tonumber(ped)
+    if ped and math.type(ped) == "integer" and ped > PEDS and state(ped - PEDS) then
+        return ped - PEDS
+    end
+end
+function GetPlayerPed(player)
+    player = tonumber(player)
+    if player and math.type(player) == "integer" and player > 0 and state(player) then
+        return PEDS + player
+    end
+    return 0
+end
+local function over(name, mine)
+    local other = rawget(_G, name)
+    _G[name] = function(entity, ...)
+        local id = player_of(entity)
+        if id then return mine(id, ...) end
+        if other then return other(entity, ...) end
+    end
+end
+local function vec(x, y, z) return vector3(x or 0.0, y or 0.0, z or 0.0) end
+over("DoesEntityExist", function() return true end)
+over("GetEntityCoords", function(id)
+    local _, x, y, z = state(id)
+    return vec(x, y, z)
+end)
+over("GetEntityHeading", function(id) return select(5, state(id)) or 0.0 end)
+if rawget(_G, "GetEntityVelocity") == nil then
+    function GetEntityVelocity() return vec() end
+end
+over("GetEntityVelocity", function(id)
+    local _, _, _, _, _, x, y, z = state(id)
+    return vec(x, y, z)
+end)
+over("GetEntityType", function() return 1 end)
+over("NetworkGetEntityOwner", function(id) return id end)
+over("GetEntityRoutingBucket", function(id) return GetPlayerRoutingBucket(id) end)
+"#;
 
 /// The entity and routing bucket functions, backed by `host`:
 /// `CreateVehicle`, `CreatePed`, `CreateObject`, `DeleteEntity`,
@@ -1561,6 +1642,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn players_peds_answer_the_entity_functions() {
+        let r = LuaResource::new("near").unwrap();
+        r.install_entities(Arc::new(OneCar)).unwrap();
+        r.set_world(Arc::new(World {
+            players: vec![
+                PlayerView {
+                    id: 3,
+                    name: "Jason".into(),
+                    position: Some([10.0, 20.0, 5.0]),
+                    heading: Some(std::f32::consts::FRAC_PI_2),
+                    velocity: Some([1.0, 0.0, 0.0]),
+                    ..Default::default()
+                },
+                PlayerView {
+                    id: 7,
+                    name: "Lucia".into(),
+                    ..Default::default()
+                },
+            ],
+            connecting: vec![PlayerView {
+                id: 9,
+                ..Default::default()
+            }],
+        }));
+        let actions = r
+            .exec(
+                "server.lua",
+                r#"local ped = GetPlayerPed("3")
+                local at, v = GetEntityCoords(ped), GetEntityVelocity(ped)
+                print(ped - 131072, at.x, at.y, at.z, GetEntityHeading(ped), v.x, #(at - vector3(10.0, 20.0, 5.0)))
+                print(DoesEntityExist(ped), GetEntityType(ped), NetworkGetEntityOwner(ped), GetEntityRoutingBucket(ped))
+                local lucia = GetPlayerPed(7)
+                print(GetEntityCoords(lucia).x, GetPlayerPed(9), GetPlayerPed(42), DoesEntityExist(131072 + 42))
+                print(GetEntityCoords(4).x, GetEntityType(4), DoesEntityExist(4), GetEntityVelocity(4).x)"#,
+            )
+            .unwrap();
+        let lines: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Log { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "3\t10.0\t20.0\t5.0\t90.0\t1.0\t0.0",
+                "true\t1\t3\t0",
+                // No position yet; still joining; unknown.
+                "0.0\t0\t0\tfalse",
+                // Entities as before.
+                "1.0\t2\ttrue\t0.0",
+            ]
+        );
+    }
+
     struct TwoResources;
     impl ResourceHost for TwoResources {
         fn names(&self) -> Vec<String> {
@@ -1620,6 +1758,7 @@ mod tests {
                 principal: "key:ab".into(),
                 position: None,
                 ping: Default::default(),
+                ..Default::default()
             }],
             connecting: vec![],
         }));
@@ -2084,6 +2223,7 @@ mod tests {
                 principal: "key:ab".into(),
                 position: Some([1.0, 2.0, 3.0]),
                 ping: Arc::new(std::sync::atomic::AtomicU32::new(42)),
+                ..Default::default()
             }],
             connecting: vec![],
         }));
