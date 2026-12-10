@@ -41,6 +41,33 @@ const PLAYBACK_AHEAD: f32 = 0.06;
 /// Most microphone sound kept waiting (the voice thread stalled).
 const CAPTURE_MAX_SECONDS: usize = 1;
 
+/// The ranges the voice range key (`voice_range`, F11) steps through, by
+/// name; Normal is [`DEFAULT_PROXIMITY`].
+pub const MODES: [(&str, f32); 3] = [
+    ("Whisper", 5.0),
+    ("Normal", DEFAULT_PROXIMITY),
+    ("Shouting", 30.0),
+];
+
+/// The name the indicator shows for a range: a mode's, or metres for a
+/// range a script set.
+pub fn mode_name(proximity: f32) -> String {
+    match MODES.iter().find(|(_, r)| (r - proximity).abs() < 0.01) {
+        Some((name, _)) => (*name).to_owned(),
+        None => format!("{proximity:.0} m"),
+    }
+}
+
+/// The range after `proximity` when the key is pressed: the next mode up,
+/// back to the first after the last.
+pub fn next_mode(proximity: f32) -> f32 {
+    MODES
+        .iter()
+        .map(|(_, r)| *r)
+        .find(|r| *r > proximity + 0.01)
+        .unwrap_or(MODES[0].1)
+}
+
 pub const RESOURCE: &str = "americanm-voice";
 pub const PAGE: &str = "voice/index.html";
 
@@ -146,6 +173,9 @@ struct State {
     mixer: Mixer,
     me: PlayerId,
     transmitting: bool,
+    /// The microphone's loudness (RMS after its volume, 0-1), whether or
+    /// not it is sent: for the settings' level bar.
+    mic_level: f32,
     /// The session runs voice and a device opened.
     connected: bool,
     started: Instant,
@@ -165,6 +195,7 @@ impl State {
             mixer: Mixer::new(),
             me: 0,
             transmitting: false,
+            mic_level: 0.0,
             connected: false,
             started: Instant::now(),
         }
@@ -306,7 +337,7 @@ pub fn view() -> VoiceView {
 /// The on-screen indicator's message: whether this player transmits, and
 /// who else is talking.
 pub fn indicator_json() -> String {
-    let (on, me, open_mic, talkers) = with(|s| {
+    let (on, me, open_mic, talkers, proximity) = with(|s| {
         let now = s.now_ms();
         let talkers: Vec<PlayerId> = s
             .mixer
@@ -319,6 +350,7 @@ pub fn indicator_json() -> String {
             s.transmitting,
             s.settings.open_mic,
             talkers,
+            s.proximity,
         )
     });
     let names: Vec<String> = talkers
@@ -328,7 +360,8 @@ pub fn indicator_json() -> String {
         })
         .collect();
     format!(
-        "{{\"type\":\"americanm:voice\",\"on\":{on},\"me\":{me},\"openMic\":{open_mic},\"talkers\":[{}]}}",
+        "{{\"type\":\"americanm:voice\",\"on\":{on},\"me\":{me},\"openMic\":{open_mic},\"mode\":{},\"talkers\":[{}]}}",
+        crate::loading::json_str(&mode_name(proximity)),
         names.join(",")
     )
 }
@@ -502,12 +535,28 @@ fn run(sender: &am_client_core::StateSender, log: &mut Log) {
         )
     });
     let mut was_sending = false;
+    let mut range_held = false;
     let (mut mono, mut out) = (Vec::with_capacity(FRAME * 2), Vec::with_capacity(FRAME * 4));
     while !sender.closed() {
         let tick = Instant::now();
-        let ptt = crate::input::pressed().contains(&"push_to_talk");
+        let pressed = crate::input::pressed();
+        let ptt = pressed.contains(&"push_to_talk");
+        let range_key = pressed.contains(&"voice_range");
+        if range_key && !range_held {
+            let now = with(|s| {
+                s.proximity = next_mode(s.proximity);
+                s.proximity
+            });
+            log.line(&format!("voice: range {} ({now} m)", mode_name(now)));
+        }
+        range_held = range_key;
         if let Some(c) = &mut capture {
             let samples = std::mem::take(&mut *captured.lock().unwrap_or_else(|e| e.into_inner()));
+            if !samples.is_empty() {
+                let level = am_voice::rms(&samples) * with(|s| s.settings.mic_volume);
+                // Rises at once, falls slowly: a bar that is readable.
+                with(|s| s.mic_level = level.min(1.0).max(s.mic_level * 0.85));
+            }
             let (mode, range, gain, level, loopback) = with(|s| {
                 (
                     transmit(s.allowed(), ptt, s.settings.open_mic),
@@ -590,6 +639,18 @@ mod tests {
         assert_eq!(s.mic_volume, 1.0, "out of range: default kept");
         assert_eq!(p.len(), 3, "{p:?}");
         assert_eq!(Settings::parse("").0, Settings::default());
+    }
+
+    #[test]
+    fn the_range_key_steps_through_the_modes() {
+        assert_eq!(mode_name(DEFAULT_PROXIMITY), "Normal");
+        assert_eq!(next_mode(DEFAULT_PROXIMITY), 30.0);
+        assert_eq!(mode_name(next_mode(30.0)), "Whisper");
+        assert_eq!(mode_name(next_mode(5.0)), "Normal");
+        // A script's own range: its metres, then the next mode up.
+        assert_eq!(mode_name(12.0), "12 m");
+        assert_eq!(next_mode(12.0), DEFAULT_PROXIMITY);
+        assert_eq!(next_mode(100.0), 5.0);
     }
 
     #[test]
