@@ -136,6 +136,11 @@ pub struct GameView {
     pub voice: VoiceView,
     /// Once the world is drawn.
     pub camera: Option<Camera>,
+    /// The game clock as players see it: day (1-31), month (0-11), year,
+    /// hour, minute, second.
+    pub clock: Option<[u32; 6]>,
+    /// The weather the server set (`SUNNY`, `RAIN`, ...).
+    pub weather: Option<String>,
 }
 
 /// Voice chat as scripts see it.
@@ -549,6 +554,50 @@ impl ClientScript {
                 Ok(matches!(player, None | Some(0 | -1)) && view(&s).dead)
             })?,
         )?;
+        // The game clock as players see it (FiveM's names; 0 before the
+        // world is up). The month counts from 0, as FiveM's does.
+        for (name, field) in [
+            ("GetClockDayOfMonth", 0),
+            ("GetClockMonth", 1),
+            ("GetClockYear", 2),
+            ("GetClockHours", 3),
+            ("GetClockMinutes", 4),
+            ("GetClockSeconds", 5),
+        ] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| {
+                    Ok(s.view.lock().unwrap().clock.map_or(0, |c| c[field]))
+                })?,
+            )?;
+        }
+        let s = self.shared.clone();
+        g.set(
+            "GetClockDayOfWeek",
+            // 0 is Sunday.
+            lua.create_function(move |_, ()| {
+                Ok(s.view.lock().unwrap().clock.map_or(0, |c| {
+                    weekday(i64::from(c[2]), i64::from(c[1]) + 1, i64::from(c[0]))
+                }))
+            })?,
+        )?;
+        // The weather the server set, as `GetHashKey` gives its name; the
+        // shared weather does not change gradually, so both are the same.
+        for name in ["GetPrevWeatherTypeHashName", "GetNextWeatherTypeHashName"] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, ()| {
+                    Ok(s.view
+                        .lock()
+                        .unwrap()
+                        .weather
+                        .as_deref()
+                        .map_or(0, |w| am_protocol::joaat(w) as i32))
+                })?,
+            )?;
+        }
         let s = self.shared.clone();
         g.set(
             "GetPlayerVehicleSeat",
@@ -1346,6 +1395,17 @@ function SetEntityCoords(id, x, y, z)
 end
 "#;
 
+/// The day of the week of a date (0 is Sunday).
+fn weekday(year: i64, month: i64, day: i64) -> u32 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    // 1970-01-01 was a Thursday.
+    (days + 4).rem_euclid(7) as u32
+}
+
 /// A point given as x, y, z or as a vector.
 fn point(args: &mlua::MultiValue) -> mlua::Result<[f32; 3]> {
     let num = |v: Option<&mlua::Value>| -> Option<f32> {
@@ -1499,6 +1559,8 @@ mod tests {
             players: vec![(3, "Me".into())],
             voice: VoiceView::default(),
             camera: None,
+            clock: None,
+            weather: None,
         }
     }
 
@@ -1821,6 +1883,38 @@ mod tests {
         let mut got = got.clone();
         got.sort_by_key(|(k, _)| format!("{k:?}"));
         assert_eq!(Value::Map(got), data);
+    }
+
+    #[test]
+    fn the_clock_and_weather_as_players_see_them() {
+        let mut s = ClientScript::new("c").unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                print(GetClockHours(), GetClockMinutes(), GetClockSeconds(), GetClockDayOfMonth(),
+                      GetClockMonth(), GetClockYear(), GetClockDayOfWeek(),
+                      GetPrevWeatherTypeHashName() == GetHashKey("RAIN"),
+                      GetNextWeatherTypeHashName() == GetHashKey("rain"))
+            end)
+            "#,
+        )
+        .unwrap();
+        // Thursday 10 December 2026, 14:05:09.
+        let view = GameView {
+            clock: Some([10, 11, 2026, 14, 5, 9]),
+            weather: Some("RAIN".into()),
+            ..Default::default()
+        };
+        let out = s.tick(Instant::now(), &view);
+        assert_eq!(
+            out,
+            [Output::Log(
+                "[c] 14\t5\t9\t10\t11\t2026\t4\ttrue\ttrue".into()
+            )]
+        );
+        assert_eq!(weekday(1970, 1, 1), 4);
+        assert_eq!(weekday(2000, 2, 29), 2);
     }
 
     #[test]

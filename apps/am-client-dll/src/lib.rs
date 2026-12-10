@@ -2075,6 +2075,8 @@ fn sync(
             v.paused = paused;
             v.dead = dead;
             v.killer = killer;
+            v.clock = world::clock(mem, image);
+            v.weather = world::weather();
             v.health = health;
             v.seat = seat.map(|s| match s {
                 game_state::Seat::Driver => am_client_script::Seat::Driver,
