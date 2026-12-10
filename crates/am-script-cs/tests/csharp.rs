@@ -44,6 +44,15 @@ fn csharp_scripts_run_over_the_lua_api() {
     }
     am_script_cs::start(&runtime).unwrap();
     let r = LuaResource::new("cs").unwrap();
+    let shared = am_script_lua::exports::SharedExports::default();
+    r.install_exports(shared.clone()).unwrap();
+    let bank = LuaResource::new("bank").unwrap();
+    bank.install_exports(shared).unwrap();
+    bank.exec(
+        "bank.lua",
+        "exports(\"balance\", function(p) return p * 10, \"EUR\" end)",
+    )
+    .unwrap();
     let cs = CsResource::new(r.lua()).unwrap();
     cs.load(&fixture).unwrap();
     let mut out = logs(&r.take_pending());
@@ -75,6 +84,7 @@ function Empty() return {} end";
         ("cs:vec", None, vec![vec]),
         ("cs:fn", None, vec![]),
         ("cs:empty", None, vec![]),
+        ("cs:exports", None, vec![]),
         ("cs:throw", None, vec![]),
     ] {
         let (actions, errors) = r.dispatch(name, source, &args);
@@ -87,6 +97,11 @@ function Empty() return {} end";
         assert!(error.is_none(), "{error:?}");
         take(actions, &mut out);
     }
+    // A Lua resource calls the C# export.
+    let twice = bank
+        .exec("shop.lua", "print(\"twice \" .. exports.cs:twice(21))")
+        .unwrap();
+    assert!(logs(&twice).contains(&"twice 42".to_string()), "{twice:?}");
     // Ticks: the C# tick runs, awaits a tick's delay, then sends an event.
     let start = Instant::now();
     for i in 0..5 {
@@ -101,6 +116,7 @@ function Empty() return {} end";
         "vec 1.5 2 3 cs",
         "lua says 42",
         "empty 0 0",
+        "bank 40 50 EUR",
         "cs:throw: InvalidOperationException: boom",
         "cmd 3 2 cscmd a b",
         "after delay",

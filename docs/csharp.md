@@ -95,12 +95,14 @@ once when the resource starts. A resource may list several assemblies.
 | `RegisterNetEvent(name)`, `RegisterCommand(name, (player, args, raw) => ...)` | As in Lua |
 | `API.GetPlayerName`, `GetPlayers`, `DropPlayer`, `GetConvar`, `CreateVehicle`, `DeleteEntity`, `DoesEntityExist`, `GetEntityCoords`, `GetCurrentResourceName` | Typed helpers |
 | `Natives.Call<T>(name, ...)`, `Natives.Call(name, ...)`, `Natives.Invoke(name, ...)` | Any function of the [server API](scripting-api.md#server-functions) by its Lua name; `Invoke` gives all results |
+| `Exports.Add(name, delegate)` | Offers a function to other resources (Lua `exports.res:name(...)`, JavaScript, C#) |
+| `Exports["res"].Call<T>(name, ...)`, `Exports["res"].Invoke(name, ...)`, `((dynamic)Exports["res"]).name(...)` | Calls another resource's export; `Invoke` gives all results, a `dynamic` call the first |
 | `LuaFunction` | A Lua function handed to C# (an export, a callback): `f.Invoke<T>(...)` |
 | `Debug.WriteLine(text)` | To the server log, as `print` |
 
 Values cross as copies. Vectors cross as `System.Numerics` vectors. A
 delegate passed to a function (as `RegisterCommand` does) is called back
-on the server's thread. Exports are not reachable from C# yet.
+on the server's thread.
 
 Everything runs on the server's simulation thread. Code that leaves it
 (`Task.Run`, threads, timers of its own) must not call the API from there;
