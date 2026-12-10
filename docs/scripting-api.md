@@ -24,8 +24,9 @@ spawnpoint = ["-1820.5, -2004.5, 4.9"]   # a key holds a string or a list
 ```
 
 To start a new one, `americanm-server --new-resource myhud --lang js --ui`
-(or `--lang lua`, with or without `--ui`) writes a working resource with a
-chat command, a client event and a page.
+(or `--lang lua` or `--lang cs`, with or without `--ui`) writes a working resource with a
+chat command, a client event and a page. With `--lang cs` the server half is
+a C# project to build ([C# resources](csharp.md)).
 
 The server sends client scripts and files to players when they join, and
 again whenever the resource restarts. A full example is in

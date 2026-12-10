@@ -23,6 +23,15 @@ JavaScript resources are not affected.
 
 ## A resource
 
+The quickest start is a template: `americanm-server --new-resource mine --lang cs`
+writes `resources/mine` with a C# project in `src/` (its server half) and a
+Lua client script. `dotnet build resources/mine/src` builds `bin/mine.dll`,
+which `resource.toml` names. The project expects the runtime in `dotnet/`
+next to the resources folder; pass `-p:AmericanMRuntime=<path to
+AmericanM.Runtime.dll>` if it is elsewhere.
+
+By hand, a resource looks like this:
+
 ```
 resources/greeter/
   resource.toml
