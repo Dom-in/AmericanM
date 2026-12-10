@@ -107,6 +107,7 @@ once when the resource starts. A resource may list several assemblies.
 | `Exports.Add(name, delegate)` | Offers a function to other resources (Lua `exports.res:name(...)`, JavaScript, C#) |
 | `Exports["res"].Call<T>(name, ...)`, `Exports["res"].Invoke(name, ...)`, `((dynamic)Exports["res"]).name(...)` | Calls another resource's export; `Invoke` gives all results, a `dynamic` call the first |
 | `LuaFunction` | A Lua function handed to C# (an export, a callback): `f.Invoke<T>(...)` |
+| `await MySQL.Query(sql, parameters)`, `Single`, `Scalar`, `Scalar<T>`, `Insert`, `Update`, `Transaction`, `Ready` | The server's database ([Database (MySQL)](scripting-api.md#database-mysql)). Rows are `Dictionary<string, object?>`; parameters a list for `?` or a dictionary for `@name`; a failed query throws `MySqlException` |
 | `Debug.WriteLine(text)` | To the server log, as `print` |
 
 Values cross as copies. Vectors cross as `System.Numerics` vectors. A

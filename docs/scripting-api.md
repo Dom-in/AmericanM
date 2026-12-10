@@ -352,7 +352,8 @@ onNet("rp:balance", async () => {
 ```
 
 The connection has no TLS, so keep the database on the same machine or
-network. C# resources cannot reach it yet.
+network. C# resources use it through `MySQL` too ([C#](csharp.md#the-api)):
+`await MySQL.Query(...)`, `Insert`, `Scalar<long>` and so on.
 
 ### Permissions
 
