@@ -62,9 +62,18 @@ public static class MySQL
     static async Task<T?> Run<T>(string kind, object? sql, object? parameters) =>
         (T?)Codec.To(await Run(kind, sql, parameters), typeof(T));
 
-    /// <summary>The rows a statement gives (none for one that gives none).</summary>
-    public static async Task<List<Dictionary<string, object?>>> Query(string sql, object? parameters = null) =>
-        await Run<List<Dictionary<string, object?>>>("query", sql, parameters) ?? new();
+    /// <summary>
+    /// The rows a statement gives; none for one that changes things
+    /// (<see cref="Update"/> and <see cref="Insert"/> say how many and which).
+    /// </summary>
+    public static async Task<List<Dictionary<string, object?>>> Query(string sql, object? parameters = null)
+    {
+        // A statement without rows answers { affectedRows, insertId }.
+        var result = await Run("query", sql, parameters);
+        return result is List<object?> rows
+            ? (List<Dictionary<string, object?>>?)Codec.To(rows, typeof(List<Dictionary<string, object?>>)) ?? new()
+            : new();
+    }
 
     /// <summary>The first row, or null.</summary>
     public static Task<Dictionary<string, object?>?> Single(string sql, object? parameters = null) =>
