@@ -47,6 +47,16 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [GET_GAMEPLAY_CAM_FOV](CAM/GET_GAMEPLAY_CAM_FOV.md) (client)
 - [GET_GAMEPLAY_CAM_ROT](CAM/GET_GAMEPLAY_CAM_ROT.md) (client)
 
+## CLOCK
+
+- [GET_CLOCK_DAY_OF_MONTH](CLOCK/GET_CLOCK_DAY_OF_MONTH.md) (client)
+- [GET_CLOCK_DAY_OF_WEEK](CLOCK/GET_CLOCK_DAY_OF_WEEK.md) (client)
+- [GET_CLOCK_HOURS](CLOCK/GET_CLOCK_HOURS.md) (client)
+- [GET_CLOCK_MINUTES](CLOCK/GET_CLOCK_MINUTES.md) (client)
+- [GET_CLOCK_MONTH](CLOCK/GET_CLOCK_MONTH.md) (client)
+- [GET_CLOCK_SECONDS](CLOCK/GET_CLOCK_SECONDS.md) (client)
+- [GET_CLOCK_YEAR](CLOCK/GET_CLOCK_YEAR.md) (client)
+
 ## CONTROLS
 
 - [IS_CONTROL_PRESSED](CONTROLS/IS_CONTROL_PRESSED.md) (client)
@@ -110,6 +120,11 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [SET_RESOURCE_KVP_FLOAT](KVP/SET_RESOURCE_KVP_FLOAT.md) (server)
 - [SET_RESOURCE_KVP_INT](KVP/SET_RESOURCE_KVP_INT.md) (server)
 - [START_FIND_KVP](KVP/START_FIND_KVP.md) (server)
+
+## MISC
+
+- [GET_NEXT_WEATHER_TYPE_HASH_NAME](MISC/GET_NEXT_WEATHER_TYPE_HASH_NAME.md) (client)
+- [GET_PREV_WEATHER_TYPE_HASH_NAME](MISC/GET_PREV_WEATHER_TYPE_HASH_NAME.md) (client)
 
 ## NETWORK
 

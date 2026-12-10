@@ -106,6 +106,25 @@ unsafe fn read_clock(image: usize) -> [u32; 6] {
     std::array::from_fn(|i| unsafe { clock.add(i).read_volatile() })
 }
 
+/// The game clock as players see it: day (1-31), month (0-11), year, hour,
+/// minute, second; `None` while it reads as no date.
+pub fn clock(mem: &dyn am_memscan::Memory, image: usize) -> Option<[u32; 6]> {
+    let mut b = [0u8; 24];
+    if !mem.read(image + CLOCK, &mut b) {
+        return None;
+    }
+    let f: [u32; 6] = std::array::from_fn(|i| {
+        u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+    });
+    let ok = (1..=31).contains(&f[0]) && f[1] < 12 && f[3] < 24 && f[4] < 60 && f[5] < 60;
+    ok.then_some(f)
+}
+
+/// The weather the server set, while in a session.
+pub fn weather() -> Option<String> {
+    STATE.lock().ok()?.as_ref().map(|s| s.world.weather.clone())
+}
+
 /// This game's hour and minute (the debug menu's).
 ///
 /// # Safety
