@@ -28,6 +28,9 @@ const COMP_POOLS: usize = 0x0abb_eee8;
 /// Component with the dead flag, and the flag's offset in it.
 const COMP_DEATH: usize = 51;
 const DEAD_FLAG: usize = 0xbf4;
+/// Component with the handle of what last hurt the character, and where.
+const COMP_SOURCE: usize = 26;
+const SOURCE_HANDLE: usize = 0x470;
 /// Entity record: type byte (3 = character) and handle.
 const RECORD_TYPE: usize = 0x30;
 const RECORD_HANDLE: usize = 0x9c;
@@ -56,31 +59,49 @@ fn ptr_at(mem: &dyn Memory, at: usize) -> Option<usize> {
 /// Whether the local player's character is dead; `None` when there is no
 /// player or the memory doesn't look as expected.
 pub fn dead(mem: &dyn Memory, image: usize) -> Option<bool> {
+    let comp = component(mem, image, COMP_DEATH, DEAD_FLAG + 1)?;
+    Some(read::<1>(mem, comp + DEAD_FLAG)?[0] != 0)
+}
+
+/// The handle of what last hurt the local player's character, as the game
+/// keeps it (the character's own handle after a fall); 0 for nothing.
+pub fn damage_source(mem: &dyn Memory, image: usize) -> Option<u32> {
+    let comp = component(mem, image, COMP_SOURCE, SOURCE_HANDLE + 4)?;
+    u32_at(mem, comp + SOURCE_HANDLE)
+}
+
+/// The local player's character's own handle.
+pub fn own_handle(mem: &dyn Memory, image: usize) -> Option<u32> {
     let record = ptr_at(mem, image + LOCAL_PLAYER)?;
     if read::<1>(mem, record + RECORD_TYPE)?[0] != TYPE_CHARACTER {
         return None;
     }
-    let index = (u32_at(mem, record + RECORD_HANDLE)? & HANDLE_INDEX) as usize;
+    u32_at(mem, record + RECORD_HANDLE)
+}
+
+/// Where component `which` of the local player's character is, if its
+/// elements are at least `min` bytes.
+fn component(mem: &dyn Memory, image: usize, which: usize, min: usize) -> Option<usize> {
+    let index = (own_handle(mem, image)? & HANDLE_INDEX) as usize;
     if index == HANDLE_INDEX as usize {
         return None;
     }
     let stride = u32_at(mem, image + COMP_STRIDE)? as usize;
-    if !(COMP_DEATH + 1..=512).contains(&stride) {
+    if !(which + 1..=512).contains(&stride) {
         return None;
     }
     let map = ptr_at(mem, image + COMP_MAP)?;
     let pools = ptr_at(mem, image + COMP_POOLS)?;
-    let slot = u16_at(mem, map + (index * stride + COMP_DEATH) * 2)?;
+    let slot = u16_at(mem, map + (index * stride + which) * 2)?;
     if slot == 0xffff {
         return None;
     }
-    let pool = ptr_at(mem, pools + COMP_DEATH * 16)?;
-    let size = u64::from_le_bytes(read(mem, pools + COMP_DEATH * 16 + 8)?) as usize;
-    if !(DEAD_FLAG + 1..=0x4_0000).contains(&size) {
+    let pool = ptr_at(mem, pools + which * 16)?;
+    let size = u64::from_le_bytes(read(mem, pools + which * 16 + 8)?) as usize;
+    if !(min..=0x4_0000).contains(&size) {
         return None;
     }
-    let comp = pool.checked_add(usize::from(slot).checked_mul(size)?)?;
-    Some(read::<1>(mem, comp + DEAD_FLAG)?[0] != 0)
+    pool.checked_add(usize::from(slot).checked_mul(size)?)
 }
 
 /// How long the flag must stay set to count as a death: while the title
@@ -164,6 +185,38 @@ impl Respawns {
         self.count += 1;
         true
     }
+}
+
+/// What killed the local player, from the handle of what last hurt it
+/// ([`damage_source`]): itself, another player's character (`players`:
+/// server id and handle), another player's car (`cars`: driver and
+/// handle), or something else.
+pub fn killer(
+    source: Option<u32>,
+    own: Option<u32>,
+    players: &[(u32, u32)],
+    cars: &[(Option<u32>, u32)],
+) -> am_client_script::Killer {
+    use am_client_script::Killer;
+    let Some(source) = source.filter(|h| *h != 0 && *h & HANDLE_INDEX != HANDLE_INDEX) else {
+        return Killer::Unknown;
+    };
+    if own == Some(source) {
+        return Killer::Itself;
+    }
+    if let Some((id, _)) = players.iter().find(|(_, h)| *h == source) {
+        return Killer::Player {
+            id: *id,
+            in_vehicle: false,
+        };
+    }
+    if let Some((Some(id), _)) = cars.iter().find(|(_, h)| *h == source) {
+        return Killer::Player {
+            id: *id,
+            in_vehicle: true,
+        };
+    }
+    Killer::Unknown
 }
 
 #[cfg(test)]
@@ -268,6 +321,38 @@ mod tests {
             &[flag, flag, 0, 0],
         );
         m
+    }
+
+    #[test]
+    fn the_killer_is_found_by_handle() {
+        use am_client_script::Killer;
+        // Handles as seen in a game: own character, two players, their cars.
+        let (own, players, cars) = (
+            Some(0x46_0001),
+            [(2, 0x46_009a), (4, 0x86_00f9)],
+            [(Some(4), 0xc4_017e), (None, 0x44_013c)],
+        );
+        let k = |source| killer(Some(source), own, &players, &cars);
+        assert_eq!(k(0x46_0001), Killer::Itself);
+        assert_eq!(
+            k(0x86_00f9),
+            Killer::Player {
+                id: 4,
+                in_vehicle: false
+            }
+        );
+        assert_eq!(
+            k(0xc4_017e),
+            Killer::Player {
+                id: 4,
+                in_vehicle: true
+            }
+        );
+        // A car nobody drives, an ambient character, nothing.
+        assert_eq!(k(0x44_013c), Killer::Unknown);
+        assert_eq!(k(0x46_0123), Killer::Unknown);
+        assert_eq!(k(0), Killer::Unknown);
+        assert_eq!(killer(None, own, &players, &cars), Killer::Unknown);
     }
 
     #[test]

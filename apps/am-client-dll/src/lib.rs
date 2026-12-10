@@ -1931,6 +1931,8 @@ fn sync(
     let mut speed = 0.0f32;
     let mut dead = false;
     let mut dead_flag = death::Debounce::default();
+    // What killed the player, while dead.
+    let mut killer: Option<am_client_script::Killer> = None;
     let mut sent = 0u64;
     let mut health_seen: Option<f32> = None;
     let mut dead_since: Option<Instant> = None;
@@ -1966,11 +1968,22 @@ fn sync(
         let flag = reading.is_some_and(|_| death::dead(mem, image).unwrap_or(false));
         if let Some(now_dead) = dead_flag.update(flag, now) {
             dead = now_dead;
+            killer = None;
             match reading.filter(|_| dead) {
-                Some(r) => log.line(&format!(
-                    "the player died at ({:.1}, {:.1}, {:.1})",
-                    r.pos[0], r.pos[1], r.pos[2]
-                )),
+                Some(r) => {
+                    let source = death::damage_source(mem, image);
+                    let k = death::killer(
+                        source,
+                        death::own_handle(mem, image),
+                        &remote::handles(),
+                        &vehicles::shown_handles(),
+                    );
+                    killer = Some(k);
+                    log.line(&format!(
+                        "the player died at ({:.1}, {:.1}, {:.1}); killed by {k:?} (handle {source:x?})",
+                        r.pos[0], r.pos[1], r.pos[2]
+                    ));
+                }
                 None => {
                     log.line("the player is no longer dead");
                     if reading.is_some() {
@@ -2061,6 +2074,7 @@ fn sync(
             v.speed = speed;
             v.paused = paused;
             v.dead = dead;
+            v.killer = killer;
             v.health = health;
             v.seat = seat.map(|s| match s {
                 game_state::Seat::Driver => am_client_script::Seat::Driver,

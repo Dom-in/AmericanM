@@ -127,7 +127,9 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 ## PED
 
 - [GET_ENTITY_SPEED](PED/GET_ENTITY_SPEED.md) (client)
+- [GET_PED_SOURCE_OF_DEATH](PED/GET_PED_SOURCE_OF_DEATH.md) (client)
 - [IS_ENTITY_DEAD](PED/IS_ENTITY_DEAD.md) (client)
+- [IS_PED_A_PLAYER](PED/IS_PED_A_PLAYER.md) (client)
 - [IS_PED_DEAD_OR_DYING](PED/IS_PED_DEAD_OR_DYING.md) (client)
 - [IS_PED_IN_ANY_VEHICLE](PED/IS_PED_IN_ANY_VEHICLE.md) (client)
 - [PLAYER_PED_ID](PED/PLAYER_PED_ID.md) (client)
@@ -148,6 +150,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [GET_PLAYER_IDENTIFIERS](PLAYER/GET_PLAYER_IDENTIFIERS.md) (server)
 - [GET_PLAYER_IDENTIFIER_BY_TYPE](PLAYER/GET_PLAYER_IDENTIFIER_BY_TYPE.md) (server)
 - [GET_PLAYER_NAME](PLAYER/GET_PLAYER_NAME.md) (shared)
+- [GET_PLAYER_PED](PLAYER/GET_PLAYER_PED.md) (client)
 - [GET_PLAYER_PING](PLAYER/GET_PLAYER_PING.md) (server)
 - [GET_PLAYER_POSITION](PLAYER/GET_PLAYER_POSITION.md) (server)
 - [GET_PLAYER_ROUTING_BUCKET](PLAYER/GET_PLAYER_ROUTING_BUCKET.md) (server)
@@ -157,6 +160,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [IS_PLAYER_ACE_ALLOWED](PLAYER/IS_PLAYER_ACE_ALLOWED.md) (server)
 - [IS_PLAYER_DEAD](PLAYER/IS_PLAYER_DEAD.md) (client)
 - [IS_PLAYER_IN_VEHICLE](PLAYER/IS_PLAYER_IN_VEHICLE.md) (client)
+- [NETWORK_GET_PLAYER_INDEX_FROM_PED](PLAYER/NETWORK_GET_PLAYER_INDEX_FROM_PED.md) (client)
 - [NETWORK_IS_PLAYER_ACTIVE](PLAYER/NETWORK_IS_PLAYER_ACTIVE.md) (client)
 - [PLAYER_ID](PLAYER/PLAYER_ID.md) (client)
 - [SET_PLAYER_COORDS](PLAYER/SET_PLAYER_COORDS.md) (client)

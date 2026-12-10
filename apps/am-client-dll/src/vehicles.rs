@@ -455,6 +455,11 @@ fn net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     f(g.get_or_insert_with(Net::default))
 }
 
+/// Other players' cars shown here: (the player who drives them, game handle).
+pub fn shown_handles() -> Vec<(Option<PlayerId>, u32)> {
+    net(|n| n.shown.values().map(|s| (s.owner, s.handle)).collect())
+}
+
 /// Vehicle models in the model pool (the title loads and drops them with
 /// parts of the map, so the list is read again when one is missing).
 #[derive(Default)]

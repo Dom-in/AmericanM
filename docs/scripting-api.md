@@ -414,7 +414,7 @@ after the call.
 | `World3dToScreen2d(x, y, z)`, `GetScreenCoordFromWorldCoord(x, y, z)` | Where a point (or a `vector3`) shows on screen: `true, x, y` with x and y from 0 to 1 across the window, else `false, -1, -1`. For NUI labels over places and entities |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
 | `DoesEntityExist(id)`, `GetEntityCoords(id)`, `GetEntityHeading(id)`, `GetEntityModel(id)`, `GetEntityType(id)`, `NetworkGetEntityOwner(id)` | As on the server, from this client's copy: positions are what the owner last sent. Clients cannot create, delete or move entities, or change buckets |
-| `PlayerPedId()`, `GetPlayerPed(-1)`, `PlayerId()` | FiveM's names for this player's character and this player (`GetPlayerServerId(PlayerId())` works). The entity functions take the ped too: `GetEntityCoords`, `GetEntityHeading` (degrees, 0 north, counter-clockwise), `GetEntitySpeed`, `GetEntityType` (1), `DoesEntityExist`, `IsPedInAnyVehicle(ped, false)`, `IsEntityDead(ped)`, `IsPedDeadOrDying(ped, true)` (both as `IsPlayerDead()`), `GetEntityHealth(ped)` (130 for a fresh character, 0 dead; as `GetPlayerHealth()`), `SetEntityHealth(ped, health)` (0 to 10000, does not revive; as `SetPlayerHealth`) and `SetEntityCoords(ped, x, y, z)` (as `SetPlayerCoords`; other entities cannot be moved from a client) |
+| `PlayerPedId()`, `GetPlayerPed(-1)`, `PlayerId()` | FiveM's names for this player's character and this player (`GetPlayerServerId(PlayerId())` works). `GetPlayerPed(player)` gives another player's character while they are in scope, for `NetworkGetPlayerIndexFromPed(ped)` and `IsPedAPlayer(ped)`; `GetPedSourceOfDeath(PlayerPedId())` says what killed this player (its own ped, the killer's ped, or 0). The entity functions take the ped too: `GetEntityCoords`, `GetEntityHeading` (degrees, 0 north, counter-clockwise), `GetEntitySpeed`, `GetEntityType` (1), `DoesEntityExist`, `IsPedInAnyVehicle(ped, false)`, `IsEntityDead(ped)`, `IsPedDeadOrDying(ped, true)` (both as `IsPlayerDead()`), `GetEntityHealth(ped)` (130 for a fresh character, 0 dead; as `GetPlayerHealth()`), `SetEntityHealth(ped, health)` (0 to 10000, does not revive; as `SetPlayerHealth`) and `SetEntityCoords(ped, x, y, z)` (as `SetPlayerCoords`; other entities cannot be moved from a client) |
 
 ```lua
 -- client.lua: a speedometer
@@ -455,10 +455,11 @@ restricted `respawn` command; `examples/resources/freeroam` is the default
 game type (it sets `SetGameType("Freeroam")` and the running map's
 `map_name` metadata as the map name); `examples/resources/baseevents` sends
 `baseevents:enteredVehicle` and `baseevents:leftVehicle` (with the seat),
-and a second after the player dies `baseevents:onPlayerDied(-1, { x, y, z })`
-and `baseevents:onPlayerWasted({ x, y, z })`, to the server and this
-client's resources (the killer is not known, so `onPlayerKilled` is not
-sent); `examples/resources/chat` is a text chat (`T` to type,
+and a second after the player dies `baseevents:onPlayerKilled(killerId,
+{ killerinveh, deathCoords })` when another player killed them, else
+`baseevents:onPlayerDied(-1, { x, y, z })`, and always
+`baseevents:onPlayerWasted({ x, y, z })`, to the server and this client's
+resources; `examples/resources/chat` is a text chat (`T` to type,
 `Enter` to send, lines starting with `/` run commands) built on
 `SetNuiFocus`, `RegisterNUICallback` and `RegisterKeyMapping`;
 `examples/resources/scoreboard` lists everyone on the server while `Home`
