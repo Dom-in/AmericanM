@@ -720,6 +720,13 @@ fn spawn_point() -> [f32; 3] {
     [x + 2.5 * step as f32, y, z]
 }
 
+/// Where the automatic respawn brings a dead player back: this player's
+/// spawn point, facing along the sidewalk (east).
+pub fn respawn_point() -> ([f32; 3], f32) {
+    let [x, y, z] = spawn_point();
+    ([x, y, z + 0.5], 90.0)
+}
+
 /// Puts the local player at the spawn (`start`), then while the hold lasts
 /// puts it back whenever the title moves it away.
 fn hold_spawn(image: usize, start: bool) {

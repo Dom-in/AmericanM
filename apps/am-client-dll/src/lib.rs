@@ -1721,6 +1721,18 @@ impl Overlay {
                 health::set(*h);
                 return;
             }
+            Effect::Revive { pos, heading } => {
+                health::revive(*pos, *heading);
+                return;
+            }
+            Effect::AutoRespawn { resource, on } => {
+                health::want_auto_respawn(resource, *on);
+                log.line(&format!(
+                    "{resource}: automatic respawn {}",
+                    if *on { "on" } else { "off" }
+                ));
+                return;
+            }
             Effect::DeathScreen { resource, on } => {
                 pmhook::want_death_screen(resource, *on);
                 log.line(&format!(
@@ -1732,6 +1744,7 @@ impl Overlay {
             Effect::ControlsReset { resource } => {
                 input::resource_stopped(resource);
                 pmhook::want_death_screen(resource, false);
+                health::want_auto_respawn(resource, true);
                 frontend::set_script_focus(resource, false);
                 if let Ok(mut k) = frontend::KEY_MAPS.lock() {
                     k.remove_resource(resource);
@@ -1881,6 +1894,7 @@ fn sync(
     let mut dead_flag = death::Debounce::default();
     let mut sent = 0u64;
     let mut health_seen: Option<f32> = None;
+    let mut dead_since: Option<Instant> = None;
     while !sender.closed() {
         let now = Instant::now();
         let reading = player::read(mem, image, layout);
@@ -1927,6 +1941,22 @@ fn sync(
                     }
                 }
             }
+        }
+        // Sessions keep no saves, and the game brings a dead player back
+        // only in a session started from one: unless a resource handles
+        // death itself, the player comes back at the spawn point.
+        if !dead {
+            dead_since = None;
+        } else if let Some(t) = dead_since {
+            if now.duration_since(t) >= health::AUTO_RESPAWN_AFTER && health::auto_respawn() {
+                log.line("the player is brought back at the spawn point");
+                let (pos, heading) = boot::respawn_point();
+                health::revive(pos, heading);
+                // Again later if it did not take.
+                dead_since = Some(now);
+            }
+        } else {
+            dead_since = Some(now);
         }
         if let Some(r) = reading {
             let vel = match last {

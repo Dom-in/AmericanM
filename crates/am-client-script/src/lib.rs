@@ -157,6 +157,15 @@ pub enum Output {
     /// `SetGameDeathScreenEnabled`: the game's own death screen on (true)
     /// or back off for this resource.
     DeathScreen(bool),
+    /// `NetworkResurrectLocalPlayer`: bring this player back at a place
+    /// (heading in degrees).
+    Revive {
+        pos: [f32; 3],
+        heading: f32,
+    },
+    /// `SetAutoRespawnEnabled`: whether a dead player comes back at the
+    /// spawn point by itself; off for this resource (false) or back on.
+    AutoRespawn(bool),
 }
 
 struct Shared {
@@ -422,6 +431,32 @@ impl ClientScript {
                         enabled,
                     });
                 }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "NetworkResurrectLocalPlayer",
+            // FiveM's further arguments (invincibility, time) are ignored.
+            lua.create_function(
+                move |_, (x, y, z, heading, _rest): (f64, f64, f64, Option<f64>, mlua::MultiValue)| {
+                    let heading = heading.unwrap_or(0.0);
+                    if ![x, y, z, heading].iter().all(|v| v.is_finite()) {
+                        return Err(mlua::Error::runtime("the place must be numbers"));
+                    }
+                    s.push(Output::Revive {
+                        pos: [x as f32, y as f32, z as f32],
+                        heading: heading as f32,
+                    });
+                    Ok(())
+                },
+            )?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetAutoRespawnEnabled",
+            lua.create_function(move |_, enabled: bool| {
+                s.push(Output::AutoRespawn(enabled));
                 Ok(())
             })?,
         )?;
@@ -1675,6 +1710,31 @@ mod tests {
         assert!(s.exec("b.lua", "SetEntityHealth(5, 50)").is_err());
         assert!(
             s.exec("c.lua", "SetEntityHealth(PlayerPedId(), -1)")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_player_is_brought_back() {
+        let mut s = ClientScript::new("spawn").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                "SetAutoRespawnEnabled(false) NetworkResurrectLocalPlayer(1, 2, 3, 90, true, false)",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            [
+                Output::AutoRespawn(false),
+                Output::Revive {
+                    pos: [1.0, 2.0, 3.0],
+                    heading: 90.0
+                }
+            ]
+        );
+        assert!(
+            s.exec("b.lua", "NetworkResurrectLocalPlayer(0/0, 2, 3)")
                 .is_err()
         );
     }
