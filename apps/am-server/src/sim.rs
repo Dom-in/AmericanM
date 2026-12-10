@@ -1130,6 +1130,8 @@ impl Sim {
                         name: p.name.clone(),
                         principal: p.principal.clone(),
                         position: p.state.map(|(s, _)| s.pos),
+                        heading: p.state.map(|(s, _)| s.heading),
+                        velocity: p.state.map(|(s, _)| s.vel),
                         ping: p.ping.clone(),
                     })
                     .collect(),
@@ -1142,6 +1144,7 @@ impl Sim {
                         principal: c.principal.clone(),
                         position: None,
                         ping: c.ping.clone(),
+                        ..Default::default()
                     })
                     .collect(),
             });
