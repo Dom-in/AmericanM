@@ -39,8 +39,9 @@ const BLOCK_KIND: usize = 0x638;
 const KIND_KEPT: u32 = 7;
 /// 1: the car starts with a live physics body.
 const BLOCK_AWAKE: usize = 0x691;
-/// Both 1: and falls to the ground, where it goes to sleep. Else it stays
-/// where it was put, awake.
+/// 1: the car falls to the ground. Else it stays where it was put, awake.
+/// The byte after it must stay 0: with it 1 (as on traffic) the car drives
+/// off along the road by itself, with nobody in it.
 const BLOCK_DROP: usize = 0x709;
 /// Where the block sits in a queued request (its id is at +0).
 const REQUEST_BLOCK: usize = 0x430;
@@ -233,7 +234,7 @@ unsafe fn request(
     put(0x6e0, &[1]);
     put(BLOCK_AWAKE, &[1]);
     if drop {
-        put(BLOCK_DROP, &[1, 1]);
+        put(BLOCK_DROP, &[1]);
     }
     for (i, row) in rows.iter().enumerate() {
         for (j, v) in row.iter().enumerate() {
