@@ -427,6 +427,9 @@ struct Shown {
     seq: u32,
     at: std::time::Instant,
     wakes: Wakes,
+    /// Where its network state puts it now; a crash can shove the car
+    /// itself away for a while.
+    want: [f32; 3],
 }
 
 #[derive(Default)]
@@ -580,6 +583,7 @@ pub fn owner_changed(id: EntityId, mine: bool) {
                     seq: 0,
                     at: std::time::Instant::now(),
                     wakes: Wakes::default(),
+                    want: car::read(&am_memscan::SelfProcess, record).map_or([0.0; 3], |c| c.pos),
                 },
             );
         }
@@ -697,6 +701,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                     s.at = now;
                 }
                 let want = car::reckon(&state, now.duration_since(s.at).as_secs_f32());
+                s.want = want;
                 // SAFETY: a live vehicle we show, on the main thread.
                 let gap =
                     unsafe { follow(s.record, want, state.vel, &rows, &mut s.wakes, teleport) };
@@ -800,6 +805,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                             seq: state.seq,
                             at: now,
                             wakes: Wakes::default(),
+                            want: state.pos,
                         },
                     );
                 }
@@ -811,11 +817,12 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         .values()
         .filter(|s| alive(s.record, s.handle))
         .filter_map(|s| {
-            Some((
-                car::read(mem, s.record)?.pos,
-                (s.record, s.handle),
-                s.owner?,
-            ))
+            Some(ShownAt {
+                pos: car::read(mem, s.record)?.pos,
+                want: s.want,
+                car: (s.record, s.handle),
+                owner: s.owner?,
+            })
         })
         .collect();
     if let Ok(mut s) = SHOWN_AT.lock() {
@@ -916,20 +923,41 @@ fn speeds_up_alone(last: Option<f32>, now: f32) -> bool {
 /// A car's record and handle.
 pub type Car = (usize, u32);
 
-/// Where the cars shown for others were this frame.
-static SHOWN_AT: Mutex<Vec<([f32; 3], Car, PlayerId)>> = Mutex::new(Vec::new());
+/// One car shown for others this frame.
+struct ShownAt {
+    /// Where the game has it.
+    pos: [f32; 3],
+    /// Where its network state puts it.
+    want: [f32; 3],
+    car: Car,
+    owner: PlayerId,
+}
+
+/// The cars shown for others this frame.
+static SHOWN_AT: Mutex<Vec<ShownAt>> = Mutex::new(Vec::new());
+
+/// Where the game has a car we show.
+pub fn shown_pos(car: Car) -> Option<[f32; 3]> {
+    let s = SHOWN_AT.lock().ok()?;
+    s.iter().find(|c| c.car == car).map(|c| c.pos)
+}
 
 /// The car shown for others that `player`, at `pos`, drives: one they
-/// simulate, within `reach` m of them.
+/// simulate whose network state is within `reach` m of them. By the state,
+/// not where the game has the car: a crash can shove the shown car away
+/// from its driver for a while.
 pub fn driven_by(player: PlayerId, pos: [f32; 3], reach: f32) -> Option<Car> {
     let flat = |c: &[f32; 3]| (c[0] - pos[0]).hypot(c[1] - pos[1]);
     let s = SHOWN_AT.lock().ok()?;
     s.iter()
-        .filter(|(c, (v, h), o)| {
-            *o == player && flat(c) < reach && (c[2] - pos[2]).abs() < reach && alive(*v, *h)
+        .filter(|c| {
+            c.owner == player
+                && flat(&c.want) < reach
+                && (c.want[2] - pos[2]).abs() < reach
+                && alive(c.car.0, c.car.1)
         })
-        .min_by(|a, b| flat(&a.0).total_cmp(&flat(&b.0)))
-        .map(|(_, car, _)| *car)
+        .min_by(|a, b| flat(&a.want).total_cmp(&flat(&b.want)))
+        .map(|c| c.car)
 }
 
 /// The title's "put this character in that seat" (it takes them out of
