@@ -150,6 +150,8 @@ extern "system" fn on_panel(slot: u32, this: usize) {
     unsafe {
         let id = ((this + PANEL_ID) as *const u64).read();
         crate::screens::seen(id);
+        #[cfg(windows)]
+        crate::settings::on_panel(id);
         let shown = (this + PANEL_SHOWN) as *mut u16;
         if (DROP.contains(&id) && trimmed())
             || (MAP_DROP.contains(&id) && map_only())

@@ -583,7 +583,13 @@ fn install_input(log: &mut Log, base: usize) {
     }
     // The settings without the account tab.
     match settings::install(base) {
-        Ok(()) => log.line("settings: no account tab"),
+        Ok(()) => {
+            log.line("settings: no account tab; AmericanM's tabs added");
+            let mut l = log.try_clone();
+            let _ = std::thread::Builder::new()
+                .name("americanm-settings-voice".into())
+                .spawn(move || settings::voice_page::run(move |s| l.line(&s)));
+        }
         Err(e) => log.line(&format!("settings as they are: {e}")),
     }
     if let Some(home) = home.clone()

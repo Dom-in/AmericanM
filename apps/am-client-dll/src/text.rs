@@ -18,6 +18,10 @@
 //! language changes, so the edit is checked and made again every few
 //! seconds.
 
+use std::ffi::CString;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use am_memscan::Memory;
 
 /// First u32 of a text table.
@@ -118,6 +122,166 @@ fn apply(mem: &impl Memory, table: usize, image: usize, texts: &[(u32, usize)]) 
     changed
 }
 
+/// A lookup slot's tag when the slot is empty.
+const EMPTY: u8 = 0x80;
+
+/// The game's main table once [`keep`] has found it (0 until then).
+static TABLE: AtomicUsize = AtomicUsize::new(0);
+
+/// A text entry of ours, laid out as the game's: [`ENTRY_VT`] then the
+/// text. Lives for the process; the text pointer is swapped when the text
+/// changes.
+#[repr(C)]
+struct Entry {
+    vt: usize,
+    text: AtomicUsize,
+}
+
+/// The texts added under keys of ours (see [`set`]): key, our entry, and
+/// the text itself (kept so that its pointer stays valid).
+static ADDED: Mutex<Vec<(String, u32, &'static Entry, CString)>> = Mutex::new(Vec::new());
+
+/// The key AmericanM uses for its text `name`: a hash of its own, not the
+/// game's (its keys hash names its way), so the two do not meet.
+pub fn our_key(name: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in b"americanm:".iter().chain(name.as_bytes()) {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h.max(1)
+}
+
+/// Puts `text` into the game's text under a key of ours for `name`, now if
+/// the table is known (and again by [`keep`] whenever the table is
+/// rebuilt); a text set again is changed in place. Returns the key: the
+/// first of `name`'s keys ([`our_key`] of "name", "name#1", ...) whose
+/// place in the table has room, as the table's places hold 16 keys each and
+/// many are full.
+pub fn set(image: usize, name: &str, text: &str) -> u32 {
+    let mut added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(text) = CString::new(text.replace('\0', "")) else {
+        return added
+            .iter()
+            .find(|a| a.0 == name)
+            .map_or_else(|| our_key(name), |a| a.1);
+    };
+    let table = TABLE.load(Ordering::Acquire);
+    let (key, entry) = match added.iter_mut().find(|a| a.0 == name) {
+        Some((_, key, e, t)) => {
+            if t.as_bytes() != text.as_bytes() {
+                e.text.store(text.as_ptr() as usize, Ordering::Release);
+                // The old text stays alive until the entry points away.
+                let old = std::mem::replace(t, text);
+                std::mem::forget(old);
+            }
+            (*key, *e)
+        }
+        None => {
+            let mem = am_memscan::SelfProcess;
+            let key = (0..64)
+                .map(|n| {
+                    if n == 0 {
+                        our_key(name)
+                    } else {
+                        our_key(&format!("{name}#{n}"))
+                    }
+                })
+                .find(|&k| {
+                    !added.iter().any(|a| a.1 == k)
+                        && (table == 0
+                            // SAFETY: the table `keep` found and checks.
+                            || (entry(&mem, table, k).is_none() && unsafe { room(table, k) }))
+                })
+                .unwrap_or_else(|| our_key(name));
+            let e: &'static Entry = Box::leak(Box::new(Entry {
+                vt: image + ENTRY_VT,
+                text: AtomicUsize::new(text.as_ptr() as usize),
+            }));
+            added.push((name.to_string(), key, e, text));
+            (key, e)
+        }
+    };
+    if table != 0 {
+        // SAFETY: the table `keep` found and checks; `entry` lives forever.
+        unsafe { insert(table, key, entry as *const Entry as usize) };
+    }
+    key
+}
+
+/// Whether `key`'s place in the table has room for one more.
+///
+/// # Safety
+/// `table` is the game's live text table.
+unsafe fn room(table: usize, key: u32) -> bool {
+    // SAFETY: the caller's promise; as `insert` reads it.
+    unsafe {
+        let lookup = *((table + 0x28) as *const usize);
+        if lookup == 0 {
+            return false;
+        }
+        let tags = (lookup + ((key >> 7) & 0xfff) as usize * GROUP) as *const u8;
+        (0..16).any(|i| *tags.add(i) == EMPTY)
+    }
+}
+
+/// Adds `key` -> `entry` to the lookup of the table at `table`: in a free
+/// slot of the key's group, the tag written last (a reader sees the slot
+/// only once it is whole). False when the key is the game's or the group
+/// has no free slot.
+///
+/// # Safety
+/// `table` must be the game's live main table.
+unsafe fn insert(table: usize, key: u32, entry: usize) -> bool {
+    // SAFETY: the caller's promise; the lookup is 4096 groups of GROUP
+    // bytes, the group picked by the key as the game picks it.
+    unsafe {
+        let lookup = *((table + 0x28) as *const usize);
+        if lookup == 0 {
+            return false;
+        }
+        let g = lookup + ((key >> 7) & 0xfff) as usize * GROUP;
+        let tags = g as *mut u8;
+        let slot = |i: usize| g + 16 + i * 16;
+        for i in 0..16 {
+            if *tags.add(i) != EMPTY && *(slot(i) as *const u32) == key {
+                return *((slot(i) + 8) as *const usize) == entry;
+            }
+        }
+        for i in 0..16 {
+            if *tags.add(i) == EMPTY {
+                std::ptr::write_volatile(slot(i) as *mut u32, key);
+                std::ptr::write_volatile((slot(i) + 8) as *mut usize, entry);
+                std::sync::atomic::fence(Ordering::Release);
+                std::ptr::write_volatile(tags.add(i), (key & 0x7f) as u8);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Puts every added text into the table at `table`; the count added now.
+fn insert_added(table: usize) -> usize {
+    let added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mem = am_memscan::SelfProcess;
+    let mut n = 0;
+    for (_, key, e, _) in added.iter() {
+        let ours = *e as *const Entry as usize;
+        if entry(&mem, table, *key) != Some(ours) {
+            // SAFETY: `table` was just checked by `keep`; the entry lives
+            // forever.
+            if unsafe { insert(table, *key, ours) } {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// Keeps [`OVERRIDES`] in the game's text, for the life of the process.
 #[cfg(windows)]
 pub fn keep(image: usize, mut log: impl FnMut(String)) -> ! {
@@ -138,10 +302,17 @@ pub fn keep(image: usize, mut log: impl FnMut(String)) -> ! {
             }
         }
         if let Some(t) = table {
+            TABLE.store(t, Ordering::Release);
             let n = apply(&mem, t, image, &texts);
             if n > 0 {
                 log(format!("text: {n} game text(s) replaced"));
             }
+            let n = insert_added(t);
+            if n > 0 {
+                log(format!("text: {n} text(s) of ours added"));
+            }
+        } else {
+            TABLE.store(0, Ordering::Release);
         }
         std::thread::sleep(std::time::Duration::from_secs(if table.is_some() {
             2

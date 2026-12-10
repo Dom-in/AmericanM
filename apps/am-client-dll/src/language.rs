@@ -53,6 +53,20 @@ const CURRENT: usize = 0x071b_8c70;
 /// The system language the title worked out at start (u32).
 const SYSTEM: usize = 0x071b_8c74;
 
+/// The language the title shows its text in: the one set through the
+/// setting, else the system language it worked out at start (the joaat of
+/// the language code; 0 before either is known).
+pub fn in_use(image: usize) -> u32 {
+    // SAFETY: two u32 globals of this build, written by the title.
+    unsafe {
+        let word = |rva: usize| ((image + rva) as *const u32).read_volatile();
+        match word(CURRENT) {
+            0 => word(SYSTEM),
+            id => id,
+        }
+    }
+}
+
 /// What the player asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {

@@ -81,6 +81,10 @@ pub struct Settings {
     pub volume: f32,
     /// The microphone's level, 0-4.
     pub mic_volume: f32,
+    /// The microphone and the speakers (or headphones) by name; empty: the
+    /// Windows default.
+    pub input_device: String,
+    pub output_device: String,
     pub loopback: bool,
 }
 
@@ -92,6 +96,8 @@ impl Default for Settings {
             open_mic_level: 0.01,
             volume: 1.0,
             mic_volume: 1.0,
+            input_device: String::new(),
+            output_device: String::new(),
             loopback: false,
         }
     }
@@ -125,6 +131,14 @@ impl Settings {
                 "open_mic_level" => num(1.0).map(|x| s.open_mic_level = x),
                 "volume" => num(2.0).map(|x| s.volume = x),
                 "mic_volume" => num(4.0).map(|x| s.mic_volume = x),
+                "input_device" => {
+                    s.input_device = v.to_owned();
+                    Some(())
+                }
+                "output_device" => {
+                    s.output_device = v.to_owned();
+                    Some(())
+                }
                 _ => {
                     problems.push(format!("line {}: no setting {k:?}", n + 1));
                     continue;
@@ -135,6 +149,25 @@ impl Settings {
             }
         }
         (s, problems)
+    }
+
+    /// `voice.txt` for these settings (what the settings screen saves).
+    pub fn to_text(&self) -> String {
+        let mut t = format!(
+            "# AmericanM voice chat (saved by the settings screen)\n\
+             enabled = {}\nopen_mic = {}\nopen_mic_level = {}\nvolume = {}\nmic_volume = {}\n",
+            self.enabled, self.open_mic, self.open_mic_level, self.volume, self.mic_volume
+        );
+        for (k, v) in [
+            ("input_device", &self.input_device),
+            ("output_device", &self.output_device),
+        ] {
+            // A '#' would start a comment when read back.
+            if !v.is_empty() && !v.contains(['#', '\n']) {
+                t.push_str(&format!("{k} = {v}\n"));
+            }
+        }
+        t
     }
 }
 
@@ -237,9 +270,63 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(g.get_or_insert_with(State::new))
 }
 
+/// Where `voice.txt` is (set when voice starts).
+static HOME: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// The settings in use.
+pub fn settings() -> Settings {
+    with(|s| s.settings.clone())
+}
+
+/// The microphone's level now (0-1), sent or not: the settings' meter.
+pub fn mic_level() -> f32 {
+    with(|s| s.mic_level)
+}
+
+/// Changes the settings now (devices are opened again by the voice
+/// thread) and saves them to `voice.txt`.
+pub fn change(f: impl FnOnce(&mut Settings)) -> std::io::Result<()> {
+    let text = with(|s| {
+        f(&mut s.settings);
+        s.settings.to_text()
+    });
+    match HOME.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(home) => std::fs::write(home.join("voice.txt"), text),
+        None => Ok(()),
+    }
+}
+
+/// The microphones and the speakers Windows has, by name.
+pub fn device_names() -> (Vec<String>, Vec<String>) {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let names = |it: Result<_, _>| -> Vec<String> {
+        let it: Box<dyn Iterator<Item = cpal::Device>> = match it {
+            Ok(i) => i,
+            Err(_) => return Vec::new(),
+        };
+        let mut v: Vec<String> = it
+            .filter_map(|d| d.description().ok().map(|n| n.name().to_owned()))
+            .collect();
+        v.dedup();
+        v
+    };
+    (
+        names(
+            host.input_devices()
+                .map(|i| Box::new(i) as Box<dyn Iterator<Item = _>>),
+        ),
+        names(
+            host.output_devices()
+                .map(|i| Box::new(i) as Box<dyn Iterator<Item = _>>),
+        ),
+    )
+}
+
 /// Starts voice for a session: reads `voice.txt`, opens the devices and
 /// runs until the connection closes.
 pub fn start(sender: am_client_core::StateSender, me: PlayerId, home: &Path, mut log: Log) {
+    *HOME.lock().unwrap_or_else(|e| e.into_inner()) = Some(home.to_path_buf());
     let text = std::fs::read_to_string(home.join("voice.txt")).unwrap_or_default();
     let (mut settings, problems) = Settings::parse(&text);
     for p in problems {
@@ -409,9 +496,20 @@ struct Device {
     channels: usize,
 }
 
-fn open_input(host: &cpal::Host, into: Captured) -> Result<Device, String> {
+/// The device called `name` among `devices` (none for an empty name).
+fn pick(devices: Option<impl Iterator<Item = cpal::Device>>, name: &str) -> Option<cpal::Device> {
+    use cpal::traits::DeviceTrait;
+    if name.is_empty() {
+        return None;
+    }
+    devices?.find(|d| d.description().is_ok_and(|n| n.name() == name))
+}
+
+fn open_input(host: &cpal::Host, name: &str, into: Captured) -> Result<Device, String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let dev = host.default_input_device().ok_or("no microphone")?;
+    let dev = pick(host.input_devices().ok(), name)
+        .or_else(|| host.default_input_device())
+        .ok_or("no microphone")?;
     let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
     let (rate, channels) = (cfg.sample_rate(), usize::from(cfg.channels()));
     let max = rate as usize * channels * CAPTURE_MAX_SECONDS;
@@ -453,9 +551,11 @@ fn open_input(host: &cpal::Host, into: Captured) -> Result<Device, String> {
     })
 }
 
-fn open_output(host: &cpal::Host, from: Playback) -> Result<Device, String> {
+fn open_output(host: &cpal::Host, name: &str, from: Playback) -> Result<Device, String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let dev = host.default_output_device().ok_or("no speakers")?;
+    let dev = pick(host.output_devices().ok(), name)
+        .or_else(|| host.default_output_device())
+        .ok_or("no speakers")?;
     let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
     let (rate, channels) = (cfg.sample_rate(), usize::from(cfg.channels()));
     let err = |e: cpal::Error| {
@@ -502,51 +602,88 @@ fn run(sender: &am_client_core::StateSender, log: &mut Log) {
     let host = cpal::default_host();
     let captured: Captured = Arc::default();
     let playback: Playback = Arc::default();
-    let enabled = with(|s| s.settings.enabled);
-    let input = if enabled {
-        open_input(&host, captured.clone())
-    } else {
-        Err("off".into())
+    // The devices wanted (voice on, microphone, speakers) and those open.
+    let wanted = || {
+        with(|s| {
+            (
+                s.settings.enabled,
+                s.settings.input_device.clone(),
+                s.settings.output_device.clone(),
+            )
+        })
     };
-    let output = if enabled {
-        open_output(&host, playback.clone())
-    } else {
-        Err("off".into())
-    };
-    match &input {
-        Ok(d) => log.line(&format!(
-            "voice: microphone {} Hz, {} channel(s); push-to-talk sends",
-            d.rate, d.channels
-        )),
-        Err(e) => log.line(&format!("voice: no microphone ({e}); listening only")),
-    }
-    match &output {
-        Ok(d) => log.line(&format!(
-            "voice: speakers {} Hz, {} channel(s)",
-            d.rate, d.channels
-        )),
-        Err(e) => log.line(&format!("voice: no speakers ({e}); nobody can be heard")),
-    }
-    if input.is_err() && output.is_err() {
-        return;
-    }
-    with(|s| s.connected = true);
-    let mut capture = input
-        .as_ref()
-        .ok()
-        .map(|d| Capture::new(d.rate, d.channels));
-    let mut speaker = output.as_ref().ok().map(|d| {
-        (
-            am_voice::resample::Resampler::new(RATE, d.rate),
-            d.channels,
-            (d.rate as f32 * d.channels as f32 * PLAYBACK_AHEAD) as usize,
-        )
-    });
+    let mut have: Option<(bool, String, String)> = None;
+    let mut input: Result<Device, String> = Err("off".into());
+    let mut output: Result<Device, String> = Err("off".into());
+    let mut capture: Option<Capture> = None;
+    let mut speaker: Option<(am_voice::resample::Resampler, usize, usize)> = None;
+    let mut checked = Instant::now();
     let mut was_sending = false;
     let mut range_held = false;
     let (mut mono, mut out) = (Vec::with_capacity(FRAME * 2), Vec::with_capacity(FRAME * 4));
     while !sender.closed() {
         let tick = Instant::now();
+        if have.is_none() || checked.elapsed() > Duration::from_millis(500) {
+            checked = Instant::now();
+            let want = wanted();
+            if have.as_ref() != Some(&want) {
+                let (on, mic, spk) = &want;
+                let first = have.is_none();
+                let mic_changed = have.as_ref().is_none_or(|h| h.0 != *on || h.1 != *mic);
+                let spk_changed = have.as_ref().is_none_or(|h| h.0 != *on || h.2 != *spk);
+                if mic_changed {
+                    // The old stream stops before the new one opens.
+                    drop(std::mem::replace(&mut input, Err("off".into())));
+                    input = if *on {
+                        open_input(&host, mic, captured.clone())
+                    } else {
+                        Err("off".into())
+                    };
+                    match &input {
+                        Ok(d) => log.line(&format!(
+                            "voice: microphone {} Hz, {} channel(s); push-to-talk sends",
+                            d.rate, d.channels
+                        )),
+                        Err(e) if *on || !first => {
+                            log.line(&format!("voice: no microphone ({e}); listening only"))
+                        }
+                        Err(_) => {}
+                    }
+                    capture = input
+                        .as_ref()
+                        .ok()
+                        .map(|d| Capture::new(d.rate, d.channels));
+                }
+                if spk_changed {
+                    drop(std::mem::replace(&mut output, Err("off".into())));
+                    output = if *on {
+                        open_output(&host, spk, playback.clone())
+                    } else {
+                        Err("off".into())
+                    };
+                    match &output {
+                        Ok(d) => log.line(&format!(
+                            "voice: speakers {} Hz, {} channel(s)",
+                            d.rate, d.channels
+                        )),
+                        Err(e) if *on || !first => {
+                            log.line(&format!("voice: no speakers ({e}); nobody can be heard"))
+                        }
+                        Err(_) => {}
+                    }
+                    speaker = output.as_ref().ok().map(|d| {
+                        (
+                            am_voice::resample::Resampler::new(RATE, d.rate),
+                            d.channels,
+                            (d.rate as f32 * d.channels as f32 * PLAYBACK_AHEAD) as usize,
+                        )
+                    });
+                }
+                let connected = input.is_ok() || output.is_ok();
+                with(|s| s.connected = connected);
+                have = Some(want);
+            }
+        }
         let pressed = crate::input::pressed();
         let ptt = pressed.contains(&"push_to_talk");
         let range_key = pressed.contains(&"voice_range");
