@@ -275,13 +275,24 @@ pub fn show_text(page: &str, row: &str, text: &str) {
 
 /// A panel of the game's is being called (on the game's UI thread): while
 /// it is the settings screen, the changed values are told to it.
-pub fn on_panel(id: u64) {
+///
+/// # Safety
+/// `part` the live panel the game is calling, `id` its id.
+pub unsafe fn on_panel(id: u64, part: usize) {
     if id as u32 != SCREEN_PANEL {
         return;
     }
     let image = IMAGE.load(Ordering::Relaxed);
     note_focus(image);
     refresh_step(image);
+    // The binds rows show only their keys, where the counters were.
+    // SAFETY: a part of the screen the game is calling, on its UI thread.
+    unsafe {
+        native::on_part(image, part, || {
+            let screen = *((image + native::SCREEN) as *const usize);
+            screen != 0 && native::tab(screen + native::MODEL) == tab_ids(binds_page::PAGE).0
+        });
+    }
     let Ok(mut q) = CHANGED.try_lock() else {
         return;
     };
