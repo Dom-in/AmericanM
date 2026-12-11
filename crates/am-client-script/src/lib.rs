@@ -206,6 +206,8 @@ pub enum Output {
     /// commands also get `-name` when the key comes up).
     KeyMapping {
         command: String,
+        /// What the key does, for the player (the settings show it).
+        description: String,
         key: String,
     },
     /// `ExecuteCommand`: a console line, run as if typed in F8.
@@ -779,7 +781,7 @@ impl ClientScript {
         g.set(
             "RegisterKeyMapping",
             lua.create_function(
-                move |_, (command, _description, mapper, key): (String, String, String, String)| {
+                move |_, (command, description, mapper, key): (String, String, String, String)| {
                     if command.is_empty()
                         || command.len() > 64
                         || command.contains(char::is_whitespace)
@@ -790,7 +792,12 @@ impl ClientScript {
                     }
                     // Only the keyboard: pads have their own buttons in the game.
                     if mapper.eq_ignore_ascii_case("keyboard") && key.len() <= 32 {
-                        s.push(Output::KeyMapping { command, key });
+                        let description: String = description.chars().take(64).collect();
+                        s.push(Output::KeyMapping {
+                            command,
+                            description,
+                            key,
+                        });
                     }
                     Ok(())
                 },
@@ -2475,6 +2482,7 @@ mod tests {
             out,
             vec![Output::KeyMapping {
                 command: "openchat".into(),
+                description: "Open the chat".into(),
                 key: "t".into()
             }]
         );

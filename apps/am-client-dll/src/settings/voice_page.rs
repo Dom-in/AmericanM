@@ -6,7 +6,7 @@
 //! now. A change is used at once and saved to `voice.txt`.
 
 use super::pages::{self, Kind, Page, Row, Section};
-use super::voice_text::{self, Texts};
+use super::words::{self, Words};
 use crate::voice;
 
 pub const PAGE: &str = "voice";
@@ -135,7 +135,7 @@ fn index_of(names: &[String], name: &str) -> u32 {
 }
 
 /// The page for these settings and devices.
-pub fn page(s: &voice::Settings, inputs: &[String], outputs: &[String], t: &Texts) -> Page {
+pub fn page(s: &voice::Settings, inputs: &[String], outputs: &[String], t: &Words) -> Page {
     let row = |id: &str, label: &str, description: &str, kind: Kind, value: u32| Row {
         id: id.into(),
         label: label.into(),
@@ -145,62 +145,68 @@ pub fn page(s: &voice::Settings, inputs: &[String], outputs: &[String], t: &Text
     };
     Page {
         id: PAGE.into(),
-        label: t.tab.into(),
+        label: t.get("voice.tab").into(),
+        on: None,
         sections: vec![
             Section {
-                title: t.chat.into(),
+                title: t.get("voice.chat").into(),
                 rows: vec![
                     row(
                         "mode",
-                        t.mode,
-                        t.mode_about,
-                        Kind::List(t.modes.iter().map(|m| m.to_string()).collect()),
+                        t.get("voice.mode"),
+                        t.get("voice.mode_about"),
+                        Kind::List(
+                            ["push_to_talk", "open_mic", "off"]
+                                .iter()
+                                .map(|m| t.get(&format!("voice.mode.{m}")).to_owned())
+                                .collect(),
+                        ),
                         mode_of(s),
                     ),
                     row(
                         "level",
-                        t.level,
-                        t.level_about,
+                        t.get("voice.level"),
+                        t.get("voice.level_about"),
                         Kind::Slider { min: 1, max: 20 },
                         steps(s.open_mic_level, LEVEL_STEP).clamp(1, 20),
                     ),
                     row(
                         "volume",
-                        t.volume,
-                        t.volume_about,
+                        t.get("voice.volume"),
+                        t.get("voice.volume_about"),
                         Kind::Slider { min: 0, max: 20 },
                         steps(s.volume, VOLUME_STEP).min(20),
                     ),
                     row(
                         "mic_volume",
-                        t.mic_volume,
-                        t.mic_volume_about,
+                        t.get("voice.mic_volume"),
+                        t.get("voice.mic_volume_about"),
                         Kind::Slider { min: 0, max: 20 },
                         steps(s.mic_volume, MIC_STEP).min(20),
                     ),
                 ],
             },
             Section {
-                title: t.devices.into(),
+                title: t.get("voice.devices").into(),
                 rows: vec![
                     row(
                         "input",
-                        t.input,
-                        t.input_about,
-                        Kind::List(options(inputs, t.default)),
+                        t.get("voice.input"),
+                        t.get("voice.input_about"),
+                        Kind::List(options(inputs, t.get("voice.default"))),
                         index_of(inputs, &s.input_device),
                     ),
                     row(
                         "output",
-                        t.output,
-                        t.output_about,
-                        Kind::List(options(outputs, t.default)),
+                        t.get("voice.output"),
+                        t.get("voice.output_about"),
+                        Kind::List(options(outputs, t.get("voice.default"))),
                         index_of(outputs, &s.output_device),
                     ),
                     row(
                         "meter",
-                        t.meter,
-                        t.meter_about,
+                        t.get("voice.meter"),
+                        t.get("voice.meter_about"),
                         Kind::Slider {
                             min: 0,
                             max: METER_MAX,
@@ -250,7 +256,7 @@ fn apply(
 /// Shows these settings and devices: the page (its lists may have changed)
 /// and every value, the screen open or not.
 fn publish(s: &voice::Settings, inputs: &[String], outputs: &[String], language: u32) {
-    let p = page(s, inputs, outputs, voice_text::for_language(language));
+    let p = page(s, inputs, outputs, &words::for_language(language));
     let values: Vec<(String, u32)> = p
         .sections
         .iter()
@@ -318,7 +324,7 @@ mod tests {
             ..Default::default()
         };
         let names = vec!["Mic A".to_string(), "Mic B".to_string()];
-        let p = page(&s, &names, &[], &voice_text::EN);
+        let p = page(&s, &names, &[], &words::for_language(0));
         let rows: Vec<&Row> = p.sections.iter().flat_map(|s| &s.rows).collect();
         let v = |id: &str| rows.iter().find(|r| r.id == id).unwrap().value;
         assert_eq!(v("mode"), 1);

@@ -86,7 +86,6 @@ pub enum Style {
     Slider,
     List,
     Switch,
-    #[allow(dead_code)] // for the tabs servers add (next)
     Button,
 }
 
@@ -510,6 +509,213 @@ pub unsafe fn list_id(image: usize, keys: &[u32]) -> u32 {
     }
     ids.insert(keys, id);
     id
+}
+
+/// The screen's focused item: its index among all the page's rows.
+const SCREEN_FOCUS: usize = 0x1b70;
+
+/// The row the player is on, if the screen is up.
+///
+/// # Safety
+/// On the game's UI thread, `image` this build's title.
+pub unsafe fn focused_row(image: usize) -> Option<usize> {
+    // SAFETY: the screen's single instance and its page model, read as the
+    // title lays them out.
+    unsafe {
+        let screen = *((image + SCREEN) as *const usize);
+        if screen == 0 {
+            return None;
+        }
+        let mut at = *((screen + SCREEN_FOCUS) as *const u32) as usize;
+        let model = screen + MODEL;
+        let sections = *((model + MODEL_SECTIONS) as *const u32) as usize;
+        let array = *((model + MODEL_SECTION_ARRAY) as *const usize);
+        if array == 0 {
+            return None;
+        }
+        for s in 0..sections {
+            let sec = &*((array + s * SECTION_SIZE) as *const Section);
+            let n = sec.count as usize;
+            if at < n {
+                return Some(*sec.rows.add(at));
+            }
+            at -= n;
+        }
+        None
+    }
+}
+
+/// The screen's tab picked (its index).
+const SCREEN_TAB: usize = 0x1b6c;
+/// `focus(screen)`: the screen goes to the item its focus index names.
+const FOCUS: usize = 0x0239_ac10;
+
+/// The screen's tab (index) and the item the player is on, if it is up.
+///
+/// # Safety
+/// On the game's UI thread, `image` this build's title.
+pub unsafe fn place(image: usize) -> Option<(u32, u32)> {
+    // SAFETY: the screen's single instance, read as the title lays it out.
+    unsafe {
+        let screen = *((image + SCREEN) as *const usize);
+        (screen != 0).then(|| {
+            (
+                *((screen + SCREEN_TAB) as *const u32),
+                *((screen + SCREEN_FOCUS) as *const u32),
+            )
+        })
+    }
+}
+
+/// Puts the player on item `at` of the page shown.
+///
+/// # Safety
+/// On the game's UI thread, `image` this build's title.
+pub unsafe fn go_to(image: usize, at: u32) {
+    // SAFETY: the screen's single instance; the title's own function.
+    unsafe {
+        let screen = *((image + SCREEN) as *const usize);
+        if screen == 0 {
+            return;
+        }
+        *((screen + SCREEN_FOCUS) as *mut u32) = at;
+        let f: extern "win64" fn(usize) = std::mem::transmute(image + FOCUS);
+        f(screen);
+    }
+}
+/// A drawn part (component) of the screen: its parent part, its "shown"
+/// bytes (what it asks for and what it is: a part not shown takes no room
+/// when laid out) and its node (what is drawn), with the node's opacity and
+/// the part's children (count and array).
+const PART_PARENT: usize = 0x70;
+const PART_SHOWN: usize = 0x154;
+const PART_NODE: usize = 0xc8;
+const NODE_VT: usize = 0x0658_ff50;
+const NODE_OPACITY: usize = 0x8f;
+const NODE_CHILD_COUNT: usize = 0xa0;
+const NODE_CHILDREN: usize = 0xa8;
+/// Part classes: the value's holder in a row (the value and the counter),
+/// a row's counter ("1 / 2" and its arrows) and a list row.
+const HOLDER_PART_VT: usize = 0x0631_00a0;
+const COUNTER_PART_VT: usize = 0x0631_ad00;
+const ROW_PART_VT: usize = 0x0631_b060;
+/// Levels from a counter up to its row.
+const COUNTER_TO_ROW: usize = 3;
+/// More children than a part here has: not one of these.
+const MAX_CHILDREN: u32 = 8;
+
+/// Parts of counters hidden on the binds page, with their "shown" bytes
+/// and opacity as they were: the rows' parts go on to the other pages as
+/// they are, and get them back there.
+static HIDDEN: Mutex<Vec<(usize, u16, u8)>> = Mutex::new(Vec::new());
+/// More hidden parts than the screen has: the oldest are let go.
+const MAX_HIDDEN: usize = 4096;
+
+/// The children of a part, by its node (at most [`MAX_CHILDREN`]).
+///
+/// # Safety
+/// `part` a live part of the screen.
+unsafe fn children(part: usize) -> &'static [usize] {
+    // SAFETY: a live part's node and the array of its children.
+    unsafe {
+        let node = part + PART_NODE;
+        let n = ((node + NODE_CHILD_COUNT) as *const u32).read();
+        let at = ((node + NODE_CHILDREN) as *const usize).read();
+        if n == 0 || n > MAX_CHILDREN || at == 0 {
+            return &[];
+        }
+        std::slice::from_raw_parts(at as *const usize, n as usize)
+    }
+}
+
+/// The counter among the children of `holder`, when it is a list row's.
+///
+/// # Safety
+/// `holder` a live part the game is calling.
+unsafe fn counter_in(image: usize, holder: usize) -> Option<usize> {
+    // SAFETY: a live part's children and parents are live: their vtables
+    // and parents.
+    unsafe {
+        let vt = |p: usize| (p as *const usize).read();
+        let parent = |p: usize| ((p + PART_PARENT) as *const usize).read();
+        let counter = children(holder)
+            .iter()
+            .copied()
+            .find(|&c| c != 0 && vt(c) == image + COUNTER_PART_VT)?;
+        let mut up = counter;
+        for _ in 0..COUNTER_TO_ROW {
+            up = parent(up);
+            if up == 0 {
+                return None;
+            }
+            if vt(up) == image + ROW_PART_VT {
+                return Some(counter);
+            }
+        }
+        None
+    }
+}
+
+/// A part of the settings screen is being called (`part`, on the game's
+/// UI thread). On the binds page (`binds`) the rows' counters ("1 / 2" and
+/// the arrows) are not shown: laid out without them, the value takes their
+/// place, at the row's right edge; only the keys show. On other pages the
+/// counters hidden are shown again.
+///
+/// # Safety
+/// `part` a live part of the settings screen the game is calling.
+pub unsafe fn on_part(image: usize, part: usize, binds: impl FnOnce() -> bool) {
+    // SAFETY: a live part: its vtable.
+    if unsafe { (part as *const usize).read() } != image + HOLDER_PART_VT {
+        return;
+    }
+    // SAFETY: as above.
+    let Some(counter) = (unsafe { counter_in(image, part) }) else {
+        return;
+    };
+    let mut hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the counter and its parts are live (their holder is being
+    // called); a part is written only with its node's vtable checked.
+    unsafe {
+        let drawn =
+            |p: usize| p != 0 && ((p + PART_NODE) as *const usize).read() == image + NODE_VT;
+        let mut parts: Vec<usize> = Vec::with_capacity(8);
+        for &c in children(counter) {
+            if drawn(c) {
+                parts.push(c);
+                parts.extend(children(c).iter().copied().filter(|&cc| drawn(cc)));
+            }
+        }
+        if !binds() {
+            if !hidden.is_empty() {
+                hidden.retain(|&(p, shown, opacity)| {
+                    if parts.contains(&p) {
+                        ((p + PART_SHOWN) as *mut u16).write_volatile(shown);
+                        ((p + PART_NODE + NODE_OPACITY) as *mut u8).write_volatile(opacity);
+                        return false;
+                    }
+                    true
+                });
+            }
+            return;
+        }
+        for &p in &parts {
+            let shown = (p + PART_SHOWN) as *mut u16;
+            let opacity = (p + PART_NODE + NODE_OPACITY) as *mut u8;
+            let (s, o) = (shown.read_volatile(), opacity.read_volatile());
+            if s == 0 && o == 0 {
+                continue;
+            }
+            if !hidden.iter().any(|&(h, ..)| h == p) {
+                if hidden.len() >= MAX_HIDDEN {
+                    hidden.remove(0);
+                }
+                hidden.push((p, s, o));
+            }
+            shown.write_volatile(0);
+            opacity.write_volatile(0);
+        }
+    }
 }
 
 #[cfg(test)]

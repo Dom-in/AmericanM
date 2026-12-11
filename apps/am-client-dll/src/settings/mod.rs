@@ -15,10 +15,11 @@
 //! title makes its own. The screen draws and edits them as its own: the
 //! player's changes land in the rows' values, read by [`pages::changes`].
 
+pub mod binds_page;
 pub mod native;
 pub mod pages;
 pub mod voice_page;
-pub mod voice_text;
+pub mod words;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -119,6 +120,7 @@ extern "win64" fn tabs_added(screen: usize) -> u64 {
     let image = IMAGE.load(Ordering::Relaxed);
     let tabs: Vec<(u32, u32, u32)> = pages::with_pages(|ps| {
         ps.iter()
+            .filter(|p| p.on.is_none())
             .map(|p| {
                 let (id, page) = tab_ids(&p.id);
                 (
@@ -150,8 +152,11 @@ extern "win64" fn page_filled(model: usize) -> u64 {
     let image = IMAGE.load(Ordering::Relaxed);
     // SAFETY: called from the page fill with the screen's model.
     let tab = unsafe { native::tab(model) };
-    let Some(page) = pages::with_pages(|ps| ps.iter().find(|p| tab_ids(&p.id).0 == tab).cloned())
-    else {
+    let Some(page) = pages::with_pages(|ps| {
+        ps.iter()
+            .find(|p| p.on.unwrap_or(tab_ids(&p.id).0) == tab)
+            .cloned()
+    }) else {
         return 0;
     };
     let text = |name: String, t: &str| crate::text::set(image, &name, t);
@@ -173,11 +178,23 @@ extern "win64" fn page_filled(model: usize) -> u64 {
             let description = text(format!("{name}:d"), &r.description);
             let (style, list, min, max) = match &r.kind {
                 pages::Kind::Slider { min, max } => (native::Style::Slider, 0, *min, *max),
+                pages::Kind::Button => (native::Style::Button, 0, 0, 0),
+                pages::Kind::Text(t) => {
+                    // Two places for the text: a new text goes to the one not
+                    // shown, and the row moves to it (the screen draws an
+                    // option's text when the value changes).
+                    let keys = [text(format!("{name}:v0"), t), text(format!("{name}:v1"), t)];
+                    // SAFETY: on the UI thread, inside the fill.
+                    let list = unsafe { native::list_id(image, &keys) };
+                    (native::Style::List, list, 0, 1)
+                }
                 pages::Kind::List(_) | pages::Kind::Switch { .. } => {
                     let words: Vec<&str> = match &r.kind {
                         pages::Kind::Switch { off, on } => vec![off, on],
                         pages::Kind::List(o) => o.iter().map(String::as_str).collect(),
-                        pages::Kind::Slider { .. } => Vec::new(),
+                        pages::Kind::Slider { .. } | pages::Kind::Button | pages::Kind::Text(_) => {
+                            Vec::new()
+                        }
                     };
                     let keys: Vec<u32> =
                         words.iter().map(|w| text(format!("word:{w}"), w)).collect();
@@ -242,13 +259,40 @@ pub fn update(page: &str, row: &str, value: u32) {
     }
 }
 
+/// Shows `text` on the right of a `Kind::Text` row, in place.
+pub fn show_text(page: &str, row: &str, text: &str) {
+    let image = IMAGE.load(Ordering::Relaxed);
+    if image == 0 {
+        return;
+    }
+    let now = pages::value(page, row).unwrap_or(0).min(1);
+    let next = 1 - now;
+    crate::text::set(image, &format!("{page}:{row}:v{next}"), text);
+    update(page, row, next);
+    // The other place too, for when the player moves the row.
+    crate::text::set(image, &format!("{page}:{row}:v{now}"), text);
+}
+
 /// A panel of the game's is being called (on the game's UI thread): while
 /// it is the settings screen, the changed values are told to it.
-pub fn on_panel(id: u64) {
+///
+/// # Safety
+/// `part` the live panel the game is calling, `id` its id.
+pub unsafe fn on_panel(id: u64, part: usize) {
     if id as u32 != SCREEN_PANEL {
         return;
     }
     let image = IMAGE.load(Ordering::Relaxed);
+    note_focus(image);
+    refresh_step(image);
+    // The binds rows show only their keys, where the counters were.
+    // SAFETY: a part of the screen the game is calling, on its UI thread.
+    unsafe {
+        native::on_part(image, part, || {
+            let screen = *((image + native::SCREEN) as *const usize);
+            screen != 0 && native::tab(screen + native::MODEL) == tab_ids(binds_page::PAGE).0
+        });
+    }
     let Ok(mut q) = CHANGED.try_lock() else {
         return;
     };
@@ -262,13 +306,13 @@ pub fn on_panel(id: u64) {
         // SAFETY: the title's own notice, on its UI thread, for a value
         // that lives forever.
         unsafe {
-            let f: extern "win64" fn(usize) = std::mem::transmute(image + VALUE_CHANGED);
-            f(p);
-            if let Some(r) = rows
+            let row = rows
                 .iter()
                 .flat_map(|m| m.values())
-                .find(|r| r.value_ptr() == p)
-            {
+                .find(|r| r.value_ptr() == p);
+            let f: extern "win64" fn(usize) = std::mem::transmute(image + VALUE_CHANGED);
+            f(p);
+            if let Some(r) = row {
                 native::paint(image, r.ptr);
             }
         }
@@ -281,5 +325,88 @@ fn language() -> u32 {
     match IMAGE.load(Ordering::Relaxed) {
         0 => 0,
         image => crate::language::in_use(image),
+    }
+}
+
+/// Our row the player is on: (page, row), and when it was seen.
+static FOCUSED: Mutex<Option<(String, String, std::time::Instant)>> = Mutex::new(None);
+
+/// Notes which of our rows the player is on (on the UI thread, while the
+/// screen is up).
+fn note_focus(image: usize) {
+    // SAFETY: the screen's panel is being called, on its UI thread.
+    let row = unsafe { native::focused_row(image) };
+    let Ok(rows) = ROWS.try_lock() else {
+        return;
+    };
+    let ours = row.and_then(|p| {
+        rows.iter()
+            .flat_map(|m| m.iter())
+            .find(|(_, r)| r.ptr == p)
+            .map(|((page, row), _)| (page.clone(), row.clone()))
+    });
+    *FOCUSED.lock().unwrap_or_else(|e| e.into_inner()) =
+        ours.map(|(p, r)| (p, r, std::time::Instant::now()));
+}
+
+/// Our row the player is on now, as (page, row): none when the screen is
+/// not up or the player is on one of the game's rows.
+pub fn focused() -> Option<(String, String)> {
+    let g = FOCUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, r, at) = g.as_ref()?;
+    (at.elapsed() < std::time::Duration::from_millis(300)).then(|| (p.clone(), r.clone()))
+}
+
+/// Changes the game's texts of `page`'s rows and sections in place (as
+/// the page fill names them), for a page that is up.
+pub fn retext(page: &pages::Page) {
+    let image = IMAGE.load(Ordering::Relaxed);
+    if image == 0 {
+        return;
+    }
+    for (si, sec) in page.sections.iter().enumerate() {
+        crate::text::set(image, &format!("{}:s{si}", page.id), &sec.title);
+        for r in &sec.rows {
+            let name = format!("{}:{}", page.id, r.id);
+            crate::text::set(image, &format!("{name}:l"), &r.label);
+            crate::text::set(image, &format!("{name}:d"), &r.description);
+        }
+    }
+}
+
+/// The page shown is to be built again (its labels changed).
+static REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A rebuild under way: the tab and the item the player was on.
+static REBUILDING: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// Has the screen build its page again, its labels new, the next time it
+/// is drawn.
+pub fn refresh() {
+    REFRESH.store(true, Ordering::Relaxed);
+}
+
+/// A rebuild's steps, on the UI thread: the player switches to the next
+/// tab and back (as with RB and LB: the title builds the page again just
+/// as it does then), then is put back on the item they were on.
+fn refresh_step(image: usize) {
+    let mut g = REBUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the screen's panel is being called, on its UI thread.
+    let Some((tab, at)) = (unsafe { native::place(image) }) else {
+        return;
+    };
+    match *g {
+        None if REFRESH.swap(false, Ordering::Relaxed) => {
+            *g = Some((tab, at));
+            crate::input::tap(crate::input::RB);
+            crate::input::tap(crate::input::LB);
+        }
+        Some((was, item)) if crate::input::taps_done() => {
+            if tab == was {
+                // SAFETY: as above.
+                unsafe { native::go_to(image, item) };
+            }
+            *g = None;
+        }
+        _ => {}
     }
 }

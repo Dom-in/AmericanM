@@ -95,6 +95,7 @@ pub enum Effect {
     KeyMapping {
         resource: String,
         command: String,
+        description: String,
         key: String,
     },
     /// A request to voice chat.
@@ -405,9 +406,14 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             json,
         },
         Output::Command(line) => Effect::Command(line),
-        Output::KeyMapping { command, key } => Effect::KeyMapping {
+        Output::KeyMapping {
+            command,
+            description,
+            key,
+        } => Effect::KeyMapping {
             resource: resource.to_owned(),
             command,
+            description,
             key,
         },
         Output::Voice(req) => Effect::Voice(req),
