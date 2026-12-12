@@ -31,6 +31,8 @@ pub struct Options {
     pub tour: bool,
     /// Hop every this many seconds while walking, sending jump actions.
     pub jump_every: Option<f32>,
+    /// A bad network for what the bot sends.
+    pub impair: crate::netem::Impair,
     /// Every other player's state received, as CSV.
     pub log: Option<std::path::PathBuf>,
 }
@@ -276,8 +278,21 @@ pub fn run(
         let car_seen = car_id.clone();
         let tour = o.tour && car.is_none();
         let jump_every = o.jump_every.filter(|_| car.is_none() && !tour);
+        let impair = o.impair;
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
+            // Through a bad network if asked: every datagram is built now and
+            // sent when the network would deliver it.
+            let impaired = (!impair.is_off()).then(|| {
+                println!("network: {impair}");
+                crate::netem::spawn(sender.clone(), crate::netem::Netem::new(impair))
+            });
+            let send = |d: am_protocol::ClientDatagram| match &impaired {
+                Some((tx, _)) => {
+                    let _ = tx.send(d);
+                }
+                None => sender.send_datagram(&d),
+            };
             let start = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(50));
             let mut announced = false;
@@ -296,7 +311,6 @@ pub fn run(
                     let Some((pos, vel, heading, p)) = tour_at(tour_center.unwrap_or(center), t)
                     else {
                         println!("{} tour over", unix_ms());
-                        let _ = done_tx.send(());
                         break;
                     };
                     if p.name != phase {
@@ -369,12 +383,21 @@ pub fn run(
                         }
                     }
                 }
-                sender.send(pos, vel, heading);
+                send(am_protocol::ClientDatagram::State(
+                    sender.state(pos, vel, heading),
+                ));
                 if let Some(id) = *car_seen.lock().unwrap() {
                     seq += 1;
-                    sender.send_entity(id, state(seq));
+                    send(am_protocol::ClientDatagram::Entity(id, state(seq)));
                 }
             }
+            if let Some((tx, task)) = impaired {
+                drop(tx);
+                if let Ok(c) = task.await {
+                    println!("network: {} datagrams sent, {} lost", c.sent, c.lost);
+                }
+            }
+            let _ = done_tx.send(());
         });
 
         loop {

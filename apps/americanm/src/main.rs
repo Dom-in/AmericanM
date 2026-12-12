@@ -3,6 +3,7 @@
 //! code. `americanm --help` lists everything.
 
 mod bot;
+mod netem;
 
 use std::io::BufRead;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -100,6 +101,21 @@ enum Cmd {
         /// landing actions (the tour sends them with its hops).
         #[arg(long, conflicts_with_all = ["tour", "car"], value_parser = parse_jump_every)]
         jump_every: Option<f32>,
+        /// Hold back each datagram the bot sends this many milliseconds.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=10_000))]
+        delay: u32,
+        /// Vary the delay by up to this many milliseconds either way.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=10_000))]
+        jitter: u32,
+        /// Drop this percent of the datagrams the bot sends.
+        #[arg(long, default_value_t = 0.0, value_parser = parse_percent)]
+        loss: f32,
+        /// Hold this percent back 60 ms more, so later ones overtake them.
+        #[arg(long, default_value_t = 0.0, value_parser = parse_percent)]
+        reorder: f32,
+        /// The same seed gives the same delays, losses and reorders.
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
         /// Write every other player's state received to this CSV file.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -339,6 +355,11 @@ fn main() -> Result<()> {
             speed,
             tour,
             jump_every,
+            delay,
+            jitter,
+            loss,
+            reorder,
+            seed,
             log,
         } => {
             let sa = resolve(&address)?;
@@ -357,6 +378,13 @@ fn main() -> Result<()> {
                     speed,
                     tour,
                     jump_every,
+                    impair: netem::Impair {
+                        delay_ms: delay,
+                        jitter_ms: jitter,
+                        loss,
+                        reorder,
+                        seed,
+                    },
                     log,
                 },
             )
@@ -1020,6 +1048,14 @@ fn parse_jump_every(s: &str) -> std::result::Result<f32, String> {
     match s.parse::<f32>() {
         Ok(v) if (1.0..=3600.0).contains(&v) => Ok(v),
         Ok(_) => Err("between 1 and 3600 seconds".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn parse_percent(s: &str) -> std::result::Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(v) if (0.0..=100.0).contains(&v) => Ok(v),
+        Ok(_) => Err("a percent is from 0 to 100".into()),
         Err(e) => Err(e.to_string()),
     }
 }
