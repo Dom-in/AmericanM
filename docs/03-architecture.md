@@ -61,7 +61,7 @@ user works today.
   datagrams per second, after which extras are dropped; a slow client's outbound
   queue (512) overflowing disconnects it.
 - Interest: a uniform grid. Each tick a player receives the states of others within
-  `stream_radius` (default 400 m), nearest first, at most 128, packed 32 per datagram.
+  `stream_radius` (default 400 m), nearest first, at most 128, packed 22 per datagram.
   Player states go every tick, also when the player stands still. Entity states
   (cars, peds, objects) go every tick while they move or change owner, 3 more
   ticks after they stop, then once a second.

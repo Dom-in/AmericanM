@@ -96,6 +96,10 @@ enum Cmd {
         /// leave. For testing sync between two PCs.
         #[arg(long, conflicts_with = "car")]
         tour: bool,
+        /// Hop every this many seconds while walking, sending jump and
+        /// landing actions (the tour sends them with its hops).
+        #[arg(long, conflicts_with_all = ["tour", "car"], value_parser = parse_jump_every)]
+        jump_every: Option<f32>,
         /// Write every other player's state received to this CSV file.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -334,6 +338,7 @@ fn main() -> Result<()> {
             car,
             speed,
             tour,
+            jump_every,
             log,
         } => {
             let sa = resolve(&address)?;
@@ -351,6 +356,7 @@ fn main() -> Result<()> {
                     car,
                     speed,
                     tour,
+                    jump_every,
                     log,
                 },
             )
@@ -1006,6 +1012,14 @@ fn parse_speed(s: &str) -> std::result::Result<f32, String> {
     match s.parse::<f32>() {
         Ok(v) if v > 0.0 && v <= 100.0 => Ok(v),
         Ok(_) => Err("a speed is above 0 and at most 100 m/s".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn parse_jump_every(s: &str) -> std::result::Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(v) if (1.0..=3600.0).contains(&v) => Ok(v),
+        Ok(_) => Err("between 1 and 3600 seconds".into()),
         Err(e) => Err(e.to_string()),
     }
 }

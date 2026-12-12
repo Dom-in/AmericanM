@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -412,6 +412,39 @@ pub struct PlayerState {
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub heading: f32,
+    /// What the character is doing now: [`pose`] bits. Unknown bits are
+    /// kept and passed on.
+    pub pose: u8,
+    /// The player's last action ([`action`]); every state repeats it, so a
+    /// lost datagram loses nothing. Unknown values are passed on.
+    pub action: u8,
+    /// One more for every new action (wraps round): a receiver acts once
+    /// per new value.
+    pub action_seq: u8,
+    /// When the action started, on the same clock as `time_ms`.
+    pub action_ms: u32,
+}
+
+/// Bits of [`PlayerState::pose`].
+pub mod pose {
+    pub const CROUCHED: u8 = 1 << 0;
+    pub const IN_AIR: u8 = 1 << 1;
+    pub const CLIMBING: u8 = 1 << 2;
+    pub const RAGDOLL: u8 = 1 << 3;
+    pub const AIMING: u8 = 1 << 4;
+    pub const DEAD: u8 = 1 << 5;
+}
+
+/// Values of [`PlayerState::action`].
+pub mod action {
+    pub const NONE: u8 = 0;
+    pub const JUMP: u8 = 1;
+    pub const CLIMB: u8 = 2;
+    pub const LAND: u8 = 3;
+    /// How old an action may be, against the state's `time_ms`, to still be
+    /// played: a player who just came into scope does not replay an old
+    /// one.
+    pub const FRESH_MS: u32 = 1000;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -604,6 +637,17 @@ impl PlayerState {
         finite && self.pos.iter().all(|v| v.abs() <= limits::WORLD_EXTENT)
     }
 
+    /// The action to play now, if `self` brings a new one: its
+    /// `action_seq` differs from `last` (the last one seen from this
+    /// player; `None` for a player just come into scope) and it started at
+    /// most [`action::FRESH_MS`] before this state.
+    pub fn new_action(&self, last: Option<u8>) -> Option<u8> {
+        let new =
+            last.is_some_and(|l| l != self.action_seq) || (last.is_none() && self.action_seq != 0);
+        let age = self.time_ms.wrapping_sub(self.action_ms);
+        (new && self.action != action::NONE && age <= action::FRESH_MS).then_some(self.action)
+    }
+
     /// Whether moving from `prev` to `self` in `dt` seconds is possible.
     pub fn reachable_from(&self, prev: &PlayerState, dt: f32) -> bool {
         let d2: f32 = (0..3).map(|i| (self.pos[i] - prev.pos[i]).powi(2)).sum();
@@ -696,6 +740,7 @@ mod tests {
             pos: [1.0, 2.0, 3.0],
             vel: [0.0; 3],
             heading: 1.5,
+            ..Default::default()
         });
         assert_eq!(decode::<ClientDatagram>(&encode(&d)).unwrap(), d);
         assert!(encode(&d).len() <= 37);
@@ -771,6 +816,47 @@ mod tests {
         assert!(valid_event_name("chat:message").is_ok());
         assert!(valid_event_name("bad name").is_err());
         assert!(valid_text(&"x".repeat(limits::CHAT_MAX + 1), limits::CHAT_MAX).is_err());
+    }
+
+    #[test]
+    fn actions_play_once_and_only_fresh() {
+        let jump = PlayerState {
+            time_ms: 10_200,
+            action: action::JUMP,
+            action_seq: 5,
+            action_ms: 10_000,
+            ..Default::default()
+        };
+        // New: played. Repeated in the next states: not again.
+        assert_eq!(jump.new_action(Some(4)), Some(action::JUMP));
+        assert_eq!(jump.new_action(Some(5)), None);
+        // Just came into scope: played while fresh, not when old.
+        assert_eq!(jump.new_action(None), Some(action::JUMP));
+        let old = PlayerState {
+            time_ms: 15_000,
+            ..jump
+        };
+        assert_eq!(old.new_action(None), None);
+        assert_eq!(old.new_action(Some(4)), None);
+        // Never acted; the clock wrapped round; an unknown action.
+        assert_eq!(PlayerState::default().new_action(None), None);
+        let wrapped = PlayerState {
+            time_ms: 100,
+            action_ms: u32::MAX - 99,
+            ..jump
+        };
+        assert_eq!(wrapped.new_action(Some(4)), Some(action::JUMP));
+        let unknown = PlayerState {
+            action: 200,
+            ..jump
+        };
+        assert_eq!(unknown.new_action(Some(4)), Some(200));
+        // Unknown pose bits and actions survive the wire.
+        let s = PlayerState {
+            pose: 0xff,
+            ..unknown
+        };
+        assert_eq!(decode::<PlayerState>(&encode(&s)).unwrap(), s);
     }
 
     #[test]

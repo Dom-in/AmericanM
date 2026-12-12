@@ -100,6 +100,7 @@ pub struct Session {
     /// The shared clock and weather at the time of joining.
     pub world: am_protocol::WorldState,
     seq: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    motion: std::sync::Arc<std::sync::Mutex<Motion>>,
 }
 
 pub async fn join(opts: &JoinOptions, identity: &Identity) -> Result<Session> {
@@ -182,6 +183,7 @@ pub async fn join_with(
                     resources,
                     world,
                     seq: Default::default(),
+                    motion: Default::default(),
                 });
             }
             ServerMsg::Rejected { reason } => return Err(Error::Rejected(reason)),
@@ -217,6 +219,16 @@ fn clock_ms() -> u32 {
 pub struct StateSender {
     conn: Connection,
     seq: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    motion: std::sync::Arc<std::sync::Mutex<Motion>>,
+}
+
+/// The pose and last action every state carries.
+#[derive(Debug, Default, Clone, Copy)]
+struct Motion {
+    pose: u8,
+    action: u8,
+    action_seq: u8,
+    action_ms: u32,
 }
 
 impl StateSender {
@@ -225,6 +237,7 @@ impl StateSender {
             .seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
+        let m = *self.motion.lock().unwrap_or_else(|e| e.into_inner());
         am_net::send_datagram(
             &self.conn,
             &ClientDatagram::State(PlayerState {
@@ -233,8 +246,26 @@ impl StateSender {
                 pos,
                 vel,
                 heading,
+                pose: m.pose,
+                action: m.action,
+                action_seq: m.action_seq,
+                action_ms: m.action_ms,
             }),
         );
+    }
+
+    /// The pose ([`am_protocol::pose`] bits) the next states carry.
+    pub fn set_pose(&self, pose: u8) {
+        self.motion.lock().unwrap_or_else(|e| e.into_inner()).pose = pose;
+    }
+
+    /// The player starts `action` ([`am_protocol::action`]) now: the next
+    /// states carry it, until the next action.
+    pub fn act(&self, action: u8) {
+        let mut m = self.motion.lock().unwrap_or_else(|e| e.into_inner());
+        m.action = action;
+        m.action_seq = m.action_seq.wrapping_add(1);
+        m.action_ms = clock_ms();
     }
 
     /// The state of an entity this client owns (`state.seq` increasing per
@@ -275,6 +306,7 @@ impl Session {
         StateSender {
             conn: self.conn.clone(),
             seq: self.seq.clone(),
+            motion: self.motion.clone(),
         }
     }
 
