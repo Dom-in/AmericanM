@@ -813,7 +813,18 @@ fn launch(
         ctx.cfg.note_recent(addr);
         ctx.save()?;
     }
-    let plan = LaunchPlan::new(&inst, &ctx.paths, &game.executable, console, mode, session);
+    let mut plan = LaunchPlan::new(&inst, &ctx.paths, &game.executable, console, mode, session);
+    // Short of commit memory, replaying every pipeline the layer ever made
+    // can run Windows out of it and hang the graphics driver.
+    let free = am_gpu::free_commit();
+    if am_gpu::lazy_pipelines_advised(free) {
+        println!(
+            "note      only {:.1} GB of memory (RAM + pagefile) free: pipelines are built as they are used; a bigger pagefile avoids this",
+            free.unwrap_or(0) as f64 / (1u64 << 30) as f64
+        );
+        plan.defaults
+            .push(("LARP_LAZY_PIPELINES".into(), "1".into()));
+    }
 
     // The in-game client ships beside this launcher.
     let dll = std::env::current_exe()?.with_file_name(CLIENT_DLL);
