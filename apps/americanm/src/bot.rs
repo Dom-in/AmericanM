@@ -31,6 +31,8 @@ pub struct Options {
     pub tour: bool,
     /// Hop every this many seconds while walking, sending jump actions.
     pub jump_every: Option<f32>,
+    /// Die every this many seconds alive, lying still for [`DEAD_FOR`].
+    pub die_every: Option<f32>,
     /// A bad network for what the bot sends.
     pub impair: crate::netem::Impair,
     /// Every other player's state received, as CSV.
@@ -138,6 +140,15 @@ pub fn tour_at(center: [f32; 3], t: f32) -> Option<([f32; 3], [f32; 3], f32, &'s
 
 /// How long a hop is in the air, in seconds.
 pub const HOP_TIME: f32 = 0.7;
+
+/// How long the bot lies dead with `--die-every`.
+pub const DEAD_FOR: f32 = 5.0;
+
+/// Whether the bot is dead `t` seconds in, alive `every` seconds then
+/// dead for [`DEAD_FOR`], over and over.
+pub fn dead_at(t: f32, every: f32) -> bool {
+    t % (every + DEAD_FOR) >= every
+}
 
 /// A ballistic hop `height` metres high, `s` seconds after it started:
 /// height above the ground and vertical speed; `None` once it landed.
@@ -278,6 +289,7 @@ pub fn run(
         let car_seen = car_id.clone();
         let tour = o.tour && car.is_none();
         let jump_every = o.jump_every.filter(|_| car.is_none() && !tour);
+        let die_every = o.die_every.filter(|_| car.is_none() && !tour);
         let impair = o.impair;
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -299,6 +311,8 @@ pub fn run(
             let mut seq = 0u32;
             let mut phase = "";
             let mut in_air = false;
+            // Dead since, and where it fell.
+            let mut fell: Option<([f32; 3], f32)> = None;
             // The tour runs round where the bot started.
             let tour_center = *target.lock().unwrap();
             while !sender.closed() {
@@ -325,6 +339,31 @@ pub fn run(
                         vel[2] = vz;
                     }
                     (pos, vel, heading)
+                };
+                // Dying: health 0 and the dead pose, still where it fell, then
+                // back where the walk has got to.
+                let dead = die_every.is_some_and(|every| dead_at(t, every));
+                if dead != fell.is_some() {
+                    fell = dead.then_some((pos, heading));
+                    sender.set_pose(if dead { am_protocol::pose::DEAD } else { 0 });
+                    println!("{} {}", unix_ms(), if dead { "died" } else { "revived" });
+                    let vitals = am_protocol::Vitals {
+                        health: if dead { 0 } else { 200 },
+                        armour: 0,
+                        dead,
+                        killer: None,
+                    };
+                    if control
+                        .send(&am_protocol::ClientMsg::Vitals(vitals))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let (pos, vel, heading) = match fell {
+                    Some((p, h)) => (p, [0.0; 3], h),
+                    None => (pos, vel, heading),
                 };
                 let ground = if tour {
                     tour_center.unwrap_or(center)
@@ -446,6 +485,16 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dies_for_a_while_then_lives_again() {
+        assert!(!dead_at(0.0, 20.0));
+        assert!(!dead_at(19.9, 20.0));
+        assert!(dead_at(20.0, 20.0));
+        assert!(dead_at(24.9, 20.0));
+        assert!(!dead_at(25.0, 20.0), "back after {DEAD_FOR} s");
+        assert!(dead_at(45.5, 20.0), "and again");
+    }
 
     #[test]
     fn walks_a_circle_at_walking_pace() {

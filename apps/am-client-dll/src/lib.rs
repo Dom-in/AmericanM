@@ -1477,6 +1477,8 @@ fn session(
                     });
                 }
                 ServerMsg::PlayerVitals { id, vitals } => {
+                    #[cfg(windows)]
+                    remote::vitals(id, vitals.dead);
                     players::vitals_changed(id, vitals);
                 }
                 ServerMsg::PlayerLeft { id, reason } => {
