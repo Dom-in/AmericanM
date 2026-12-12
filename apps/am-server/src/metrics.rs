@@ -39,6 +39,8 @@ pub struct Snapshot {
     pub inbound_messages_total: u64,
     pub network_sent_bytes_total: u64,
     pub network_received_bytes_total: u64,
+    /// Datagrams to players the server dropped (queue full or congested).
+    pub datagrams_dropped_total: u64,
     pub players: u64,
     pub max_players: u64,
     pub resources: Vec<ResourceStat>,
@@ -124,6 +126,12 @@ pub fn prometheus(s: &Snapshot) -> String {
         "counter",
         "UDP bytes received from players.",
         one(s.network_received_bytes_total.to_string()),
+    );
+    metric(
+        "datagrams_dropped_total",
+        "counter",
+        "Datagrams to players dropped: their queue was full or the connection congested.",
+        one(s.datagrams_dropped_total.to_string()),
     );
     metric(
         "players",
@@ -384,6 +392,7 @@ mod tests {
             inbound_messages_total: 9,
             network_sent_bytes_total: 1000,
             network_received_bytes_total: 2000,
+            datagrams_dropped_total: 3,
             players: 2,
             max_players: 32,
             resources: vec![ResourceStat {
@@ -403,6 +412,7 @@ mod tests {
             ("americanm_ticks_total", "250"),
             ("americanm_players", "2"),
             ("americanm_network_sent_bytes_total", "1000"),
+            ("americanm_datagrams_dropped_total", "3"),
             (
                 "americanm_resource_memory_bytes{resource=\"chat\\\"x\"}",
                 "4096",

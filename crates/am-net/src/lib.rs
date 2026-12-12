@@ -276,10 +276,13 @@ pub async fn read_frame<T: serde::de::DeserializeOwned>(
     Ok(Some(am_protocol::decode(&buf)?))
 }
 
-pub fn send_datagram<T: Serialize>(conn: &Connection, msg: &T) {
+/// Sends `msg` as a datagram; false if it was dropped at once (too large,
+/// or the peer takes none).
+pub fn send_datagram<T: Serialize>(conn: &Connection, msg: &T) -> bool {
     // Datagrams are best effort: too large or congested means dropped,
     // and the next state update replaces this one anyway.
-    let _ = conn.send_datagram(bytes::Bytes::from(am_protocol::encode(msg)));
+    conn.send_datagram(bytes::Bytes::from(am_protocol::encode(msg)))
+        .is_ok()
 }
 
 #[cfg(test)]

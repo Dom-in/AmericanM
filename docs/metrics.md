@@ -1,3 +1,4 @@
+| `americanm_datagrams_dropped_total` | counter | Datagrams (states, voice) to players the server dropped: a player's queue was full, or their connection congested |
 # Server metrics and dashboard
 
 The server can show its numbers over HTTP, for a quick look in a browser or for Prometheus and Grafana. It is off unless you turn it on in `server.toml`:

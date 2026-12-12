@@ -3,6 +3,7 @@
 //! code. `americanm --help` lists everything.
 
 mod bot;
+mod load;
 mod netem;
 
 use std::io::BufRead;
@@ -119,6 +120,36 @@ enum Cmd {
         /// Write every other player's state received to this CSV file.
         #[arg(long)]
         log: Option<PathBuf>,
+    },
+    /// Many bots in one place, for measuring a server: each walks its own
+    /// small circle within `--spread` metres of `--around`, sending 20
+    /// states a second (through a bad network if asked). Prints what they
+    /// received and, with `--metrics host:port`, the server's tick time,
+    /// traffic and drops. Run it against your own server only.
+    Load {
+        address: String,
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=1024))]
+        bots: u16,
+        #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
+        around: [f32; 3],
+        #[arg(long, default_value_t = 30.0)]
+        spread: f32,
+        /// Seconds to measure, after all bots joined.
+        #[arg(long, default_value_t = 30)]
+        secs: u64,
+        /// The server's `[metrics]` address.
+        #[arg(long)]
+        metrics: Option<std::net::SocketAddr>,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=10_000))]
+        delay: u32,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=10_000))]
+        jitter: u32,
+        #[arg(long, default_value_t = 0.0, value_parser = parse_percent)]
+        loss: f32,
+        #[arg(long, default_value_t = 0.0, value_parser = parse_percent)]
+        reorder: f32,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
     },
     /// Run one server console command remotely (RCON) and print its output.
     /// The password comes from the AMERICANM_RCON_PASSWORD environment
@@ -345,6 +376,42 @@ fn main() -> Result<()> {
         Cmd::Servers { what } => servers(&mut ctx, what),
         Cmd::Connect { address } => connect(&mut ctx, &address),
         Cmd::Rcon { .. } | Cmd::Update { .. } => unreachable!("handled above"),
+        Cmd::Load {
+            address,
+            bots,
+            around,
+            spread,
+            secs,
+            metrics,
+            delay,
+            jitter,
+            loss,
+            reorder,
+            seed,
+        } => {
+            let sa = resolve(&address)?;
+            let pinned =
+                am_net::known::KnownServers::load(&ctx.paths.known_servers_file())?.get(&address);
+            load::run(
+                &runtime()?,
+                sa,
+                pinned,
+                load::Options {
+                    bots: usize::from(bots),
+                    around,
+                    spread,
+                    secs,
+                    impair: netem::Impair {
+                        delay_ms: delay,
+                        jitter_ms: jitter,
+                        loss,
+                        reorder,
+                        seed,
+                    },
+                    metrics,
+                },
+            )
+        }
         Cmd::Bot {
             address,
             name,
