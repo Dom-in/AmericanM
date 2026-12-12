@@ -13,7 +13,7 @@
 //!   from it and returns it. The title's own spawn (0x19a2c20) clears bit 0
 //!   of +0x91 before that call.
 //!
-//! An object stands where the server has it, turned to its heading, and is
+//! An object stands where the server has it, turned as it has it, and is
 //! put back there when it is moved away (by the server or knocked over
 //! here).
 
@@ -59,6 +59,8 @@ struct Shown {
     handle: Option<u32>,
     made: std::time::Instant,
     checked: bool,
+    /// The rotation last given to it.
+    rot: [f32; 3],
 }
 
 #[derive(Default)]
@@ -108,11 +110,21 @@ fn handle_of(e: usize) -> Option<u32> {
     read::<u32>(e + HANDLE)
 }
 
-/// The right and forward rows for `heading` (degrees, as the server keeps
-/// it).
-fn rows(heading: f32) -> [[f32; 4]; 2] {
-    let (s, c) = heading.to_radians().sin_cos();
-    [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0]]
+/// The right, forward and up rows for `rot` (pitch, roll and yaw in
+/// degrees, as the server keeps them), in FiveM's default order: turned by
+/// the yaw, then the pitch, then the roll (Rz · Rx · Ry).
+fn rows(rot: [f32; 3]) -> [[f32; 4]; 3] {
+    let [(sp, cp), (sr, cr), (sy, cy)] = rot.map(|a| a.to_radians().sin_cos());
+    [
+        [
+            cy * cr - sy * sp * sr,
+            sy * cr + cy * sp * sr,
+            -cp * sr,
+            0.0,
+        ],
+        [-sy * cp, cy * cp, sp, 0.0],
+        [cy * sr + sy * sp * cr, sy * sr - cy * sp * cr, cp * cr, 0.0],
+    ]
 }
 
 #[repr(C, align(16))]
@@ -122,7 +134,7 @@ struct Desc([u8; 0xc0]);
 ///
 /// # Safety
 /// On the game's main thread, with the world running, and the model loaded.
-unsafe fn create(image: usize, index: u32, pos: [f32; 3], heading: f32) -> usize {
+unsafe fn create(image: usize, index: u32, pos: [f32; 3], rot: [f32; 3]) -> usize {
     let mut d = Desc([0; 0xc0]);
     let at = d.0.as_mut_ptr() as usize;
     // SAFETY: this build's functions, called as its own spawn calls them,
@@ -130,7 +142,7 @@ unsafe fn create(image: usize, index: u32, pos: [f32; 3], heading: f32) -> usize
     unsafe {
         let init: extern "C" fn(usize, u32, u32) -> usize = std::mem::transmute(image + DESC_INIT);
         init(at, index, ENTITY_TYPE_OBJECT);
-        for (r, row) in rows(heading).iter().enumerate() {
+        for (r, row) in rows(rot).iter().enumerate() {
             for (j, v) in row.iter().enumerate() {
                 ((at + r * 16 + j * 4) as *mut f32).write(*v);
             }
@@ -146,16 +158,16 @@ unsafe fn create(image: usize, index: u32, pos: [f32; 3], heading: f32) -> usize
     }
 }
 
-/// Turns the object at `e` to `heading` (degrees): the rotation rows of its
+/// Turns the object at `e` to `rot` (degrees): the rotation rows of its
 /// matrix at +0x40.
 ///
 /// # Safety
 /// `e` is a live entity, on the main thread.
-unsafe fn face(e: usize, heading: f32) {
+unsafe fn face(e: usize, rot: [f32; 3]) {
     let m = (e + 0x40) as *mut f32;
     // SAFETY: the caller's promise; the matrix is 16 floats at +0x40.
     unsafe {
-        for (r, row) in rows(heading).iter().enumerate() {
+        for (r, row) in rows(rot).iter().enumerate() {
             for (j, v) in row.iter().take(3).enumerate() {
                 m.add(r * 4 + j).write_volatile(*v);
             }
@@ -235,7 +247,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         .map(|r| r.pos);
     let now = std::time::Instant::now();
     for (id, model, state) in wanted {
-        let heading = state.rot[2];
+        let rot = state.rot;
         if let Some(o) = s.shown.get(&id)
             && handle_of(o.record) != o.handle
         {
@@ -256,10 +268,14 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                 s.notes.push(format!("object {id} drawn"));
             }
             let at = position(o.record);
-            if at.is_none_or(|a| dist(a, state.pos) > DRIFT) {
-                teleport(o.record, state.pos);
+            let moved = at.is_none_or(|a| dist(a, state.pos) > DRIFT);
+            if moved || o.rot != rot {
                 // SAFETY: an object we made, still ours (handle checked).
-                unsafe { face(o.record, heading) };
+                unsafe { face(o.record, rot) };
+                o.rot = rot;
+            }
+            if moved {
+                teleport(o.record, state.pos);
                 if at.is_some_and(|a| dist(a, state.pos) > 2.0) {
                     s.notes
                         .push(format!("object {id} moved to {:?}", state.pos));
@@ -294,7 +310,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         }
         *tries += 1;
         // SAFETY: on the main thread with the world running and settled.
-        let record = unsafe { create(image, index, state.pos, heading) };
+        let record = unsafe { create(image, index, state.pos, rot) };
         if record == 0 {
             s.notes
                 .push(format!("object {id}: the game made no object"));
@@ -308,7 +324,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         }
         teleport(record, state.pos);
         // SAFETY: the object just made.
-        unsafe { face(record, heading) };
+        unsafe { face(record, rot) };
         s.notes.push(format!(
             "object {id} made ({model:#010x}, slot {index:#x}) at ({:.1}, {:.1}, {:.1})",
             state.pos[0], state.pos[1], state.pos[2],
@@ -321,6 +337,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                 handle: handle_of(record),
                 made: now,
                 checked: false,
+                rot,
             },
         );
     }
@@ -330,11 +347,27 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
 mod tests {
     use super::*;
 
+    fn near(a: [f32; 4], b: [f32; 3]) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6)
+    }
+
     #[test]
-    fn rows_turn_with_the_heading() {
-        let [r, f] = rows(90.0);
-        assert!((r[0]).abs() < 1e-6 && (r[1] - 1.0).abs() < 1e-6);
-        assert!((f[0] + 1.0).abs() < 1e-6 && f[1].abs() < 1e-6);
-        assert_eq!(rows(0.0), [[1.0, 0.0, 0.0, 0.0], [-0.0, 1.0, 0.0, 0.0]]);
+    fn rows_turn_with_yaw_pitch_and_roll() {
+        let [r, f, u] = rows([0.0; 3]);
+        assert!(near(r, [1.0, 0.0, 0.0]) && near(f, [0.0, 1.0, 0.0]) && near(u, [0.0, 0.0, 1.0]));
+        // Yaw 90: facing west (-x), right is north.
+        let [r, f, u] = rows([0.0, 0.0, 90.0]);
+        assert!(near(r, [0.0, 1.0, 0.0]) && near(f, [-1.0, 0.0, 0.0]) && near(u, [0.0, 0.0, 1.0]));
+        // Pitch 90: the front points up.
+        let [_, f, u] = rows([90.0, 0.0, 0.0]);
+        assert!(near(f, [0.0, 0.0, 1.0]) && near(u, [0.0, -1.0, 0.0]));
+        // Roll 90: the right side points down.
+        let [r, f, _] = rows([0.0, 90.0, 0.0]);
+        assert!(near(r, [0.0, 0.0, -1.0]) && near(f, [0.0, 1.0, 0.0]));
+        // Every rotation keeps the rows at right angles and unit length.
+        let [r, f, u] = rows([30.0, -20.0, 135.0]);
+        let dot = |a: [f32; 4], b: [f32; 4]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
+        assert!(dot(r, f).abs() < 1e-6 && dot(f, u).abs() < 1e-6 && dot(r, u).abs() < 1e-6);
+        assert!((dot(f, f) - 1.0).abs() < 1e-6);
     }
 }
