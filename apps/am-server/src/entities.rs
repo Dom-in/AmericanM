@@ -16,7 +16,8 @@
 //!
 //! Platform-free and without I/O; the simulation loop drives it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use am_protocol::{EntityId, EntityInfo, EntityKind, EntityState, PlayerId};
 
@@ -365,10 +366,37 @@ impl Registry {
     }
 }
 
-/// What one player has been told exists.
+/// Most time between two states of an entity that stands still, to one
+/// player.
+pub const HEARTBEAT: Duration = Duration::from_secs(1);
+/// Ticks in a row an entity's state is sent again after it stopped
+/// changing, in case a datagram is lost.
+pub const REST_REPEATS: u8 = 3;
+
+/// The last state of an entity sent to one player.
+#[derive(Debug)]
+struct Sent {
+    state: EntityState,
+    owner: Option<PlayerId>,
+    at: Instant,
+    /// Sends still due although nothing changed.
+    repeats: u8,
+}
+
+/// Whether two states show the same place and motion: within 1 cm, 1 cm/s
+/// and 0.1 degrees. The sequence number does not count: owners count up
+/// while their car is parked.
+fn same_motion(a: &EntityState, b: &EntityState) -> bool {
+    let near = |x: [f32; 3], y: [f32; 3], d: f32| x.iter().zip(y).all(|(x, y)| (x - y).abs() <= d);
+    near(a.pos, b.pos, 0.01) && near(a.vel, b.vel, 0.01) && near(a.rot, b.rot, 0.1)
+}
+
+/// What one player has been told exists, and the entity states it was
+/// last sent.
 #[derive(Debug, Default)]
 pub struct Scope {
     known: HashSet<EntityId>,
+    sent: HashMap<EntityId, Sent>,
 }
 
 impl Scope {
@@ -379,6 +407,9 @@ impl Scope {
         let mut left: Vec<EntityId> = self.known.difference(&now).copied().collect();
         entered.sort_unstable();
         left.sort_unstable();
+        for id in entered.iter().chain(&left) {
+            self.sent.remove(id);
+        }
         self.known = now;
         (entered, left)
     }
@@ -386,6 +417,7 @@ impl Scope {
     /// Forgets an entity that was deleted (the player was told).
     pub fn forget(&mut self, id: EntityId) {
         self.known.remove(&id);
+        self.sent.remove(&id);
     }
 
     pub fn knows(&self, id: EntityId) -> bool {
@@ -399,6 +431,44 @@ impl Scope {
 
     pub fn is_empty(&self) -> bool {
         self.known.is_empty()
+    }
+
+    /// Whether `state` of entity `id` should go to the player now: when it
+    /// moved or changed owner since the last one sent, for
+    /// [`REST_REPEATS`] ticks after, and at least every [`HEARTBEAT`].
+    /// Records the send.
+    pub fn due(
+        &mut self,
+        id: EntityId,
+        state: EntityState,
+        owner: Option<PlayerId>,
+        now: Instant,
+    ) -> bool {
+        let fresh = Sent {
+            state,
+            owner,
+            at: now,
+            repeats: REST_REPEATS,
+        };
+        match self.sent.get_mut(&id) {
+            Some(s) if s.owner == owner && same_motion(&s.state, &state) => {
+                if s.repeats == 0 && now.duration_since(s.at) < HEARTBEAT {
+                    return false;
+                }
+                s.repeats = s.repeats.saturating_sub(1);
+                s.at = now;
+                s.state = state;
+                true
+            }
+            Some(s) => {
+                *s = fresh;
+                true
+            }
+            None => {
+                self.sent.insert(id, fresh);
+                true
+            }
+        }
     }
 }
 
@@ -547,6 +617,51 @@ impl am_script_lua::EntityHost for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How many of `ticks` 50 ms ticks send entity 1, standing at `pos(t)`.
+    fn sends(scope: &mut Scope, start: Instant, ticks: u32, pos: impl Fn(u32) -> f32) -> u32 {
+        (0..ticks)
+            .filter(|&t| {
+                let state = EntityState {
+                    seq: t,
+                    pos: [pos(t), 0.0, 0.0],
+                    ..Default::default()
+                };
+                let now = start + Duration::from_millis(50) * t;
+                scope.due(1, state, Some(1), now)
+            })
+            .count() as u32
+    }
+
+    #[test]
+    fn still_entities_go_at_a_heartbeat() {
+        let mut scope = Scope::default();
+        let start = Instant::now();
+        // 10 s standing still, seq counting up: the first state, 3 repeats,
+        // then one a second.
+        assert_eq!(sends(&mut scope, start, 200, |_| 5.0), 1 + 3 + 9);
+    }
+
+    #[test]
+    fn moving_entities_go_every_tick() {
+        let mut scope = Scope::default();
+        let start = Instant::now();
+        assert_eq!(sends(&mut scope, start, 40, |t| t as f32 * 0.1), 40);
+    }
+
+    #[test]
+    fn a_new_owner_or_a_new_scope_sends_at_once() {
+        let mut scope = Scope::default();
+        let start = Instant::now();
+        let s = EntityState::default();
+        sends(&mut scope, start, 10, |_| 0.0);
+        let later = start + Duration::from_millis(500);
+        assert!(!scope.due(1, s, Some(1), later));
+        assert!(scope.due(1, s, Some(2), later));
+        scope.diff(HashSet::from([1]));
+        scope.forget(1);
+        assert!(scope.due(1, s, Some(2), later));
+    }
 
     fn car(pos: [f32; 3], owner: Option<PlayerId>, orphan: Orphan) -> Entity {
         Entity {
