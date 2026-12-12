@@ -57,19 +57,11 @@ pub struct Target {
     pub heading: f32,
 }
 
-/// After this long (s) without a state, a character stops walking.
-const STALE: f32 = 1.0;
+/// A player whose states stopped coming this long ago is gone from here
+/// (out of range, or left): the server sends nothing to say so.
+const GONE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long getting in or out of a car holds before it can change back.
 const SEAT_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
-
-/// How fast (m/s, horizontal) a character's walk plays: its player's
-/// speed, or none once the states have stopped coming.
-fn walk_speed(t: &Target, age: f32) -> f32 {
-    if age > STALE {
-        return 0.0;
-    }
-    t.vel[0].hypot(t.vel[1])
-}
 
 /// Per second, the share of the way a shown walk speed moves to the
 /// latest one: states come 20 times a second with noisy speeds (a 1.4 m/s
@@ -86,15 +78,18 @@ fn smooth_speed(shown: f32, latest: f32, dt: f32) -> f32 {
 }
 
 struct State {
-    /// Latest state of every remote player the server listed last.
+    /// Latest state of every remote player near enough to be sent.
     wanted: HashMap<u32, Target>,
+    /// When each one's last state came.
+    heard: HashMap<u32, std::time::Instant>,
     /// Characters we made, per remote player.
     peds: HashMap<u32, usize>,
     /// Where each character was last put. Characters are not moved until
     /// they are seen drawn (moving one every frame from the start keeps it
     /// from ever being drawn).
     placed: HashMap<u32, [f32; 3]>,
-    /// When each character was last ordered to walk on (see `walk_on`).
+    /// When each character was last ordered to walk on (see `walk_on`),
+    /// where to and how fast (a move ratio; 0: told to stand).
     ordered: HashMap<u32, (std::time::Instant, [f32; 3], f32)>,
     /// The car each character sits in.
     seated: HashMap<u32, crate::vehicles::Car>,
@@ -111,8 +106,7 @@ struct State {
     fresh: Vec<(u32, usize, std::time::Instant)>,
     /// Characters made per remote player (one that isn't drawn is made again).
     tries: HashMap<u32, u32>,
-    /// When the last states came, and when the last frame was.
-    received: std::time::Instant,
+    /// When the last frame was.
     last_frame: Option<std::time::Instant>,
     /// When the characters' state was last logged.
     last_status: Option<std::time::Instant>,
@@ -134,6 +128,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(|| State {
         wanted: HashMap::new(),
+        heard: HashMap::new(),
         peds: HashMap::new(),
         placed: HashMap::new(),
         seated: HashMap::new(),
@@ -144,7 +139,6 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         clock: std::time::Instant::now(),
         fresh: Vec::new(),
         tries: HashMap::new(),
-        received: std::time::Instant::now(),
         last_frame: None,
         last_status: None,
         model: None,
@@ -156,13 +150,68 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(s)
 }
 
-/// The remote players the server listed, replacing the last list.
-pub fn set(players: impl IntoIterator<Item = (u32, Target)>) {
-    let list: HashMap<u32, Target> = players.into_iter().collect();
+/// States that just came: each player with the moment it was true on their
+/// own clock (ms). One message holds only some of the players near; the
+/// others keep theirs.
+pub fn states(players: impl IntoIterator<Item = (u32, u32, Target)>) {
+    let now = std::time::Instant::now();
     with(|s| {
-        s.wanted = list;
-        s.received = std::time::Instant::now();
+        for (id, time_ms, t) in players {
+            s.hear(id, time_ms, t, now);
+        }
     });
+}
+
+/// A player left the server.
+pub fn left(id: u32) {
+    with(|s| s.forget(id));
+}
+
+/// The session ended: nobody is left.
+pub fn clear() {
+    with(|s| {
+        s.wanted.clear();
+        s.heard.clear();
+        s.tracks.clear();
+    });
+}
+
+impl State {
+    fn hear(&mut self, id: u32, time_ms: u32, t: Target, now: std::time::Instant) {
+        let at = now.saturating_duration_since(self.clock).as_secs_f64();
+        self.tracks
+            .entry(id)
+            .or_default()
+            .push(time_ms, at, t.pos, t.heading);
+        self.wanted.insert(id, t);
+        self.heard.insert(id, now);
+    }
+
+    /// A stand-in, whose state is made here every frame.
+    fn hear_own(&mut self, id: u32, t: Target, now: std::time::Instant) {
+        let ms = now.saturating_duration_since(self.clock).as_millis() as u32;
+        self.hear(id, ms, t, now);
+    }
+
+    fn forget(&mut self, id: u32) {
+        self.wanted.remove(&id);
+        self.heard.remove(&id);
+        self.tracks.remove(&id);
+    }
+
+    /// Forgets players not heard of for [`GONE`]. Stand-ins stay until the
+    /// debug menu takes them away.
+    fn forget_gone(&mut self, now: std::time::Instant) {
+        let gone: Vec<u32> = self
+            .heard
+            .iter()
+            .filter(|(id, t)| !stand_in(**id) && now.saturating_duration_since(**t) > GONE)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.forget(id);
+        }
+    }
 }
 
 /// What happened since the last call, for the log.
@@ -358,6 +407,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         // Stand-ins (the debug menu's, AMERICANM_TEST_PED at the start):
         // characters shown as other players' would be, with one game.
         stand_ins(s, image);
+        s.forget_gone(std::time::Instant::now());
         if s.wanted.is_empty() && s.peds.is_empty() {
             return;
         }
@@ -379,7 +429,6 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             .last_frame
             .map_or(0.0, |f| now.duration_since(f).as_secs_f32().min(0.1));
         s.last_frame = Some(now);
-        let age = now.duration_since(s.received).as_secs_f32();
         let due_status = s
             .last_status
             .is_none_or(|l| now.duration_since(l) >= std::time::Duration::from_secs(30));
@@ -408,15 +457,14 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
                 Some(&ped) => {
                     // Played back a little in the past, between real states.
-                    let track = s.tracks.entry(id).or_default();
-                    track.push(
-                        s.received.duration_since(s.clock).as_secs_f32(),
-                        t.pos,
-                        t.heading,
-                    );
-                    let Some(pose) = track.at(now.duration_since(s.clock).as_secs_f32()) else {
+                    let at = now.duration_since(s.clock).as_secs_f64();
+                    let Some(track) = s.tracks.get_mut(&id) else {
                         continue;
                     };
+                    let Some(pose) = track.at(at) else {
+                        continue;
+                    };
+                    let lag = track.lag();
                     let shown = s.placed.get(&id).copied().unwrap_or(t.pos);
                     // A player driving a car we show sits in it: the game
                     // moves the character with the car.
@@ -457,6 +505,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             None => s.seated.remove(&id),
                         };
                         s.placed.remove(&id);
+                        s.ordered.remove(&id);
                     }
                     // In a car (or held in one): the game moves the character.
                     if s.seated.contains_key(&id) {
@@ -464,11 +513,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     }
                     let to = pose.pos;
                     if walk_on() {
-                        let speed = if age > STALE {
-                            0.0
-                        } else {
-                            t.vel[0].hypot(t.vel[1])
-                        };
+                        let speed = pose.speed();
                         let real = crate::player::read_at(
                             &am_memscan::SelfProcess,
                             ped,
@@ -481,25 +526,34 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             // SAFETY: a character we made, on the main thread.
                             unsafe { face(ped, pose.heading) };
                         }
-                        // A little ahead, so it keeps going between orders;
-                        // a gait faster when behind.
-                        // Behind: aim past the state by the gap, so the walk
-                        // itself catches up (the game's physics owns the
-                        // position: writing it does not stick).
-                        let behind = real.map_or([0.0; 2], |r| {
-                            [(to[0] - r.pos[0]) * CATCH_UP, (to[1] - r.pos[1]) * CATCH_UP]
-                        });
+                        // The steps are the game's; where they go is the
+                        // state's: its own walk strays by metres.
+                        else if let Some(r) = real
+                            && let Some(at) = corrected(r.pos, to, speed)
+                        {
+                            teleport(ped, at);
+                        }
+                        // Walking, the game turns it the way it goes.
+                        if speed <= WALKING
+                            && real.is_some_and(|r| turn(r.heading, pose.heading).abs() > 0.02)
+                        {
+                            // SAFETY: as above.
+                            unsafe { face(ped, pose.heading) };
+                        }
+                        // A little ahead, so it keeps going between orders.
+                        let standing = speed <= WALKING;
                         let aim = [
-                            to[0] + t.vel[0] * AHEAD + behind[0],
-                            to[1] + t.vel[1] * AHEAD + behind[1],
+                            to[0] + pose.vel[0] * AHEAD,
+                            to[1] + pose.vel[1] * AHEAD,
                             to[2],
                         ];
-                        let ratio =
-                            (move_ratio(speed) + if gap > 0.8 { 1.0 } else { 0.0 }).min(3.0);
+                        let ratio = if standing { 0.0 } else { move_ratio(speed) };
                         // A new order restarts the walk: only when the point
                         // or the gait changed enough, or the old one ran out.
                         let due = match s.ordered.get(&id) {
-                            None => true,
+                            None => !standing,
+                            // Stopping and setting off at once; standing, once.
+                            Some((_, _, r)) if standing || *r == 0.0 => *r != ratio,
                             Some((at, last, r)) => {
                                 let moved = (aim[0] - last[0]).hypot(aim[1] - last[1]);
                                 now.duration_since(*at) >= ORDER_EVERY
@@ -507,14 +561,18 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                                     || now.duration_since(*at) >= ORDER_STALE
                             }
                         };
-                        if due && (speed > 0.3 || gap > 0.5) {
+                        if due {
                             s.ordered.insert(id, (now, aim, ratio));
+                            // Told to go where it is, it ends its walk: the
+                            // old order would have it walk on the spot.
+                            let (aim, ratio) = if standing { (to, 1.0) } else { (aim, ratio) };
                             // SAFETY: a character we made, on the main thread.
                             unsafe { crate::npc::go_to(image, ped, aim, ratio) };
                         }
                         if due_status {
                             s.notes.push(format!(
-                                "player {id} walked by the game, {gap:.2} m from its state, at {speed:.1} m/s"
+                                "player {id} walked by the game, {gap:.2} m from its state, at {speed:.1} m/s, {:.0} ms behind",
+                                lag * 1000.0
                             ));
                         }
                         continue;
@@ -534,7 +592,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             to[2],
                             (-fx).atan2(fy),
                             t.heading,
-                            walk_speed(&t, age)
+                            pose.speed()
                         ));
                     }
                     // SAFETY: a character we made, on the main thread.
@@ -542,7 +600,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     // The game's own walk at the speed it is moved at
                     // (standing once its states stop coming).
                     let shown = s.speeds.get(&id).copied().unwrap_or(f32::NAN);
-                    let moving = if age > STALE { 0.0 } else { pose.speed };
+                    let moving = pose.speed();
                     let speed = smooth_speed(shown, moving, dt);
                     s.speeds.insert(id, speed);
                     // SAFETY: as above.
@@ -606,8 +664,8 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 teleport(ped, [0.0, 0.0, -500.0]);
                 s.peds.remove(&id);
                 s.placed.remove(&id);
+                s.ordered.remove(&id);
                 s.speeds.remove(&id);
-                s.tracks.remove(&id);
             }
         }
         // Players who left: their character goes far below the map until
@@ -620,6 +678,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             .collect();
         for id in gone {
             s.placed.remove(&id);
+            s.ordered.remove(&id);
             s.speeds.remove(&id);
             s.tracks.remove(&id);
             s.tries.remove(&id);
@@ -655,8 +714,9 @@ fn find_model(s: &mut State, image: usize) -> bool {
 }
 
 /// Other players' characters are walked by the game toward their states
-/// (its own steps, turns and slopes) rather than placed each frame
-/// (`AMERICANM_PED_FOLLOW=place`: placed).
+/// (its own steps, turns and slopes) and put right each frame, rather than
+/// only placed, which slides them along standing
+/// (`AMERICANM_PED_FOLLOW=place`: only placed).
 fn walk_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("AMERICANM_PED_FOLLOW").map_or(true, |v| v != "place")
@@ -671,8 +731,34 @@ const ORDER_EVERY: std::time::Duration = std::time::Duration::from_millis(400);
 const ORDER_STALE: std::time::Duration = std::time::Duration::from_millis(1500);
 const AHEAD: f32 = 1.0;
 const LOST: f32 = 3.0;
-/// How far past the state a character behind it aims, per metre behind.
-const CATCH_UP: f32 = 1.0;
+/// Slower than this (m/s) a character stands.
+const WALKING: f32 = 0.3;
+/// A character this near (m) its state is left alone: standing (else it
+/// would never settle) and moving.
+const NEAR_STANDING: f32 = 0.05;
+const NEAR_MOVING: f32 = 0.005;
+/// The game keeps a walked character's feet on the ground, so its height
+/// is its own unless this far (m) off: in the air, or on another floor.
+const HEIGHT_OFF: f32 = 0.4;
+
+/// Where to put a character that is at `here` and should be at `to`,
+/// moving at `speed`; `None` when it is well where it is.
+fn corrected(here: [f32; 3], to: [f32; 3], speed: f32) -> Option<[f32; 3]> {
+    let near = if speed > WALKING {
+        NEAR_MOVING
+    } else {
+        NEAR_STANDING
+    };
+    let high = (to[2] - here[2]).abs() > HEIGHT_OFF;
+    let off = (to[0] - here[0]).hypot(to[1] - here[1]) > near;
+    (off || high).then_some([to[0], to[1], if high { to[2] } else { here[2] }])
+}
+
+/// The way round from heading `a` to `b` (radians, the short way).
+fn turn(a: f32, b: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (b - a + PI).rem_euclid(TAU) - PI
+}
 
 /// The game's move ratio for a speed (m/s): 1 walks, 2 runs, 3 sprints.
 fn move_ratio(speed: f32) -> f32 {
@@ -734,8 +820,7 @@ fn stand_ins(s: &mut State, image: usize) {
             // SAFETY: on the main thread with the world running (the
             // caller's promise).
             if let Some(t) = unsafe { crate::npc::step(image, model, &r) } {
-                s.wanted.insert(TEST_ID, t);
-                s.received = now;
+                s.hear_own(TEST_ID, t, now);
             }
             if let (Some(&copy), Some(npc)) = (s.peds.get(&TEST_ID), crate::npc::ped()) {
                 crate::npc::compare(copy, npc);
@@ -749,13 +834,14 @@ fn stand_ins(s: &mut State, image: usize) {
                 .into_iter()
                 .enumerate()
             {
-                s.wanted.entry(TEST_ID - i as u32).or_insert(Target {
+                let id = TEST_ID - i as u32;
+                let t = s.wanted.get(&id).copied().unwrap_or(Target {
                     pos: [r.pos[0] + dx, r.pos[1] + dy, r.pos[2]],
                     vel: [0.0; 3],
                     heading: r.heading,
                 });
+                s.hear_own(id, t, now);
             }
-            s.received = now;
         }
         StandIns::Circle => {
             // A 4 m circle 7 m in front of where the player was, at 1.5 m/s.
@@ -767,15 +853,15 @@ fn stand_ins(s: &mut State, image: usize) {
             let (radius, speed) = (4.0f32, 1.5f32);
             let a = now.duration_since(t0).as_secs_f32() * speed / radius;
             let (sa, ca) = a.sin_cos();
-            s.wanted.insert(
+            s.hear_own(
                 TEST_ID,
                 Target {
                     pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
                     vel: [-speed * sa, speed * ca, 0.0],
                     heading: a,
                 },
+                now,
             );
-            s.received = now;
         }
         StandIns::Lead => {
             // 3 m ahead of the player, at its velocity (from its positions
@@ -797,15 +883,15 @@ fn stand_ins(s: &mut State, image: usize) {
                 s.lead = Some((r.pos, now, vel));
             }
             let (sh, ch) = r.heading.sin_cos();
-            s.wanted.insert(
+            s.hear_own(
                 TEST_ID,
                 Target {
                     pos: [r.pos[0] - sh * 3.0, r.pos[1] + ch * 3.0, r.pos[2]],
                     vel,
                     heading: r.heading,
                 },
+                now,
             );
-            s.received = now;
         }
     }
 }
@@ -876,6 +962,61 @@ mod tests {
         let h = (-m.0[4]).atan2(m.0[5]);
         assert!((h - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
         assert_eq!(&m.0[12..15], &[1.0, 2.0, 3.0]);
+    }
+
+    fn at(x: f32) -> Target {
+        Target {
+            pos: [x, 0.0, 0.0],
+            vel: [0.0; 3],
+            heading: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_crowd_in_several_messages_stays_and_the_silent_go() {
+        // One test for the shared state: others here do not touch it.
+        clear();
+        states((1..=24).map(|i| (i, 0, at(i as f32))));
+        states((25..=40).map(|i| (i, 0, at(i as f32))));
+        with(|s| assert_eq!(s.wanted.len(), 40));
+        left(40);
+        let now = std::time::Instant::now();
+        with(|s| {
+            assert!(!s.wanted.contains_key(&40));
+            s.hear_own(TEST_ID, at(0.0), now);
+            // Only player 1 is still heard of; the stand-in stays.
+            let later = now + GONE + std::time::Duration::from_millis(500);
+            s.hear(1, 50, at(1.0), later);
+            s.forget_gone(later);
+            let mut left: Vec<u32> = s.wanted.keys().copied().collect();
+            left.sort();
+            assert_eq!(left, [1, TEST_ID]);
+            assert_eq!(s.tracks.len(), 2);
+        });
+        clear();
+    }
+
+    #[test]
+    fn characters_are_put_right_but_keep_their_feet_on_the_ground() {
+        let here = [10.0, 10.0, 4.9];
+        // Moving: onto the state, at the height the game gave it.
+        assert_eq!(
+            corrected(here, [10.2, 10.0, 4.7], 1.5),
+            Some([10.2, 10.0, 4.9])
+        );
+        // Standing a few centimetres off is well enough.
+        assert_eq!(corrected(here, [10.03, 10.0, 4.9], 0.0), None);
+        assert_eq!(
+            corrected(here, [10.1, 10.0, 4.9], 0.0),
+            Some([10.1, 10.0, 4.9])
+        );
+        // In the air, or a floor up.
+        assert_eq!(
+            corrected(here, [10.0, 10.0, 5.8], 0.0),
+            Some([10.0, 10.0, 5.8])
+        );
+        assert!((turn(3.1, -3.1) - 0.083).abs() < 0.01);
+        assert!((turn(0.5, 0.2) + 0.3).abs() < 1e-5);
     }
 
     #[test]

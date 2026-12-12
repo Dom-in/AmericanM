@@ -22,9 +22,9 @@ use crate::entities::{self, Host, Scope, SharedHub, Viewer};
 use crate::grid::Grid;
 use crate::{Inbound, Out, ServerConfig, Shared, perms};
 
-/// Players listed per state datagram: ~30 bytes each stays well under a
-/// QUIC datagram's ~1200-byte budget.
-const STATES_PER_DATAGRAM: usize = 32;
+/// Players listed per state datagram: at most 43 bytes each, so a full one
+/// fits the ~1160 bytes a QUIC datagram is sure to carry.
+const STATES_PER_DATAGRAM: usize = 24;
 /// Entity states per datagram: ~45 bytes each.
 const ENTITIES_PER_DATAGRAM: usize = 20;
 /// Most other players one player hears about.
@@ -2169,6 +2169,24 @@ mod tests {
     }
 
     use super::{for_log, split_command};
+
+    #[test]
+    fn a_full_state_datagram_always_fits() {
+        // Every number at its longest encoding.
+        let s = am_protocol::PlayerState {
+            seq: u32::MAX,
+            time_ms: u32::MAX,
+            pos: [1.0; 3],
+            vel: [1.0; 3],
+            heading: 1.0,
+        };
+        let d = am_protocol::ServerDatagram::States {
+            tick: u32::MAX,
+            players: vec![(u32::MAX, s); super::STATES_PER_DATAGRAM],
+        };
+        // QUIC starts at 1200-byte packets, less its own headers.
+        assert!(am_protocol::encode(&d).len() <= 1160);
+    }
 
     #[test]
     fn passwords_stay_out_of_the_log() {
