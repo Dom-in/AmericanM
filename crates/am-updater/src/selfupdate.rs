@@ -33,7 +33,11 @@ pub const REPO: &str = "AmericanM";
 /// The public keys (hex) a release manifest may be signed with. A new key
 /// is added here in a release signed with the old one, so installs follow
 /// a key change.
-pub const RELEASE_KEYS: &[&str] = &[];
+pub const RELEASE_KEYS: &[&str] = &[
+    // 2026-12-12: the first key; its secret is the repository secret
+    // AMERICANM_RELEASE_KEY.
+    "70fe4720e36c92fc7c981bf001768bc9b80e0c176cde169525e0393169cae62e",
+];
 
 /// What a signature covers: this, then the manifest's bytes, so a
 /// signature made for anything else never verifies as a manifest's.
@@ -461,6 +465,16 @@ mod tests {
             let mut m = good.clone();
             *m.pointer_mut(path).unwrap() = v;
             assert!(check(m).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_release_keys_are_public_keys() {
+        assert!(!RELEASE_KEYS.is_empty());
+        for k in RELEASE_KEYS {
+            let bytes: [u8; 32] = hex::decode(k).unwrap().try_into().unwrap();
+            assert!(VerifyingKey::from_bytes(&bytes).is_ok(), "{k}");
+            assert_eq!(*k, k.to_ascii_lowercase());
         }
     }
 
