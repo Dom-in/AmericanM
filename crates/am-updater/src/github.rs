@@ -122,6 +122,16 @@ pub(crate) fn open_download(url: &str) -> Result<ureq::http::Response<ureq::Body
         .map_err(|e| Error::Http(e.to_string()))
 }
 
+/// A small file (at most `limit` bytes), such as a release's manifest.
+pub(crate) fn download_small(url: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut resp = open_download(url)?;
+    resp.body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| Error::Http(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

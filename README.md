@@ -44,6 +44,7 @@ americanm config name YourName
 americanm launch --connect 127.0.0.1:30120 --dry-run   # what would run
 americanm launch --connect 127.0.0.1:30120             # start (sandbox data folder)
 americanm launch --language en                    # game language (saved; also `americanm config language en|system --clear`)
+americanm update                                  # a newer signed release? `--install` installs it (docs/releases.md)
 
 americanm-server --dir .\myserver --init          # example server.toml and `hello` resource
 americanm-server --dir .\myserver                 # console: help, status, players, kick, ban, restart <res>, perf, quit
