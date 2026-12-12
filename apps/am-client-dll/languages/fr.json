@@ -81,5 +81,7 @@
   "binds.action.menu_right": "Droite",
   "binds.action.menu_tab_left": "Onglet précédent",
   "binds.action.menu_tab_right": "Onglet suivant",
-  "binds.action.menu_option": "Option"
+  "binds.action.menu_option": "Option",
+  "tabs.off": "Désactivé",
+  "tabs.on": "Activé"
 }

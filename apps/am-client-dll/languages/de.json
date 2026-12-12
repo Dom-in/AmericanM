@@ -81,5 +81,7 @@
   "binds.action.menu_right": "Rechts",
   "binds.action.menu_tab_left": "Vorheriger Tab",
   "binds.action.menu_tab_right": "Nächster Tab",
-  "binds.action.menu_option": "Option"
+  "binds.action.menu_option": "Option",
+  "tabs.off": "Aus",
+  "tabs.on": "An"
 }

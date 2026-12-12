@@ -81,5 +81,7 @@
   "binds.action.menu_right": "Destra",
   "binds.action.menu_tab_left": "Scheda precedente",
   "binds.action.menu_tab_right": "Scheda successiva",
-  "binds.action.menu_option": "Opzione"
+  "binds.action.menu_option": "Opzione",
+  "tabs.off": "No",
+  "tabs.on": "Sì"
 }

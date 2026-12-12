@@ -18,6 +18,7 @@
 pub mod binds_page;
 pub mod native;
 pub mod pages;
+pub mod server_tabs;
 pub mod voice_page;
 pub mod words;
 

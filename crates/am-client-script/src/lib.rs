@@ -21,6 +21,8 @@ use am_protocol::Value;
 pub use am_script_lua::store::SharedStore;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, VmState};
 
+pub mod tabs;
+
 pub const MEMORY_LIMIT: usize = 32 << 20;
 /// Longest a single resume (or the top-level chunk) may run.
 pub const CALL_BUDGET: Duration = Duration::from_millis(100);
@@ -236,6 +238,8 @@ pub enum Output {
     /// `SetAutoRespawnEnabled`: whether a dead player comes back at the
     /// spawn point by itself; off for this resource (false) or back on.
     AutoRespawn(bool),
+    /// A settings tab of this resource (`AddSettingsTab` and the rest).
+    Tab(tabs::TabOp),
 }
 
 /// What a script does with a map icon. Ids are unique on this client.
@@ -292,6 +296,10 @@ struct Shared {
     commands: Mutex<HashMap<String, mlua::RegistryKey>>,
     /// `RegisterNUICallback`: what the resource's page may call, by name.
     nui_callbacks: Mutex<HashMap<String, mlua::RegistryKey>>,
+    /// This resource's settings tabs, by id, with their values now.
+    tabs: Mutex<HashMap<String, tabs::Tab>>,
+    /// The player's saved picks on this server's tabs.
+    saved: Mutex<tabs::SavedTabs>,
 }
 
 impl Shared {
@@ -332,6 +340,8 @@ impl ClientScript {
             commands: Mutex::new(HashMap::new()),
             nui_callbacks: Mutex::new(HashMap::new()),
             blips: Mutex::new(HashMap::new()),
+            tabs: Mutex::new(HashMap::new()),
+            saved: Mutex::new(tabs::SavedTabs::default()),
         });
         {
             let s = shared.clone();
@@ -777,6 +787,7 @@ impl ClientScript {
                 Ok(())
             })?,
         )?;
+        self.install_tabs()?;
         let s = self.shared.clone();
         g.set(
             "RegisterKeyMapping",
@@ -1019,6 +1030,134 @@ impl ClientScript {
             })?,
         )?;
         Ok(())
+    }
+
+    /// The settings tab functions (`tabs`): `AddSettingsTab`,
+    /// `RemoveSettingsTab`, `GetSettingsValue`, `SetSettingsValue`.
+    fn install_tabs(&self) -> Result<()> {
+        let lua = &self.lua;
+        let g = lua.globals();
+        let s = self.shared.clone();
+        g.set(
+            "AddSettingsTab",
+            lua.create_function(move |_, (id, label, sections): (String, String, Table)| {
+                let mut tab = tabs::tab_from_lua(&id, &label, &sections)?;
+                let mut all = s.tabs.lock().unwrap();
+                if !all.contains_key(&id) && all.len() >= tabs::TABS_MAX {
+                    return Err(mlua::Error::runtime(format!(
+                        "a resource has at most {} settings tabs",
+                        tabs::TABS_MAX
+                    )));
+                }
+                // What the player picked before, on this server.
+                {
+                    let saved = s.saved.lock().unwrap().clone();
+                    let saved = saved.lock().unwrap();
+                    let rows: Vec<String> = tab
+                        .sections
+                        .iter()
+                        .flat_map(|sec| &sec.rows)
+                        .map(|r| r.id.clone())
+                        .collect();
+                    for row in rows {
+                        if let Some(v) = saved.get(&s.resource, &id, &row) {
+                            tab.set(&row, v);
+                        }
+                    }
+                }
+                all.insert(id, tab.clone());
+                drop(all);
+                s.push(Output::Tab(tabs::TabOp::Set(tab)));
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "RemoveSettingsTab",
+            lua.create_function(move |_, id: String| {
+                if s.tabs.lock().unwrap().remove(&id).is_some() {
+                    s.push(Output::Tab(tabs::TabOp::Remove { tab: id }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "GetSettingsValue",
+            lua.create_function(move |_, (tab, row): (String, String)| {
+                Ok(s.tabs
+                    .lock()
+                    .unwrap()
+                    .get(&tab)
+                    .and_then(|t| t.row(&row))
+                    .map_or(mlua::Value::Nil, |r| tabs::value_to_lua(&r.kind, r.value)))
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetSettingsValue",
+            lua.create_function(move |_, (tab, row, v): (String, String, mlua::Value)| {
+                let mut all = s.tabs.lock().unwrap();
+                let t = all
+                    .get_mut(&tab)
+                    .ok_or_else(|| mlua::Error::runtime(format!("no settings tab {tab:?}")))?;
+                let kind = t
+                    .row(&row)
+                    .ok_or_else(|| mlua::Error::runtime(format!("no row {row:?} in {tab:?}")))?
+                    .kind
+                    .clone();
+                let value = tabs::value_from_lua(&kind, &v)?;
+                if t.set(&row, value) {
+                    drop(all);
+                    s.push(Output::Tab(tabs::TabOp::Value { tab, row, value }));
+                }
+                Ok(())
+            })?,
+        )?;
+        Ok(())
+    }
+
+    /// Where the player's picks on settings tabs are kept (one store for
+    /// the server's session); set before the scripts run.
+    pub fn set_saved_tabs(&self, saved: tabs::SavedTabs) {
+        *self.shared.saved.lock().unwrap() = saved;
+    }
+
+    /// The player changed a row of one of this resource's tabs (`value`;
+    /// `None`: picked a button): the value is kept and saved, and the
+    /// resource hears `americanm:settingChanged(tab, row, value)`.
+    pub fn settings_changed(&mut self, tab: &str, row: &str, value: Option<u32>) -> Vec<Output> {
+        let kind = {
+            let mut all = self.shared.tabs.lock().unwrap();
+            let Some(t) = all.get_mut(tab) else {
+                return Vec::new();
+            };
+            let Some(kind) = t.row(row).map(|r| r.kind.clone()) else {
+                return Vec::new();
+            };
+            match (value, &kind) {
+                (None, tabs::RowKind::Button) => {}
+                (Some(v), k) if !matches!(k, tabs::RowKind::Button) => {
+                    if !t.set(row, v) {
+                        // Out of range, or what it already was.
+                        return Vec::new();
+                    }
+                    let saved = self.shared.saved.lock().unwrap().clone();
+                    saved
+                        .lock()
+                        .unwrap()
+                        .set(&self.shared.resource, tab, row, v);
+                }
+                _ => return Vec::new(),
+            }
+            kind
+        };
+        let args = [
+            Value::Str(tab.to_owned()),
+            Value::Str(row.to_owned()),
+            tabs::value_to_arg(&kind, value),
+        ];
+        self.local_event(tabs::CHANGED_EVENT, &args)
     }
 
     fn arm(&self) {
@@ -2493,6 +2632,169 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    const HUD_TAB: &str = r#"
+        AddSettingsTab("main", "HUD", {
+            { title = "Display", rows = {
+                { id = "speed", type = "switch", label = "Speedometer", value = true },
+                { id = "units", type = "list", label = "Units", options = { "km/h", "mph" }, value = "mph" },
+                { id = "size", type = "slider", label = "Size", min = 1, max = 10, value = 5 },
+                { id = "reset", type = "button", label = "Reset" },
+            } },
+        })
+        AddEventHandler("americanm:settingChanged", function(tab, row, value)
+            print("changed", tab, row, value)
+        end)
+    "#;
+
+    fn tab_of(out: &[Output]) -> &tabs::Tab {
+        out.iter()
+            .find_map(|o| match o {
+                Output::Tab(tabs::TabOp::Set(t)) => Some(t),
+                _ => None,
+            })
+            .expect("a tab")
+    }
+
+    #[test]
+    fn a_resource_adds_a_settings_tab_and_reads_its_values() {
+        let mut s = ClientScript::new("hud").unwrap();
+        let out = s.exec("a.lua", HUD_TAB).unwrap();
+        let t = tab_of(&out);
+        assert_eq!((t.id.as_str(), t.label.as_str()), ("main", "HUD"));
+        let v = |id: &str| t.row(id).unwrap().value;
+        assert_eq!(
+            (v("speed"), v("units"), v("size"), v("reset")),
+            (1, 1, 5, 0)
+        );
+        assert_eq!(
+            t.row("units").unwrap().kind,
+            tabs::RowKind::List(vec!["km/h".into(), "mph".into()])
+        );
+        let out = s
+            .exec(
+                "b.lua",
+                r#"print(GetSettingsValue("main", "speed"), GetSettingsValue("main", "units"),
+                         GetSettingsValue("main", "size"), GetSettingsValue("main", "reset"),
+                         GetSettingsValue("main", "nope"))"#,
+            )
+            .unwrap();
+        assert_eq!(out, vec![Output::Log("[hud] true\t2\t5\tnil\tnil".into())]);
+    }
+
+    #[test]
+    fn the_players_change_is_heard_and_saved() {
+        let mut s = ClientScript::new("hud").unwrap();
+        let saved = tabs::SavedTabs::default();
+        s.set_saved_tabs(saved.clone());
+        s.exec("a.lua", HUD_TAB).unwrap();
+        let out = s.settings_changed("main", "size", Some(8));
+        assert_eq!(
+            out,
+            vec![Output::Log("[hud] changed\tmain\tsize\t8".into())]
+        );
+        let out = s.settings_changed("main", "speed", Some(0));
+        assert_eq!(
+            out,
+            vec![Output::Log("[hud] changed\tmain\tspeed\tfalse".into())]
+        );
+        let out = s.settings_changed("main", "reset", None);
+        assert_eq!(
+            out,
+            vec![Output::Log("[hud] changed\tmain\treset\ttrue".into())]
+        );
+        // Out of range, unknown, or no change: nothing.
+        assert!(s.settings_changed("main", "size", Some(11)).is_empty());
+        assert!(s.settings_changed("main", "size", Some(8)).is_empty());
+        assert!(s.settings_changed("other", "size", Some(2)).is_empty());
+        assert!(s.settings_changed("main", "reset", Some(1)).is_empty());
+        {
+            let mut g = saved.lock().unwrap();
+            assert_eq!(g.get("hud", "main", "size"), Some(8));
+            assert_eq!(g.get("hud", "main", "speed"), Some(0));
+            assert_eq!(g.get("hud", "main", "reset"), None);
+            assert!(g.take_dirty());
+        }
+        // The next time (a restart, or the next visit) it starts as picked.
+        let mut again = ClientScript::new("hud").unwrap();
+        again.set_saved_tabs(saved.clone());
+        let out = again.exec("a.lua", HUD_TAB).unwrap();
+        let t = tab_of(&out);
+        assert_eq!(t.row("size").unwrap().value, 8);
+        assert_eq!(t.row("speed").unwrap().value, 0);
+        // Another resource's tab of the same id is its own.
+        let mut other = ClientScript::new("other").unwrap();
+        other.set_saved_tabs(saved);
+        let out = other.exec("a.lua", HUD_TAB).unwrap();
+        assert_eq!(tab_of(&out).row("size").unwrap().value, 5);
+    }
+
+    #[test]
+    fn a_script_sets_and_removes_its_tab() {
+        let mut s = ClientScript::new("hud").unwrap();
+        s.exec("a.lua", HUD_TAB).unwrap();
+        let out = s
+            .exec(
+                "b.lua",
+                r#"SetSettingsValue("main", "units", 1)
+                   SetSettingsValue("main", "units", "km/h")
+                   SetSettingsValue("main", "speed", false)
+                   print(GetSettingsValue("main", "units"))
+                   RemoveSettingsTab("main")
+                   RemoveSettingsTab("main")
+                   print(GetSettingsValue("main", "units"))"#,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Output::Tab(tabs::TabOp::Value {
+                    tab: "main".into(),
+                    row: "units".into(),
+                    value: 0
+                }),
+                Output::Tab(tabs::TabOp::Value {
+                    tab: "main".into(),
+                    row: "speed".into(),
+                    value: 0
+                }),
+                Output::Log("[hud] 1".into()),
+                Output::Tab(tabs::TabOp::Remove { tab: "main".into() }),
+                Output::Log("[hud] nil".into()),
+            ]
+        );
+        // A script's own change is not heard as the player's.
+        assert!(s.settings_changed("main", "units", Some(1)).is_empty());
+    }
+
+    #[test]
+    fn bad_tabs_are_refused() {
+        let mut s = ClientScript::new("hud").unwrap();
+        for bad in [
+            r#"AddSettingsTab("has space", "T", { { rows = { { id = "a", type = "button" } } } })"#,
+            r#"AddSettingsTab("t", "", { { rows = { { id = "a", type = "button" } } } })"#,
+            r#"AddSettingsTab("t", "T", {})"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "dial" } } } })"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "button" }, { id = "a", type = "button" } } } })"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "list", options = {} } } } })"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "slider", min = 5, max = 5 } } } })"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "slider", max = 5000 } } } })"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "slider", max = 5, value = 6 } } } })"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "switch", value = 1 } } } })"#,
+            r#"AddSettingsTab("t", "T", { { rows = { { id = "a", type = "list", options = { "x" }, value = "y" } } } })"#,
+            r#"SetSettingsValue("none", "a", true)"#,
+        ] {
+            assert!(s.exec("bad.lua", bad).is_err(), "{bad}");
+        }
+        let five = r#"for i = 1, 5 do
+            AddSettingsTab("t" .. i, "T", { { rows = { { id = "a", type = "button" } } } })
+        end"#;
+        assert!(s.exec("many.lua", five).is_err(), "at most four tabs");
+        // Adding one again replaces it, and does not count twice.
+        let again =
+            r#"AddSettingsTab("t1", "T", { { rows = { { id = "a", type = "button" } } } })"#;
+        assert!(s.exec("again.lua", again).is_ok());
     }
 
     #[test]

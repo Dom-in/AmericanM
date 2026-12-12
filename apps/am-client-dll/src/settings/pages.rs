@@ -20,13 +20,11 @@ pub enum Kind {
     /// One of named options (at most 16); the value is the index.
     List(Vec<String>),
     /// Only its label: the player picks it (Enter, A).
-    #[allow(dead_code)] // for the tabs servers add (next)
     Button,
     /// A text on the right (such as a key's name), which the owner changes
     /// with `show_text`; the player picks the row (Enter, A).
     Text(String),
     /// Off or on (0 or 1), each with a word.
-    #[allow(dead_code)] // for the tabs servers add (next)
     Switch { off: String, on: String },
 }
 
@@ -110,9 +108,36 @@ pub fn set_page(page: Page) {
 }
 
 /// Takes the page `id` away.
-#[allow(dead_code)] // for the tabs servers add (next)
 pub fn remove_page(id: &str) {
     with(|s| s.pages.retain(|p| p.id != id));
+}
+
+/// Takes away every page `gone` picks; their ids.
+pub fn remove_pages(gone: impl Fn(&str) -> bool) -> Vec<String> {
+    with(|s| {
+        let ids: Vec<String> = s
+            .pages
+            .iter()
+            .filter(|p| gone(&p.id))
+            .map(|p| p.id.clone())
+            .collect();
+        s.pages.retain(|p| !gone(&p.id));
+        ids
+    })
+}
+
+/// The kind of a row of a page shown now.
+pub fn kind(page: &str, row: &str) -> Option<Kind> {
+    with(|s| {
+        s.pages
+            .iter()
+            .find(|p| p.id == page)?
+            .sections
+            .iter()
+            .flat_map(|sec| &sec.rows)
+            .find(|r| r.id == row)
+            .map(|r| r.kind.clone())
+    })
 }
 
 /// Sets a row's value (the owner's own change: not one of [`changes`]).
@@ -134,11 +159,16 @@ pub fn value(page: &str, row: &str) -> Option<u32> {
     })
 }
 
-/// The values the player changed since the last call: (page, row, value).
-pub fn changes() -> Vec<(String, String, u32)> {
+/// The values the player changed on the pages `mine` picks since the
+/// last call: (page, row, value). Each owner asks for its own pages, so
+/// one owner never takes another's changes.
+pub fn changes(mine: impl Fn(&str) -> bool) -> Vec<(String, String, u32)> {
     with(|s| {
         let mut out = Vec::new();
         for ((p, r), c) in s.cells.iter_mut() {
+            if !mine(p) {
+                continue;
+            }
             let v = c.value.load(Ordering::Relaxed);
             if v != c.seen {
                 c.seen = v;
@@ -203,12 +233,14 @@ mod tests {
         assert_eq!(value("t1", "b"), Some(1));
         // The screen writes the cell.
         cell("t1", "a").unwrap().store(7, Ordering::Relaxed);
-        let c: Vec<_> = changes().into_iter().filter(|c| c.0 == "t1").collect();
+        // Another owner does not take this page's changes.
+        assert!(changes(|p| p == "t0").is_empty());
+        let c = changes(|p| p == "t1");
         assert_eq!(c, vec![("t1".to_string(), "a".to_string(), 7)]);
-        assert!(changes().iter().all(|c| c.0 != "t1"));
+        assert!(changes(|p| p == "t1").is_empty());
         // The owner's own value is not a change.
         set_value("t1", "a", 2);
-        assert!(changes().iter().all(|c| c.0 != "t1"));
+        assert!(changes(|p| p == "t1").is_empty());
         // Shown again: the value stays.
         set_page(page("t1", &[("a", slider, 5)]));
         assert_eq!(value("t1", "a"), Some(2));

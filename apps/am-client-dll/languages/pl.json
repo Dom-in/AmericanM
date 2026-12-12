@@ -81,5 +81,7 @@
   "binds.action.menu_right": "W prawo",
   "binds.action.menu_tab_left": "Poprzednia karta",
   "binds.action.menu_tab_right": "Następna karta",
-  "binds.action.menu_option": "Opcja"
+  "binds.action.menu_option": "Opcja",
+  "tabs.off": "Wył.",
+  "tabs.on": "Wł."
 }
