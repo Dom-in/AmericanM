@@ -114,6 +114,8 @@ pub enum LayerChoice {
     Auto,
     Amd,
     Nvidia,
+    /// skuza's VODKA, a faster fork of larp for NVIDIA RTX cards.
+    Vodka,
 }
 
 /// Which upstream releases may be installed without the user asking for a

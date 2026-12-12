@@ -25,15 +25,17 @@ use serde::Serialize;
 pub enum LayerId {
     Amd,
     Nvidia,
+    Vodka,
 }
 
 impl LayerId {
-    pub const ALL: [LayerId; 2] = [LayerId::Amd, LayerId::Nvidia];
+    pub const ALL: [LayerId; 3] = [LayerId::Amd, LayerId::Nvidia, LayerId::Vodka];
 
     pub fn key(self) -> &'static str {
         match self {
             LayerId::Amd => "amd",
             LayerId::Nvidia => "nvidia",
+            LayerId::Vodka => "vodka",
         }
     }
 
@@ -41,6 +43,7 @@ impl LayerId {
         match s.to_ascii_lowercase().as_str() {
             "amd" | "larp-amd" => Some(Self::Amd),
             "nvidia" | "larp" | "nv" => Some(Self::Nvidia),
+            "vodka" => Some(Self::Vodka),
             _ => None,
         }
     }
@@ -49,6 +52,7 @@ impl LayerId {
         match self {
             LayerId::Amd => &AMD,
             LayerId::Nvidia => &NVIDIA,
+            LayerId::Vodka => &VODKA,
         }
     }
 }
@@ -61,6 +65,12 @@ pub struct LayerSpec {
     pub branch: &'static str,
     /// Which asset of a release is the full Windows package.
     pub asset: fn(&str) -> bool,
+    /// The layer's program, from the package's root folder.
+    pub exe: &'static str,
+    /// Runtimes the package does not carry, fetched at install by its own
+    /// `scripts\get-runtimes.ps1 -Components ...` (pinned and checked by
+    /// SHA-256 there); empty: none.
+    pub runtimes: &'static str,
 }
 
 /// Both layers come from LarpCity's larp: one release holds a Windows
@@ -72,6 +82,8 @@ pub static AMD: LayerSpec = LayerSpec {
     repo: "larp",
     branch: "main",
     asset: |n| n.ends_with("-windows-amd-FULL.zip"),
+    exe: "bin/larp.exe",
+    runtimes: "",
 };
 
 pub static NVIDIA: LayerSpec = LayerSpec {
@@ -81,6 +93,23 @@ pub static NVIDIA: LayerSpec = LayerSpec {
     repo: "larp",
     branch: "main",
     asset: |n| n.ends_with("-windows-FULL.zip"),
+    exe: "bin/larp.exe",
+    runtimes: "",
+};
+
+/// skuza's VODKA: a fork of larp for NVIDIA RTX cards, faster and with
+/// its own keyboard and mouse controls. Same command line, data folders
+/// and `mods` folder; `vodka.exe` sits at the package's root, and the
+/// D3D12 Agility SDK comes beside it at install.
+pub static VODKA: LayerSpec = LayerSpec {
+    id: LayerId::Vodka,
+    name: "VODKA",
+    owner: "skuza-oss",
+    repo: "vodka",
+    branch: "main",
+    asset: |n| n == "vodka-win64.zip",
+    exe: "vodka.exe",
+    runtimes: "D3D12",
 };
 
 impl LayerSpec {
@@ -191,9 +220,11 @@ pub fn resolve(choice: LayerChoice, rec: Option<&Recommendation>) -> Option<Laye
     match choice {
         LayerChoice::Amd => Some(LayerId::Amd),
         LayerChoice::Nvidia => Some(LayerId::Nvidia),
+        LayerChoice::Vodka => Some(LayerId::Vodka),
+        // On NVIDIA, VODKA: the faster of the two made for those cards.
         LayerChoice::Auto => rec.and_then(|r| r.layer).map(|l| match l {
             SuggestedLayer::Amd => LayerId::Amd,
-            SuggestedLayer::Nvidia => LayerId::Nvidia,
+            SuggestedLayer::Nvidia => LayerId::Vodka,
         }),
     }
 }
@@ -203,7 +234,10 @@ pub fn resolve(choice: LayerChoice, rec: Option<&Recommendation>) -> Option<Laye
 pub fn compatibility_notes(layer: LayerId, adapter: &AdapterInfo) -> Vec<String> {
     let mut out = Vec::new();
     match (layer, adapter.vendor()) {
-        (LayerId::Amd, Vendor::Amd) | (LayerId::Nvidia, Vendor::Nvidia) => {}
+        (LayerId::Amd, Vendor::Amd) | (LayerId::Nvidia | LayerId::Vodka, Vendor::Nvidia) => {}
+        (LayerId::Vodka, Vendor::Amd | Vendor::Intel) => out.push(
+            "VODKA is made and tested for NVIDIA RTX cards only; on this card use larp's AMD build.".into(),
+        ),
         (LayerId::Amd, Vendor::Nvidia | Vendor::Intel) => out.push(
             "larp's AMD build is made for Radeon cards; on this card use its NVIDIA build.".into(),
         ),
@@ -253,7 +287,8 @@ impl Installation {
     /// variant also reads; AmericanM's client there stays inert unless the
     /// launcher started the game.
     pub fn mods_dir(&self) -> PathBuf {
-        if self.version.is_some() {
+        // VODKA reads only the folder beside it (and `LARP_MODS_DIR`).
+        if self.version.is_some() || self.layer == LayerId::Vodka {
             return self.root.join("mods");
         }
         std::env::var_os("LOCALAPPDATA")
@@ -299,7 +334,7 @@ impl Manager {
     pub fn installed(&self, layer: LayerId) -> Result<Option<Installation>> {
         Ok(self.store(layer).current()?.map(|(v, root)| Installation {
             layer,
-            larp_exe: root.join("bin").join("larp.exe"),
+            larp_exe: root.join(layer.spec().exe),
             root,
             version: Some(v),
         }))
@@ -313,11 +348,13 @@ impl Manager {
                 larp_exe.display()
             )));
         }
-        let root = larp_exe
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(Path::new("."))
-            .to_owned();
+        // The package root: the program's folder, or above `bin`.
+        let up = layer.spec().exe.matches('/').count();
+        let mut root = larp_exe.parent().unwrap_or(Path::new("."));
+        for _ in 0..up {
+            root = root.parent().unwrap_or(root);
+        }
+        let root = root.to_owned();
         Ok(Installation {
             layer,
             root,
@@ -398,9 +435,12 @@ impl Manager {
                 published_at: release.published_at.as_deref(),
                 sha256: Some(&sha),
             },
-            |dir| store::find_containing(dir, "bin/larp.exe", 3),
+            |dir| store::find_containing(dir, layer.spec().exe, 3),
         )?;
         st.activate(&release.tag_name)?;
+        if let Some(inst) = self.installed(layer)? {
+            fetch_runtimes(layer.spec(), &inst.root)?;
+        }
         // The archive is kept only until the install is known good.
         let _ = std::fs::remove_file(&zip);
         let _ = st.prune(2);
@@ -415,6 +455,46 @@ impl Manager {
     pub fn paths(&self) -> &Paths {
         &self.paths
     }
+}
+
+/// Fetches the runtimes `spec` needs beside its program (see
+/// [`LayerSpec::runtimes`]) with the package's own script, which checks
+/// every file's SHA-256; nothing when they are there already.
+pub fn fetch_runtimes(spec: &LayerSpec, root: &Path) -> Result<()> {
+    if spec.runtimes.is_empty() || root.join("D3D12").join("D3D12Core.dll").is_file() {
+        return Ok(());
+    }
+    let script = root.join("scripts").join("get-runtimes.ps1");
+    // Windows PowerShell leaves the script's own folder out of its
+    // defaults: the destination is given.
+    let status = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script)
+        .args(["-Components", spec.runtimes, "-Destination"])
+        .arg(root)
+        .current_dir(root)
+        .status()
+        .map_err(|source| Error::Spawn {
+            path: script.clone(),
+            source,
+        })?;
+    if !status.success() || !root.join("D3D12").join("D3D12Core.dll").is_file() {
+        return Err(Error::NotInstalled(format!(
+            "{} could not fetch its runtimes ({}); run {} -Components {} -Destination {}",
+            spec.name,
+            status,
+            script.display(),
+            spec.runtimes,
+            root.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Single player with the user's own data, or an AmericanM session.
@@ -639,6 +719,32 @@ mod tests {
             Some(LayerId::Nvidia)
         );
         assert_eq!(resolve(LayerChoice::Auto, None), None);
+        assert_eq!(
+            resolve(LayerChoice::Vodka, Some(&rec)),
+            Some(LayerId::Vodka)
+        );
+    }
+
+    #[test]
+    fn auto_on_nvidia_is_vodka() {
+        let rec = Recommendation {
+            adapter: 0,
+            layer: Some(SuggestedLayer::Nvidia),
+            console: Console::SeriesX,
+            supported: true,
+            notes: vec![],
+        };
+        assert_eq!(resolve(LayerChoice::Auto, Some(&rec)), Some(LayerId::Vodka));
+        assert_eq!(
+            resolve(LayerChoice::Nvidia, Some(&rec)),
+            Some(LayerId::Nvidia)
+        );
+        assert_eq!(LayerId::parse("vodka"), Some(LayerId::Vodka));
+        let v = rel("v0.6.3", "2026-12-10", false, "vodka-win64.zip");
+        assert_eq!(VODKA.pick_asset(&v).unwrap().name, "vodka-win64.zip");
+        assert!(NVIDIA.pick_asset(&v).is_none());
+        assert_eq!(VODKA.exe, "vodka.exe");
+        assert_eq!(VODKA.runtimes, "D3D12");
     }
 
     #[test]

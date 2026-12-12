@@ -1,9 +1,21 @@
 # AmericanM
 
 A multiplayer and modding platform for the Xbox Series build of the game,
-running on Windows through LarpCity's **larp** translation layer
-([larpcity/larp](https://github.com/larpcity/larp)), its AMD build on Radeon
-cards and its NVIDIA build on GeForce cards. Written in Rust. GPL-3.0-or-later.
+running on Windows through a translation layer: **VODKA**
+([skuza-oss/vodka](https://github.com/skuza-oss/vodka)), a faster fork of larp,
+on NVIDIA RTX cards, and LarpCity's **larp**
+([larpcity/larp](https://github.com/larpcity/larp)) AMD build on Radeon cards
+(its NVIDIA build is still offered). Written in Rust. GPL-3.0-or-later.
+
+About VODKA:
+
+- `americanm layer install --layer vodka` also fetches the D3D12 Agility
+  runtime it needs, with VODKA's own `scripts\get-runtimes.ps1`.
+- The first start builds the shader cache, which can take a long time. When
+  Windows is short of commit memory (a small pagefile), VODKA slows its
+  compiling right down ("low Windows memory headroom" in its log). Make the
+  pagefile bigger, or start with `LARP_LAZY_PIPELINES=1`, which builds only
+  the pipelines in use.
 
 AmericanM contains no game files, code or assets and never decrypts or downloads
 them. Sessions run the game as a **sandbox** (map and players); gameplay comes
@@ -36,7 +48,7 @@ and `americanm_client.dll`. Under some cargo versions the DLL is in
 ```powershell
 americanm detect                                  # game, GPU, suggested layer
 americanm config game-dir D:\Games\XboxGame
-americanm config layer auto                       # or amd / nvidia
+americanm config layer auto                       # VODKA on NVIDIA, larp on AMD; or amd / nvidia / vodka
 americanm layer status                            # installed, newest, validated, upstream heads
 americanm layer install --tag v1.3.0              # verified download; keeps the old version
 americanm config custom-larp D:\larp\target\release\larp.exe   # or use your own build

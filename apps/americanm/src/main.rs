@@ -174,7 +174,7 @@ enum ConfigCmd {
     GameDir {
         dir: PathBuf,
     },
-    /// auto (follow the GPU), amd or nvidia.
+    /// auto (follow the GPU: VODKA on NVIDIA, larp on AMD), amd, nvidia (larp) or vodka.
     Layer {
         choice: String,
     },
@@ -285,7 +285,8 @@ impl Ctx {
         rec: Option<&am_gpu::Recommendation>,
     ) -> Result<LayerId> {
         if let Some(s) = explicit {
-            return LayerId::parse(s).with_context(|| format!("unknown layer {s}: amd or nvidia"));
+            return LayerId::parse(s)
+                .with_context(|| format!("unknown layer {s}: amd, nvidia or vodka"));
         }
         am_translation::resolve(self.cfg.layer, rec)
             .context("no layer selected and none recommended for this GPU: `americanm config layer amd|nvidia`")
@@ -550,7 +551,8 @@ fn config(ctx: &mut Ctx, what: ConfigCmd) -> Result<()> {
                 s => match LayerId::parse(s) {
                     Some(LayerId::Amd) => LayerChoice::Amd,
                     Some(LayerId::Nvidia) => LayerChoice::Nvidia,
-                    None => bail!("auto, amd or nvidia"),
+                    Some(LayerId::Vodka) => LayerChoice::Vodka,
+                    None => bail!("auto, amd, nvidia or vodka"),
                 },
             }
         }
