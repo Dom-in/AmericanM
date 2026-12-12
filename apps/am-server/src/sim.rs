@@ -37,6 +37,11 @@ const WORLD_RESEND: Duration = Duration::from_secs(30);
 /// How long after a server teleport a player's states may jump (the
 /// message on its way, the game moving them).
 const TELEPORT_GRACE: Duration = Duration::from_secs(3);
+/// The parts of a tick, in order, as `perf` and the slow-tick warning name
+/// them.
+const PHASES: [&str; 5] = ["joins", "scripts", "world", "entities", "players"];
+/// Least time between two slow-tick warnings.
+const SLOW_TICK_LOG: Duration = Duration::from_secs(10);
 /// Farthest a voice carries unless `voice_maxRange` says otherwise, in
 /// metres.
 const DEFAULT_VOICE_MAX_RANGE: f32 = 100.0;
@@ -116,6 +121,8 @@ struct Stats {
     ticks: u64,
     tick_total: Duration,
     tick_max: Duration,
+    /// The longest each phase took in one tick.
+    phase_max: [Duration; PHASES.len()],
     inbound: u64,
     since: Option<Instant>,
     /// The server's UDP byte totals (sent, received) at `since`.
@@ -145,6 +152,12 @@ pub struct Sim {
     weather: String,
     world_sent: Instant,
     stats: Stats,
+    /// How long each phase took in the last tick.
+    phases: [Duration; PHASES.len()],
+    /// When a slow tick was last logged, and the slow ticks since then that
+    /// were not.
+    slow_logged: Option<Instant>,
+    slow_unlogged: u32,
     /// How long each resource's scripts ran since the server started (an
     /// export call counts for its caller).
     script_time: BTreeMap<String, Duration>,
@@ -394,6 +407,9 @@ impl Sim {
                 since: Some(Instant::now()),
                 ..Default::default()
             },
+            phases: Default::default(),
+            slow_logged: None,
+            slow_unlogged: 0,
             script_time: BTreeMap::new(),
             script_shown: BTreeMap::new(),
             script_since: Instant::now(),
@@ -447,6 +463,9 @@ impl Sim {
             self.totals.ticks += 1;
             self.totals.tick_time += spent;
             self.totals.tick_max = self.totals.tick_max.max(spent);
+            if spent > period {
+                self.slow_tick(spent, period);
+            }
             if self.metrics.is_some()
                 && self
                     .totals
@@ -954,19 +973,63 @@ impl Sim {
         }
     }
 
+    /// One tick; how long each part took goes to `phases`.
     fn step(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        let mut lap = Instant::now();
+        let mut done = |slot: &mut Duration| {
+            let now = Instant::now();
+            *slot = now - lap;
+            lap = now;
+        };
+        let mut phases = [Duration::ZERO; PHASES.len()];
         // Held joins whose player left or whose time ran out.
         let held: Vec<PlayerId> = self.connecting.keys().copied().collect();
         for id in held {
             self.settle(id);
         }
+        done(&mut phases[0]);
         self.run_threads();
+        done(&mut phases[1]);
         if self.world_sent.elapsed() >= WORLD_RESEND {
             self.send_world();
         }
+        done(&mut phases[2]);
         self.entity_events();
         self.sync_entities();
+        done(&mut phases[3]);
+        self.sync_players();
+        done(&mut phases[4]);
+        for (max, p) in self.stats.phase_max.iter_mut().zip(phases) {
+            *max = (*max).max(p);
+        }
+        self.phases = phases;
+    }
+
+    /// A slow tick, logged with its phases at most every [`SLOW_TICK_LOG`].
+    fn slow_tick(&mut self, spent: Duration, budget: Duration) {
+        if self
+            .slow_logged
+            .is_some_and(|t| t.elapsed() < SLOW_TICK_LOG)
+        {
+            self.slow_unlogged += 1;
+            return;
+        }
+        let more = match std::mem::take(&mut self.slow_unlogged) {
+            0 => String::new(),
+            n => format!(" ({n} more slow ticks not logged since the last)"),
+        };
+        warn!(
+            "tick took {:.1} ms of {:.1}: {}{more}",
+            spent.as_secs_f64() * 1e3,
+            budget.as_secs_f64() * 1e3,
+            phase_list(&self.phases)
+        );
+        self.slow_logged = Some(Instant::now());
+    }
+
+    /// Other players' states to each player, and scope changes.
+    fn sync_players(&mut self) {
         if self.players.len() < 2 {
             return;
         }
@@ -2058,6 +2121,10 @@ impl Sim {
                     lua_mb as f64 / (1 << 20) as f64,
                     js_mb as f64 / (1 << 20) as f64
                 );
+                info!(
+                    "slowest phase times in one tick: {}",
+                    phase_list(&s.phase_max)
+                );
                 self.stats = Stats {
                     since: Some(Instant::now()),
                     net,
@@ -2079,8 +2146,28 @@ impl Sim {
     }
 }
 
+/// The phases, slowest first: `scripts 31.2 ms, players 0.4 ms, ...`.
+fn phase_list(phases: &[Duration; PHASES.len()]) -> String {
+    let mut list: Vec<_> = PHASES.iter().zip(phases).collect();
+    list.sort_by(|a, b| b.1.cmp(a.1));
+    list.iter()
+        .map(|(name, d)| format!("{name} {:.1} ms", d.as_secs_f64() * 1e3))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phases_slowest_first() {
+        let ms = super::Duration::from_millis;
+        let list = super::phase_list(&[ms(1), ms(30), ms(0), ms(2), ms(5)]);
+        assert_eq!(
+            list,
+            "scripts 30.0 ms, players 5.0 ms, entities 2.0 ms, joins 1.0 ms, world 0.0 ms"
+        );
+    }
+
     use super::{for_log, split_command};
 
     #[test]
