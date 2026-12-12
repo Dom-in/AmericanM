@@ -32,6 +32,30 @@ const FRESH_KEEP: usize = 4;
 const ENTITIES_PER_DATAGRAM: usize = 20;
 /// Most other players one player hears about.
 const MAX_VISIBLE: usize = 128;
+/// How often a player hears of another, by distance: every tick (20 Hz)
+/// within the first distance (m), every second tick within the next, else
+/// every fourth (5 Hz). Clients play others back a little in the past and
+/// learn how far from how late states come, so far players only move a
+/// little less finely.
+const RATE_NEAR: f32 = 100.0;
+const RATE_MID: f32 = 200.0;
+
+/// Every how many ticks a player `d2` (squared metres) away is sent.
+fn send_every(d2: f32) -> u32 {
+    if d2 <= RATE_NEAR * RATE_NEAR {
+        1
+    } else if d2 <= RATE_MID * RATE_MID {
+        2
+    } else {
+        4
+    }
+}
+
+/// Whether `other` is due for a viewer this tick: players on a slower rate
+/// are spread over the ticks by id, so no one tick sends them all.
+fn due(tick: u32, other: PlayerId, every: u32) -> bool {
+    tick.wrapping_add(other).is_multiple_of(every)
+}
 /// Events one call may set off through TriggerEvent before the chain is cut.
 const EVENT_CHAIN: usize = 256;
 /// How often every player gets the shared clock again, so the game's own
@@ -1238,13 +1262,25 @@ impl Sim {
             if now != p.seen {
                 scope_changes.push((*id, now));
             }
-            // Every state that came since the last tick, oldest first, so
-            // none is lost when two come within one tick; else the newest
-            // again (clients take a player as gone without states).
+            // Near players: every state that came since the last tick,
+            // oldest first, so none is lost when two come within one tick;
+            // else the newest again (clients take a player as gone without
+            // states). Farther ones: the newest when due, and at once when
+            // they come into scope.
             let mut entries = Vec::with_capacity(near.len());
             for o in &near {
                 let other = &self.players[o];
-                if other.fresh.is_empty() {
+                let every = match (p.state, other.state) {
+                    (Some((me, _)), Some((them, _))) => {
+                        send_every((0..3).map(|i| (me.pos[i] - them.pos[i]).powi(2)).sum())
+                    }
+                    _ => 1,
+                };
+                if every > 1 {
+                    if !p.seen.contains(o) || due(self.tick, *o, every) {
+                        entries.extend(other.state.map(|(s, _)| (*o, s)));
+                    }
+                } else if other.fresh.is_empty() {
                     entries.extend(other.state.map(|(s, _)| (*o, s)));
                 } else {
                     entries.extend(other.fresh.iter().map(|s| (*o, *s)));
@@ -2363,6 +2399,22 @@ mod tests {
     }
 
     use super::{for_log, split_command};
+
+    #[test]
+    fn far_players_are_sent_less_often_and_spread_out() {
+        assert_eq!(super::send_every(0.0), 1);
+        assert_eq!(super::send_every(100.0 * 100.0), 1);
+        assert_eq!(super::send_every(150.0 * 150.0), 2);
+        assert_eq!(super::send_every(399.0 * 399.0), 4);
+        // Each player once in every four ticks, and not all on the same one.
+        for other in 1..=8u32 {
+            let ticks = (0..8u32).filter(|t| super::due(*t, other, 4)).count();
+            assert_eq!(ticks, 2);
+        }
+        let on_tick_0 = (1..=8u32).filter(|o| super::due(0, *o, 4)).count();
+        assert_eq!(on_tick_0, 2);
+        assert!(super::due(u32::MAX, 1, 4), "wraps round");
+    }
 
     #[test]
     fn a_full_state_datagram_always_fits() {
