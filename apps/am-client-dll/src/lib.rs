@@ -1334,13 +1334,33 @@ fn session(
         {
             let mut host = scripts::Host::with_files(paths.resource_cache(), files);
             host.set_entities(Arc::new(scripts::MirrorHost(mirror.clone())));
+            // The player's picks on this server's settings tabs.
+            #[cfg(windows)]
+            let saved = {
+                let file = settings::server_tabs::saved_file(&paths.root, server);
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                let values: am_client_script::tabs::SavedTabs = Arc::new(Mutex::new(
+                    am_client_script::tabs::SavedValues::parse(&text),
+                ));
+                host.set_saved_tabs(values.clone());
+                (file, values)
+            };
             let ui_dir = paths.root.join("nui");
             let view = view.clone();
             let mut script_log = log.try_clone();
             let _ = std::thread::Builder::new()
                 .name("americanm-scripts".into())
                 .spawn(move || {
-                    script_loop(host, ui_dir, &inbox, &outbox, &view, &mut script_log)
+                    script_loop(
+                        host,
+                        ui_dir,
+                        &inbox,
+                        &outbox,
+                        &view,
+                        #[cfg(windows)]
+                        &saved,
+                        &mut script_log,
+                    )
                 });
         }
 
@@ -1621,6 +1641,7 @@ fn script_loop(
     inbox: &std::sync::mpsc::Receiver<ToScripts>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     view: &Mutex<GameView>,
+    #[cfg(windows)] saved: &(PathBuf, am_client_script::tabs::SavedTabs),
     log: &mut Log,
 ) {
     use std::sync::mpsc::TryRecvError;
@@ -1699,6 +1720,24 @@ fn script_loop(
             }
             v.players = players::active(Instant::now());
             v.places = players::places(Instant::now());
+        }
+        // The player's changes on resources' settings tabs, saved for this
+        // server.
+        #[cfg(windows)]
+        {
+            for (res, tab, row, value) in settings::server_tabs::poll() {
+                fx.extend(host.settings_changed(&res, &tab, &row, value));
+            }
+            let text = saved
+                .1
+                .lock()
+                .ok()
+                .and_then(|mut s| s.take_dirty().then(|| s.to_text()));
+            if let Some(text) = text
+                && let Err(e) = am_shared::fsx::write_atomic(&saved.0, text.as_bytes())
+            {
+                log.line(&format!("settings: {} not saved: {e}", saved.0.display()));
+            }
         }
         let v = view.lock().map(|v| v.clone()).unwrap_or_default();
         fx.extend(host.tick(now, &v));
@@ -1814,6 +1853,11 @@ impl Overlay {
                 if let Ok(mut k) = frontend::KEY_MAPS.lock() {
                     k.remove_resource(resource);
                 }
+                settings::server_tabs::resource_stopped(resource);
+                return;
+            }
+            Effect::Tab { resource, op } => {
+                settings::server_tabs::apply(resource, op);
                 return;
             }
             Effect::Command(line) => {

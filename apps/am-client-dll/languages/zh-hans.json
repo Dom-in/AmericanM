@@ -81,5 +81,7 @@
   "binds.action.menu_right": "右",
   "binds.action.menu_tab_left": "上一个标签",
   "binds.action.menu_tab_right": "下一个标签",
-  "binds.action.menu_option": "选项"
+  "binds.action.menu_option": "选项",
+  "tabs.off": "关",
+  "tabs.on": "开"
 }

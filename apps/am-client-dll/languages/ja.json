@@ -81,5 +81,7 @@
   "binds.action.menu_right": "右",
   "binds.action.menu_tab_left": "前のタブ",
   "binds.action.menu_tab_right": "次のタブ",
-  "binds.action.menu_option": "オプション"
+  "binds.action.menu_option": "オプション",
+  "tabs.off": "オフ",
+  "tabs.on": "オン"
 }

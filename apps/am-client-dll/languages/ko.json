@@ -81,5 +81,7 @@
   "binds.action.menu_right": "오른쪽",
   "binds.action.menu_tab_left": "이전 탭",
   "binds.action.menu_tab_right": "다음 탭",
-  "binds.action.menu_option": "옵션"
+  "binds.action.menu_option": "옵션",
+  "tabs.off": "끄기",
+  "tabs.on": "켜기"
 }

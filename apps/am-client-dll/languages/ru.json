@@ -81,5 +81,7 @@
   "binds.action.menu_right": "Вправо",
   "binds.action.menu_tab_left": "Предыдущая вкладка",
   "binds.action.menu_tab_right": "Следующая вкладка",
-  "binds.action.menu_option": "Опция"
+  "binds.action.menu_option": "Опция",
+  "tabs.off": "Выкл.",
+  "tabs.on": "Вкл."
 }

@@ -39,7 +39,7 @@ One page per function, FiveM-style, is in [natives/](../natives/README.md).
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
 - [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports, JSON and other FiveM names
 - [Server functions](#server-functions): resource KVP, database (MySQL), permissions, entities and routing buckets
-- [Client functions](#client-functions): loading screen, controls, voice chat
+- [Client functions](#client-functions): loading screen, controls, voice chat, settings tabs
 - [Events](#events)
 - [JavaScript](#javascript)
 - [Values](#values)
@@ -634,6 +634,60 @@ CreateThread(function()
     while true do
         NetworkSetTalkerProximity(IsPlayerInVehicle() and 8.0 or 15.0)
         Wait(500)
+    end
+end)
+```
+
+### Settings tabs
+
+A resource adds tabs of its own to the game's settings screen, after
+AmericanM's Voice and Controls tabs: sections of switches, lists, sliders
+and buttons, drawn and edited as the game's own rows. What the player picks
+is saved for the server they are on (`server-settings\<server>.txt` in the
+AmericanM folder) and comes back the next time the resource adds the tab,
+so `GetSettingsValue` right after `AddSettingsTab` already reads it. A
+stopped resource's tabs go. The screen builds its tab bar when it opens, so
+a tab added while it is open shows the next time it opens.
+
+| Function | Notes |
+|---|---|
+| `AddSettingsTab(id, label, sections)` | A new tab, or one in place of the resource's tab with this `id` (1-32 of `A-Z a-z 0-9 _ -`). At most 4 tabs a resource, 8 sections a tab, 32 rows a section |
+| `RemoveSettingsTab(id)` | |
+| `GetSettingsValue(tab, row)` | A switch's `true`/`false`, a list's option number (from 1), a slider's number; nil for a button or an unknown row |
+| `SetSettingsValue(tab, row, value)` | The resource's own change, shown at once (a list takes an option's number or its text). Not heard as `americanm:settingChanged`, and not saved: the saved values are the player's picks |
+
+A section is `{ title = "...", rows = { ... } }`; a row is a table with
+`id` (unique in the tab), `type`, `label`, an optional `description` (shown
+while the player is on the row) and:
+
+| `type` | Also | `value` |
+|---|---|---|
+| `switch` | `off`, `on`: the words shown (the game language's Off and On if left out) | `true` or `false` (default `false`) |
+| `list` | `options`: 1-16 texts | An option's number from 1, or its text (default 1) |
+| `slider` | `min` (default 0), `max`: whole numbers from 0 to 1000 | A number from `min` to `max` (default `min`) |
+| `button` | | none: the player picks it |
+
+The player's change comes as the client event
+`americanm:settingChanged(tab, row, value)`, with the value as
+`GetSettingsValue` gives it (`true` for a picked button):
+
+```lua
+AddSettingsTab("hud", "HUD", {
+    { title = "Speedometer", rows = {
+        { id = "show", type = "switch", label = "Show", value = true },
+        { id = "units", type = "list", label = "Units", options = { "km/h", "mph" } },
+        { id = "size", type = "slider", label = "Size", min = 1, max = 10, value = 5,
+          description = "How big the speedometer is drawn." },
+        { id = "reset", type = "button", label = "Reset position" },
+    } },
+})
+
+AddEventHandler("americanm:settingChanged", function(tab, row, value)
+    if tab ~= "hud" then return end
+    if row == "reset" then
+        SendNUIMessage({ reset = true })
+    else
+        SendNUIMessage({ [row] = value })
     end
 end)
 ```

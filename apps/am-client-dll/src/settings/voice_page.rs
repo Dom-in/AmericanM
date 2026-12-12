@@ -283,10 +283,7 @@ pub fn run(mut log: impl FnMut(String)) -> ! {
     let mut listed = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        for (p, row, value) in pages::changes() {
-            if p != PAGE {
-                continue;
-            }
+        for (_, row, value) in pages::changes(|p| p == PAGE) {
             if let Some(Err(e)) = apply(&row, value, &inputs, &outputs) {
                 log(format!("settings: voice.txt not saved: {e}"));
             }

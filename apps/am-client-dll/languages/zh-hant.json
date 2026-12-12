@@ -81,5 +81,7 @@
   "binds.action.menu_right": "右",
   "binds.action.menu_tab_left": "上一個分頁",
   "binds.action.menu_tab_right": "下一個分頁",
-  "binds.action.menu_option": "選項"
+  "binds.action.menu_option": "選項",
+  "tabs.off": "關",
+  "tabs.on": "開"
 }

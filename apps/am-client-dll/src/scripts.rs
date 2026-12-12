@@ -100,6 +100,11 @@ pub enum Effect {
     },
     /// A request to voice chat.
     Voice(am_client_script::VoiceRequest),
+    /// A resource's settings tab.
+    Tab {
+        resource: String,
+        op: am_client_script::tabs::TabOp,
+    },
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -118,6 +123,8 @@ pub struct Host {
     entities: Option<Arc<dyn am_script_lua::EntityHost>>,
     /// The client resources' `exports`.
     exports: am_script_lua::exports::SharedExports,
+    /// The player's picks on this server's settings tabs.
+    saved_tabs: am_client_script::tabs::SavedTabs,
 }
 
 /// Makes a resource's files readable through the index.
@@ -172,6 +179,28 @@ impl Host {
             ui: HashSet::new(),
             entities: None,
             exports: Default::default(),
+            saved_tabs: Default::default(),
+        }
+    }
+
+    /// Resources started from now on keep the player's settings tab picks
+    /// in `saved` (read from, and saved to, the server's file).
+    pub fn set_saved_tabs(&mut self, saved: am_client_script::tabs::SavedTabs) {
+        self.saved_tabs = saved;
+    }
+
+    /// The player changed a row of `resource`'s settings tab (`None`: picked
+    /// a button).
+    pub fn settings_changed(
+        &mut self,
+        resource: &str,
+        tab: &str,
+        row: &str,
+        value: Option<u32>,
+    ) -> Vec<Effect> {
+        match self.running.iter_mut().find(|(r, _)| r == resource) {
+            Some((res, s)) => map(res, s.settings_changed(tab, row, value)).collect(),
+            None => Vec::new(),
         }
     }
 
@@ -231,6 +260,7 @@ impl Host {
         if let Err(e) = script.install_exports(self.exports.clone()) {
             fx.push(Effect::Log(format!("[{}] exports: {e}", r.name)));
         }
+        script.set_saved_tabs(self.saved_tabs.clone());
         for path in &r.scripts {
             let Some(bytes) = Self::read(&self.cache, &self.files, &r.name, path) else {
                 fx.push(Effect::Log(format!(
@@ -430,6 +460,10 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
         Output::DeathScreen(on) => Effect::DeathScreen {
             resource: resource.to_owned(),
             on,
+        },
+        Output::Tab(op) => Effect::Tab {
+            resource: resource.to_owned(),
+            op,
         },
     })
 }

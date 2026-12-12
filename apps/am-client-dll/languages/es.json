@@ -81,5 +81,7 @@
   "binds.action.menu_right": "Derecha",
   "binds.action.menu_tab_left": "Pestaña anterior",
   "binds.action.menu_tab_right": "Pestaña siguiente",
-  "binds.action.menu_option": "Opción"
+  "binds.action.menu_option": "Opción",
+  "tabs.off": "No",
+  "tabs.on": "Sí"
 }

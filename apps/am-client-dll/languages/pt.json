@@ -81,5 +81,7 @@
   "binds.action.menu_right": "Direita",
   "binds.action.menu_tab_left": "Separador anterior",
   "binds.action.menu_tab_right": "Separador seguinte",
-  "binds.action.menu_option": "Opção"
+  "binds.action.menu_option": "Opção",
+  "tabs.off": "Desligado",
+  "tabs.on": "Ligado"
 }
