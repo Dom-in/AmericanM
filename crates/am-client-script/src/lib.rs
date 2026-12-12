@@ -257,6 +257,12 @@ pub enum BlipOp {
     Coords { id: u32, pos: [f32; 3] },
     /// `RemoveBlip`.
     Remove { id: u32 },
+    /// `EndTextCommandSetBlipName`: the icon's name on the map's list.
+    Name { id: u32, name: String },
+    /// `SetBlipAsShortRange`: shown on the minimap only when near.
+    ShortRange { id: u32, on: bool },
+    /// `SetBlipAlpha`: 0 (unseen) to 255.
+    Alpha { id: u32, alpha: u8 },
 }
 
 /// `SetBlipColour`'s colours by number (as FiveM numbers its common ones).
@@ -279,6 +285,9 @@ pub fn blip_colour(n: i64) -> Option<[u8; 3]> {
     })
 }
 
+/// Characters kept of a blip's name.
+pub const BLIP_NAME_MAX: usize = 64;
+
 /// The next blip id on this client (shared by every resource).
 static NEXT_BLIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -286,6 +295,9 @@ struct Shared {
     resource: String,
     /// This resource's blips.
     blips: Mutex<HashMap<u32, [f32; 3]>>,
+    /// The name being put together for a blip
+    /// (`BeginTextCommandSetBlipName` to `EndTextCommandSetBlipName`).
+    blip_text: Mutex<Option<String>>,
     out: Mutex<Vec<Output>>,
     view: Mutex<GameView>,
     deadline: Mutex<Instant>,
@@ -340,6 +352,7 @@ impl ClientScript {
             commands: Mutex::new(HashMap::new()),
             nui_callbacks: Mutex::new(HashMap::new()),
             blips: Mutex::new(HashMap::new()),
+            blip_text: Mutex::new(None),
             tabs: Mutex::new(HashMap::new()),
             saved: Mutex::new(tabs::SavedTabs::default()),
         });
@@ -770,6 +783,90 @@ impl ClientScript {
                 Ok((p.map(|p| p[0]), p.map(|p| p[1]), p.map(|p| p[2])))
             })?,
         )?;
+        // Names, as FiveM sets them: a text command put together in parts.
+        let s = self.shared.clone();
+        g.set(
+            "BeginTextCommandSetBlipName",
+            lua.create_function(move |_, _kind: Option<String>| {
+                *s.blip_text.lock().unwrap() = Some(String::new());
+                Ok(())
+            })?,
+        )?;
+        for name in [
+            "AddTextComponentString",
+            "AddTextComponentSubstringPlayerName",
+            "AddTextComponentSubstringPlainText",
+        ] {
+            let s = self.shared.clone();
+            g.set(
+                name,
+                lua.create_function(move |_, text: mlua::Value| {
+                    let text = match text {
+                        mlua::Value::String(t) => t.to_string_lossy(),
+                        mlua::Value::Integer(n) => n.to_string(),
+                        mlua::Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if let Some(t) = s.blip_text.lock().unwrap().as_mut() {
+                        t.push_str(&text);
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+        let s = self.shared.clone();
+        g.set(
+            "EndTextCommandSetBlipName",
+            lua.create_function(move |_, id: u32| {
+                let Some(text) = s.blip_text.lock().unwrap().take() else {
+                    return Ok(());
+                };
+                if s.blips.lock().unwrap().contains_key(&id) {
+                    let name: String = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(BLIP_NAME_MAX)
+                        .collect();
+                    s.push(Output::Blip(BlipOp::Name { id, name }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetBlipAsShortRange",
+            lua.create_function(move |_, (id, on): (u32, bool)| {
+                if s.blips.lock().unwrap().contains_key(&id) {
+                    s.push(Output::Blip(BlipOp::ShortRange { id, on }));
+                }
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "SetBlipAlpha",
+            lua.create_function(move |_, (id, alpha): (u32, i64)| {
+                if s.blips.lock().unwrap().contains_key(&id) {
+                    let alpha = alpha.clamp(0, 255) as u8;
+                    s.push(Output::Blip(BlipOp::Alpha { id, alpha }));
+                }
+                Ok(())
+            })?,
+        )?;
+        // Taken so ported resources run; they change nothing yet.
+        for name in [
+            "SetBlipDisplay",
+            "SetBlipCategory",
+            "SetBlipHighDetail",
+            "SetBlipPriority",
+            "SetBlipFlashes",
+            "SetBlipRotation",
+            "SetBlipRoute",
+            "SetBlipRouteColour",
+            "ShowHeadingIndicatorOnBlip",
+        ] {
+            g.set(name, lua.create_function(|_, _: mlua::MultiValue| Ok(()))?)?;
+        }
         lua.load(ENTITY_BLIPS_LUA).set_name("=entityblips").exec()?;
         let s = self.shared.clone();
         g.set(
@@ -2883,6 +2980,60 @@ mod tests {
                 .is_err()
         );
         assert!(a.exec("e.lua", &format!("SetBlipScale({id}, 0)")).is_err());
+    }
+
+    #[test]
+    fn blips_get_names_as_in_fivem() {
+        let mut a = ClientScript::new("a").unwrap();
+        let out = a.exec("a.lua", "return AddBlipForCoord(0, 0, 0)").unwrap();
+        let Output::Blip(BlipOp::Add { id, .. }) = out[0] else {
+            panic!("{out:?}")
+        };
+        let out = a
+            .exec(
+                "b.lua",
+                &format!(
+                    r#"
+                    SetBlipAsShortRange({id}, true)
+                    SetBlipDisplay({id}, 4)
+                    SetBlipAlpha({id}, 999)
+                    BeginTextCommandSetBlipName("STRING")
+                    AddTextComponentString("Gas ")
+                    AddTextComponentSubstringPlayerName("station\n")
+                    AddTextComponentSubstringPlainText(7)
+                    EndTextCommandSetBlipName({id})
+                    -- Without a begun command, or for no blip: nothing.
+                    EndTextCommandSetBlipName({id})
+                    BeginTextCommandSetBlipName("STRING")
+                    AddTextComponentString("x")
+                    EndTextCommandSetBlipName(424242)"#
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            [
+                Output::Blip(BlipOp::ShortRange { id, on: true }),
+                Output::Blip(BlipOp::Alpha { id, alpha: 255 }),
+                Output::Blip(BlipOp::Name {
+                    id,
+                    name: "Gas station7".into()
+                }),
+            ]
+        );
+        let long = "x".repeat(200);
+        let out = a
+            .exec(
+                "c.lua",
+                &format!(
+                    "BeginTextCommandSetBlipName('STRING') AddTextComponentString('{long}') EndTextCommandSetBlipName({id})"
+                ),
+            )
+            .unwrap();
+        let [Output::Blip(BlipOp::Name { name, .. })] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(name.len(), BLIP_NAME_MAX);
     }
 
     #[test]

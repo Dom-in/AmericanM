@@ -1822,6 +1822,17 @@ impl Overlay {
                     },
                     BlipOp::Coords { id, pos } => blips::Request::Move { id: *id, pos: *pos },
                     BlipOp::Remove { id } => blips::Request::Remove { id: *id },
+                    BlipOp::Name { id, name } => blips::Request::Name {
+                        id: *id,
+                        name: name.clone(),
+                    },
+                    BlipOp::ShortRange { id, on } => {
+                        blips::Request::ShortRange { id: *id, on: *on }
+                    }
+                    BlipOp::Alpha { id, alpha } => blips::Request::Alpha {
+                        id: *id,
+                        alpha: *alpha,
+                    },
                 });
                 return;
             }

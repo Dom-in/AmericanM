@@ -67,6 +67,21 @@ pub enum Request {
         id: u32,
         pos: [f32; 3],
     },
+    /// The icon's name on the map's list. Kept, not drawn yet.
+    Name {
+        id: u32,
+        name: String,
+    },
+    /// Shown on the minimap only when near. Kept, not drawn yet.
+    ShortRange {
+        id: u32,
+        on: bool,
+    },
+    /// 0 (unseen) to 255. Kept, not drawn yet.
+    Alpha {
+        id: u32,
+        alpha: u8,
+    },
     /// Every blip of a resource (it stopped).
     RemoveAll {
         resource: String,
@@ -84,6 +99,17 @@ struct Made {
     settle: Option<u8>,
     colour: Option<[u8; 3]>,
     scale: Option<f32>,
+    /// What scripts asked for that the game is not given yet: the map
+    /// drawing reads them from here.
+    look: Look,
+}
+
+/// A blip's name, range and transparency, as scripts set them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Look {
+    pub name: Option<String>,
+    pub short_range: bool,
+    pub alpha: Option<u8>,
 }
 
 static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
@@ -144,6 +170,7 @@ pub unsafe fn tick(image: usize) {
                     settle: None,
                     colour: None,
                     scale: None,
+                    look: Look::default(),
                 };
                 // SAFETY: as above.
                 unsafe { make(image, &mut m) };
@@ -187,6 +214,24 @@ pub unsafe fn tick(image: usize) {
                             make(image, m);
                         }
                     }
+                }
+            }
+            Request::Name { id, name } => {
+                if let Some(m) = made.get_mut(&id) {
+                    note(format!(
+                        "blip {id} named {name:?} (names are not drawn yet)"
+                    ));
+                    m.look.name = Some(name);
+                }
+            }
+            Request::ShortRange { id, on } => {
+                if let Some(m) = made.get_mut(&id) {
+                    m.look.short_range = on;
+                }
+            }
+            Request::Alpha { id, alpha } => {
+                if let Some(m) = made.get_mut(&id) {
+                    m.look.alpha = Some(alpha);
                 }
             }
             Request::Remove { id } => {
