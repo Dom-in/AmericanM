@@ -25,6 +25,111 @@ pub struct Options {
     pub car: Option<u32>,
     /// Metres a second along the circle.
     pub speed: f32,
+    /// Run [`TOUR`] once round `around`, then leave (instead of walking
+    /// for ever).
+    pub tour: bool,
+    /// Every other player's state received, as CSV.
+    pub log: Option<std::path::PathBuf>,
+}
+
+/// One part of the tour: `secs` long, `speed` m/s along the circle.
+pub struct Phase {
+    pub name: &'static str,
+    pub secs: f32,
+    pub speed: f32,
+    /// Turns on the spot, once round.
+    pub spin: bool,
+    /// Hops this high (metres), once a second, without moving.
+    pub hop: f32,
+}
+
+const fn phase(name: &'static str, secs: f32, speed: f32) -> Phase {
+    Phase {
+        name,
+        secs,
+        speed,
+        spin: false,
+        hop: 0.0,
+    }
+}
+
+/// About two minutes of what a player does, on one circle so the position
+/// never jumps: what the other PC's game shows comes only from position,
+/// velocity and heading (no crouch, and a jump is only a rise and fall:
+/// actions are not synced yet, #16).
+pub const TOUR: [Phase; 9] = [
+    phase("stand", 15.0, 0.0),
+    Phase {
+        spin: true,
+        ..phase("turn on the spot", 10.0, 0.0)
+    },
+    phase("walk", 20.0, 1.5),
+    phase("jog", 20.0, 3.5),
+    phase("sprint", 20.0, 7.0),
+    phase("stop", 5.0, 0.0),
+    Phase {
+        hop: 0.6,
+        ..phase("hop (height only)", 10.0, 0.0)
+    },
+    phase("walk back", 10.0, 1.5),
+    phase("stand", 10.0, 0.0),
+];
+
+/// The tour's circle.
+pub const TOUR_RADIUS: f32 = 10.0;
+
+/// Where the tour is `t` seconds in: position, velocity, heading and the
+/// phase; `None` once it is over.
+pub fn tour_at(center: [f32; 3], t: f32) -> Option<([f32; 3], [f32; 3], f32, &'static Phase)> {
+    let r = TOUR_RADIUS;
+    // Angle along the circle, and the heading moving along it (facing +y at
+    // the start, as in `orbit_at`).
+    let mut angle = 0.0f32;
+    let mut heading = 0.0f32;
+    let mut start = 0.0f32;
+    for p in &TOUR {
+        let into = t - start;
+        if into < p.secs {
+            let a = angle + p.speed / r * into;
+            let mut pos = [center[0] + r * a.cos(), center[1] + r * a.sin(), center[2]];
+            let w = p.speed / r;
+            let mut vel = [-r * w * a.sin(), r * w * a.cos(), 0.0];
+            if p.speed > 0.0 {
+                heading = (-vel[0]).atan2(vel[1]);
+            }
+            if p.spin {
+                heading += std::f32::consts::TAU * into / p.secs;
+            }
+            if p.hop > 0.0 {
+                // A ballistic hop each second: up and down in 0.7 s.
+                let s = into.fract();
+                const UP: f32 = 0.7;
+                if s < UP {
+                    let g = 8.0 * p.hop / (UP * UP);
+                    let v0 = g * UP / 2.0;
+                    pos[2] += v0 * s - g * s * s / 2.0;
+                    vel[2] = v0 - g * s;
+                }
+            }
+            let heading = (heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            return Some((pos, vel, heading, p));
+        }
+        angle += p.speed / r * p.secs;
+        if p.speed > 0.0 {
+            let w = p.speed / r;
+            heading = (r * w * angle.sin()).atan2(r * w * angle.cos());
+        }
+        start += p.secs;
+    }
+    None
+}
+
+/// Milliseconds since 1970, to line up both PCs' logs.
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
 /// The bot's position `t` seconds into its walk round `center`, and its
@@ -76,6 +181,17 @@ pub fn run(
         let follow = !o.fixed;
         let seen = target.clone();
         let moved = target.clone();
+        let mut csv = match &o.log {
+            Some(path) => {
+                use std::io::Write;
+                let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+                writeln!(f, "unix_ms,player,seq,x,y,z,vx,vy,vz,heading")?;
+                println!("logging what arrives to {}", path.display());
+                Some(f)
+            }
+            None => None,
+        };
+        let tour = o.tour;
         tokio::spawn(async move {
             let mut last = Instant::now() - Duration::from_secs(2);
             while let Ok(d) = conn.read_datagram().await {
@@ -85,6 +201,27 @@ pub fn run(
                     continue;
                 };
                 let others: Vec<_> = players.iter().filter(|(id, _)| *id != me).collect();
+                if let Some(f) = &mut csv {
+                    use std::io::Write;
+                    let at = unix_ms();
+                    for (id, st) in &others {
+                        let _ = writeln!(
+                            f,
+                            "{at},{id},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4}",
+                            st.seq,
+                            st.pos[0],
+                            st.pos[1],
+                            st.pos[2],
+                            st.vel[0],
+                            st.vel[1],
+                            st.vel[2],
+                            st.heading
+                        );
+                    }
+                    let _ = f.flush();
+                }
+                // On the tour the bot stays where it started.
+                let follow = follow && !tour;
                 if follow && let Some((_, st)) = others.first() {
                     *seen.lock().unwrap() = Some(st.pos);
                 }
@@ -108,18 +245,37 @@ pub fn run(
         // The car's server id once the server answers.
         let car_id: Arc<Mutex<Option<am_protocol::EntityId>>> = Arc::new(Mutex::new(None));
         let car_seen = car_id.clone();
+        let tour = o.tour && car.is_none();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let start = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(50));
             let mut announced = false;
             let mut seq = 0u32;
+            let mut phase = "";
+            // The tour runs round where the bot started.
+            let tour_center = *target.lock().unwrap();
             while !sender.closed() {
                 tick.tick().await;
                 let Some(center) = *target.lock().unwrap() else {
                     continue;
                 };
-                let (pos, vel, heading) =
-                    orbit_at(center, radius, speed, start.elapsed().as_secs_f32());
+                let t = start.elapsed().as_secs_f32();
+                let (pos, vel, heading) = if tour {
+                    let Some((pos, vel, heading, p)) = tour_at(tour_center.unwrap_or(center), t)
+                    else {
+                        println!("{} tour over", unix_ms());
+                        let _ = done_tx.send(());
+                        break;
+                    };
+                    if p.name != phase {
+                        phase = p.name;
+                        println!("{} {t:>6.1} s  {phase} ({} m/s)", unix_ms(), p.speed);
+                    }
+                    (pos, vel, heading)
+                } else {
+                    orbit_at(center, radius, speed, t)
+                };
                 let state = |seq| am_protocol::EntityState {
                     seq,
                     pos,
@@ -128,13 +284,23 @@ pub fn run(
                 };
                 if !announced {
                     announced = true;
-                    println!(
-                        "{} round ({:.1}, {:.1}, {:.1}) at {radius} m, {speed} m/s",
-                        if car.is_some() { "driving" } else { "walking" },
-                        center[0],
-                        center[1],
-                        center[2]
-                    );
+                    if tour {
+                        println!(
+                            "touring round ({:.1}, {:.1}, {:.1}) at {TOUR_RADIUS} m, about {:.0} s",
+                            center[0],
+                            center[1],
+                            center[2],
+                            TOUR.iter().map(|p| p.secs).sum::<f32>()
+                        );
+                    } else {
+                        println!(
+                            "{} round ({:.1}, {:.1}, {:.1}) at {radius} m, {speed} m/s",
+                            if car.is_some() { "driving" } else { "walking" },
+                            center[0],
+                            center[1],
+                            center[2]
+                        );
+                    }
                     if let Some(model) = car {
                         let msg = am_protocol::ClientMsg::CreateEntity {
                             token: 1,
@@ -155,7 +321,15 @@ pub fn run(
             }
         });
 
-        while let Some(msg) = s.next().await? {
+        loop {
+            let msg = tokio::select! {
+                m = s.next() => match m? {
+                    Some(m) => m,
+                    None => break,
+                },
+                // The tour is over: leave.
+                _ = &mut done_rx, if tour => break,
+            };
             use am_protocol::ServerMsg as M;
             match msg {
                 M::Kicked { reason } => {
@@ -207,5 +381,44 @@ mod tests {
         }
         // Moving +y at t = 0: heading 0 (facing +y).
         assert!(orbit_at(c, 6.0, 1.5, 0.0).2.abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_tour_never_jumps_and_moves_as_each_phase_says() {
+        let c = [100.0, -50.0, 30.0];
+        let total: f32 = TOUR.iter().map(|p| p.secs).sum();
+        assert!((110.0..=130.0).contains(&total), "about two minutes");
+        let dt = 0.05;
+        let mut last = tour_at(c, 0.0).unwrap();
+        let mut t = dt;
+        while t < total - 1e-3 {
+            let now = tour_at(c, t).unwrap();
+            let step = ((now.0[0] - last.0[0]).powi(2) + (now.0[1] - last.0[1]).powi(2)).sqrt();
+            // Never faster than the sprint, so no jump between phases.
+            assert!(step <= 7.0 * dt + 1e-3, "jump of {step} m at {t:.2} s");
+            assert!(
+                (now.0[2] - c[2]).abs() <= 0.61 && now.0[2] >= c[2] - 1e-3,
+                "height at {t}"
+            );
+            let flat = (now.1[0].powi(2) + now.1[1].powi(2)).sqrt();
+            assert!((flat - now.3.speed).abs() < 1e-3, "{} at {t}", now.3.name);
+            let r = ((now.0[0] - c[0]).powi(2) + (now.0[1] - c[1]).powi(2)).sqrt();
+            assert!((r - TOUR_RADIUS).abs() < 1e-2);
+            assert!(now.2.abs() <= std::f32::consts::PI + 1e-4);
+            last = now;
+            t += dt;
+        }
+        assert!(tour_at(c, total + 0.1).is_none());
+        // While moving, the heading is the way it moves.
+        let (_, v, h, p) = tour_at(c, 50.0).unwrap();
+        assert_eq!(p.name, "jog");
+        let face = [-h.sin(), h.cos()];
+        let len = (v[0] * v[0] + v[1] * v[1]).sqrt();
+        assert!((face[0] - v[0] / len).abs() < 1e-3 && (face[1] - v[1] / len).abs() < 1e-3);
+        // A hop goes up and comes down.
+        let top = tour_at(c, 90.35).unwrap();
+        assert_eq!(top.3.name, "hop (height only)");
+        assert!(top.0[2] > c[2] + 0.55);
+        assert!(tour_at(c, 90.9).unwrap().0[2] == c[2]);
     }
 }

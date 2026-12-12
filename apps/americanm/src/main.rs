@@ -90,6 +90,14 @@ enum Cmd {
         car: Option<u32>,
         #[arg(long, default_value_t = 8.0)]
         speed: f32,
+        /// Two minutes of standing, turning, walking, jogging, sprinting
+        /// and hopping round `--around` (printing when each starts), then
+        /// leave. For testing sync between two PCs.
+        #[arg(long, conflicts_with = "car")]
+        tour: bool,
+        /// Write every other player's state received to this CSV file.
+        #[arg(long)]
+        log: Option<PathBuf>,
     },
     /// Run one server console command remotely (RCON) and print its output.
     /// The password comes from the AMERICANM_RCON_PASSWORD environment
@@ -324,6 +332,8 @@ fn main() -> Result<()> {
             fixed,
             car,
             speed,
+            tour,
+            log,
         } => {
             let sa = resolve(&address)?;
             let pinned =
@@ -339,6 +349,8 @@ fn main() -> Result<()> {
                     fixed,
                     car,
                     speed,
+                    tour,
+                    log,
                 },
             )
         }
