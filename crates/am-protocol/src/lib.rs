@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -430,7 +430,13 @@ impl WorldState {
 }
 
 /// One player's state as its own client reports it.
+///
+/// On the wire it is smaller than in memory ([`WireState`]): positions to
+/// the centimetre, velocity to the cm/s (at most 327 m/s each way), heading
+/// to 1/65536 of a turn and the action's start as its age (at most 65.5 s).
+/// What arrives is what [`PlayerState::on_the_wire`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(into = "WireState", from = "WireState")]
 pub struct PlayerState {
     /// Increases with every update; older ones are dropped.
     pub seq: u32,
@@ -452,6 +458,89 @@ pub struct PlayerState {
     pub action_seq: u8,
     /// When the action started, on the same clock as `time_ms`.
     pub action_ms: u32,
+}
+
+/// [`PlayerState`] as it is sent: whole centimetres and cm/s (varints,
+/// small near zero), the heading in two fixed bytes and the action's age
+/// instead of its time. About a third smaller for a walking player.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WireState {
+    seq: u32,
+    time_ms: u32,
+    pos: [i32; 3],
+    vel: [i16; 3],
+    heading: [u8; 2],
+    pose: u8,
+    action: u8,
+    action_seq: u8,
+    action_age: u16,
+}
+
+/// Centimetres from metres; the cast saturates (NaN gives 0), and the
+/// server refuses positions outside the world anyway.
+fn to_cm(m: f32) -> i32 {
+    (f64::from(m) * 100.0).round() as i32
+}
+
+fn from_cm(cm: i32) -> f32 {
+    (f64::from(cm) / 100.0) as f32
+}
+
+/// Radians, any range, as a fraction of a turn.
+fn to_turn(rad: f32) -> u16 {
+    let tau = std::f64::consts::TAU;
+    ((f64::from(rad).rem_euclid(tau) / tau * 65536.0).round() as u32 & 0xffff) as u16
+}
+
+/// Radians in `-PI..PI`.
+fn from_turn(t: u16) -> f32 {
+    let r = f64::from(t) / 65536.0 * std::f64::consts::TAU;
+    (if r >= std::f64::consts::PI {
+        r - std::f64::consts::TAU
+    } else {
+        r
+    }) as f32
+}
+
+impl From<PlayerState> for WireState {
+    fn from(s: PlayerState) -> Self {
+        Self {
+            seq: s.seq,
+            time_ms: s.time_ms,
+            pos: s.pos.map(to_cm),
+            vel: s
+                .vel
+                .map(|v| to_cm(v).clamp(-i32::from(i16::MAX), i32::from(i16::MAX)) as i16),
+            heading: to_turn(s.heading).to_le_bytes(),
+            pose: s.pose,
+            action: s.action,
+            action_seq: s.action_seq,
+            action_age: s.time_ms.wrapping_sub(s.action_ms).min(u32::from(u16::MAX)) as u16,
+        }
+    }
+}
+
+impl From<WireState> for PlayerState {
+    fn from(w: WireState) -> Self {
+        Self {
+            seq: w.seq,
+            time_ms: w.time_ms,
+            pos: w.pos.map(from_cm),
+            vel: w.vel.map(|v| from_cm(v.into())),
+            heading: from_turn(u16::from_le_bytes(w.heading)),
+            pose: w.pose,
+            action: w.action,
+            action_seq: w.action_seq,
+            action_ms: w.time_ms.wrapping_sub(w.action_age.into()),
+        }
+    }
+}
+
+impl PlayerState {
+    /// This state as a receiver gets it: rounded as [`WireState`] rounds.
+    pub fn on_the_wire(self) -> Self {
+        WireState::from(self).into()
+    }
 }
 
 /// Bits of [`PlayerState::pose`].
@@ -763,16 +852,20 @@ mod tests {
         let bytes = encode(&msg);
         assert!(bytes.len() < 60, "{} bytes", bytes.len());
         assert_eq!(decode::<ClientMsg>(&bytes).unwrap(), msg);
-        let d = ClientDatagram::State(PlayerState {
+        let s = PlayerState {
             seq: 9,
             time_ms: 70_000,
             pos: [1.0, 2.0, 3.0],
             vel: [0.0; 3],
             heading: 1.5,
             ..Default::default()
-        });
-        assert_eq!(decode::<ClientDatagram>(&encode(&d)).unwrap(), d);
-        assert!(encode(&d).len() <= 37);
+        };
+        let d = ClientDatagram::State(s);
+        assert_eq!(
+            decode::<ClientDatagram>(&encode(&d)).unwrap(),
+            ClientDatagram::State(s.on_the_wire())
+        );
+        assert!(encode(&d).len() <= 22, "{} bytes", encode(&d).len());
     }
 
     #[test]
@@ -825,6 +918,58 @@ mod tests {
             }
             .valid()
         );
+    }
+
+    fn walking() -> PlayerState {
+        PlayerState {
+            seq: 12_345,
+            time_ms: 3_000_000_000,
+            pos: [-1234.567, 2345.678, 31.25],
+            vel: [1.234, -0.5, 0.0],
+            heading: -2.5,
+            pose: pose::CROUCHED,
+            action: action::JUMP,
+            action_seq: 7,
+            action_ms: 2_999_999_600,
+        }
+    }
+
+    #[test]
+    fn states_arrive_rounded_and_smaller() {
+        let s = walking();
+        let got: PlayerState = decode(&encode(&s)).unwrap();
+        assert_eq!(got, s.on_the_wire());
+        for i in 0..3 {
+            assert!((got.pos[i] - s.pos[i]).abs() <= 0.005, "pos {i}");
+            assert!((got.vel[i] - s.vel[i]).abs() <= 0.005, "vel {i}");
+        }
+        assert!((got.heading - s.heading).abs() < 1e-4);
+        assert_eq!(got.action_ms, s.action_ms);
+        // Rounding again changes nothing: a relayed state stays the same.
+        assert_eq!(got.on_the_wire(), got);
+        assert_eq!(encode(&got), encode(&s));
+        // The f32 layout took 46 bytes for this state.
+        assert!(encode(&s).len() <= 26, "{} bytes", encode(&s).len());
+    }
+
+    #[test]
+    fn wire_state_limits() {
+        let mut s = walking();
+        s.vel = [500.0, -500.0, f32::NAN];
+        s.heading = 7.0 * std::f32::consts::PI;
+        s.action_ms = 0;
+        let got = s.on_the_wire();
+        assert_eq!(got.vel, [327.67, -327.67, 0.0]);
+        assert!((got.heading + std::f32::consts::PI).abs() < 1e-4);
+        // An old action stays old: its age is capped, not wrapped.
+        assert_eq!(got.time_ms - got.action_ms, 65_535);
+        assert_eq!(got.new_action(Some(0)), None);
+        // Whole numbers and centimetres come back exactly.
+        let e = PlayerState {
+            pos: [1.0, 2.5, -0.1],
+            ..Default::default()
+        };
+        assert_eq!(e.on_the_wire(), e);
     }
 
     #[test]

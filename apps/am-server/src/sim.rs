@@ -22,9 +22,9 @@ use crate::entities::{self, Host, Scope, SharedHub, Viewer};
 use crate::grid::Grid;
 use crate::{Inbound, Out, ServerConfig, Shared, perms};
 
-/// Players listed per state datagram: at most 51 bytes each, so a full one
+/// Players listed per state datagram: at most 44 bytes each, so a full one
 /// fits the ~1160 bytes a QUIC datagram is sure to carry.
-const STATES_PER_DATAGRAM: usize = 22;
+const STATES_PER_DATAGRAM: usize = 26;
 /// States of one player kept between two ticks: a burst after a stall
 /// sends only the newest few.
 const FRESH_KEEP: usize = 4;
@@ -2366,17 +2366,18 @@ mod tests {
 
     #[test]
     fn a_full_state_datagram_always_fits() {
-        // Every number at its longest encoding.
+        // Every number at its longest encoding; positions as far out as
+        // the server lets a state be.
         let s = am_protocol::PlayerState {
             seq: u32::MAX,
             time_ms: u32::MAX,
-            pos: [1.0; 3],
-            vel: [1.0; 3],
+            pos: [-am_protocol::limits::WORLD_EXTENT; 3],
+            vel: [-1000.0; 3],
             heading: 1.0,
             pose: u8::MAX,
             action: u8::MAX,
             action_seq: u8::MAX,
-            action_ms: u32::MAX,
+            action_ms: 0,
         };
         let d = am_protocol::ServerDatagram::States {
             tick: u32::MAX,
