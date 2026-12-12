@@ -1,3 +1,4 @@
+| `playerBadMovement(player, reason, detail)` | A player sent a move no player can make, with `[movement] check = "event"` or `"kick"`: `reason` is `invalid` (the state was refused), `speed` or `teleport`; `detail` has `distance` (metres), `seconds` and `speed` (m/s). See [movement checks](movement-checks.md) |
 # Scripting API (Lua, API version 1)
 
 AmericanM is a sandbox: the game gives the map and the players, and
