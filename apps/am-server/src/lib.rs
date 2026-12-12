@@ -98,6 +98,9 @@ pub(crate) struct Shared {
     /// UDP bytes sent and received over all connections, for `perf`.
     pub sent: std::sync::atomic::AtomicU64,
     pub received: std::sync::atomic::AtomicU64,
+    /// Datagrams to players dropped: their queue was full, or QUIC had no
+    /// room (congestion).
+    pub dropped: std::sync::atomic::AtomicU64,
 }
 
 pub struct ServerHandle {
@@ -163,6 +166,7 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
         password: cfg.password.clone(),
         sent: Default::default(),
         received: Default::default(),
+        dropped: Default::default(),
     });
     let (tx, rx) = std::sync::mpsc::channel();
     runtime.spawn(net::accept_loop(endpoint, shared.clone(), tx.clone()));

@@ -142,7 +142,7 @@ async fn session(
         r = read_control(recv, player, &inbound) => r,
         r = read_states(&conn, player, &inbound) => r,
         r = serve_files(&conn, &shared) => r,
-        r = write_out(send, &conn, out_rx) => r,
+        r = write_out(send, &conn, out_rx, &shared) => r,
         r = measure_ping(&conn, &ping, &shared, &mut counted) => r,
     };
     count_traffic(&conn, &shared, &mut counted);
@@ -257,6 +257,7 @@ async fn write_out(
     mut send: SendStream,
     conn: &Connection,
     mut out: tokio::sync::mpsc::Receiver<Out>,
+    shared: &Shared,
 ) -> String {
     while let Some(o) = out.recv().await {
         match o {
@@ -265,7 +266,13 @@ async fn write_out(
                     return "connection lost".into();
                 }
             }
-            Out::Datagram(d) => am_net::send_datagram(conn, &d),
+            Out::Datagram(d) => {
+                if !am_net::send_datagram(conn, &d) {
+                    shared
+                        .dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             Out::Close(reason) => {
                 let _ = write_frame(
                     &mut send,

@@ -45,3 +45,51 @@ WARN tick took 58.5 ms of 50.0: scripts 58.5 ms, entities 0.0 ms, joins 0.0 ms, 
 ```
 
 If `scripts` is the slow part, `resmon` shows which resource it is.
+
+## Load test
+
+`americanm load` joins many bots to a server. They stand in one place,
+each walking its own 2 m circle within `--spread` metres (30 by default),
+and each sends 20 states a second. It prints what the bots received and,
+with `--metrics`, the server's numbers for the same time. The bad-network
+options are the bot's: `--delay`, `--jitter`, `--loss`, `--reorder`,
+`--seed`. Run it against your own server only.
+
+```
+americanm-server --dir .\loadtest      # max_players = 256, [metrics] enabled = true
+americanm load 127.0.0.1:30120 --bots 128 --around 0,0,10 --secs 20 --metrics 127.0.0.1:30122
+```
+
+Results on one PC (release build, server and bots on loopback, 20 ticks a
+second, 20 s, 2026-12-12). "Bad network" is `--delay 80 --jitter 30
+--loss 3 --reorder 2`. "Missed" counts states a bot never received from
+another player: sequence numbers skipped between the ones it did receive.
+
+| Bots | Network | Tick avg | Tick max | Out per player | In per player | Missed | Dropped by server | Server CPU |
+|---|---|---|---|---|---|---|---|---|
+| 64 | clean | 0.55 ms | 0.62 ms | 49 KiB/s | 2.1 KiB/s | 0.0% | 0 | 9% of a core |
+| 64 | bad | 0.56 ms | 0.77 ms | 57 KiB/s | 2.0 KiB/s | 5.8% | 0 | 8% |
+| 128 | clean | 1.79 ms | 2.01 ms | 101 KiB/s | 2.1 KiB/s | 0.0% | 0 | 19% |
+| 128 | bad | 1.91 ms | 3.53 ms | 113 KiB/s | 2.1 KiB/s | 5.8% | 0 | 20% |
+
+The tick has 50 ms, so 128 players in one place use under 4% of it. What
+limits a crowd is bandwidth. Everyone sees everyone (up to 128), so the
+traffic out grows with the square of the players: 128 players in one place
+take about 13 MiB/s (100 Mbit/s) from the server, 0.8 Mbit/s for each of
+them. Spread over the map, each player gets only the players within
+`stream_radius`.
+
+What the test found and fixed:
+
+- **States lost between ticks.** The server forwarded only each player's
+  newest state per tick, so when two states came within one tick, the first
+  never reached anyone. That was 5% on a clean network and 24% with the
+  jitter above. Now every state that came since the last tick is forwarded,
+  oldest first (at most 4 per player). Missed states fell to 0% and 5.8%,
+  which is the loss and reordering asked for. It costs 2 to 15% more bytes.
+- **Warnings when many players leave at once.** Sending to a player whose
+  connection had just ended counted as a full queue: 5,000 "outbound queue
+  full" warnings when 128 bots left together. Now only a really full queue
+  warns.
+- **Dropped datagrams are counted:** `americanm_datagrams_dropped_total` in
+  the [metrics](metrics.md).

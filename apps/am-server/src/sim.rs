@@ -25,6 +25,9 @@ use crate::{Inbound, Out, ServerConfig, Shared, perms};
 /// Players listed per state datagram: at most 51 bytes each, so a full one
 /// fits the ~1160 bytes a QUIC datagram is sure to carry.
 const STATES_PER_DATAGRAM: usize = 22;
+/// States of one player kept between two ticks: a burst after a stall
+/// sends only the newest few.
+const FRESH_KEEP: usize = 4;
 /// Entity states per datagram: ~45 bytes each.
 const ENTITIES_PER_DATAGRAM: usize = 20;
 /// Most other players one player hears about.
@@ -58,6 +61,9 @@ struct Player {
     bucket: u32,
     /// When their recent movement flags were, for `kick` mode.
     flags: VecDeque<Instant>,
+    /// States accepted since the last tick, oldest first (at most
+    /// [`FRESH_KEEP`]).
+    fresh: Vec<PlayerState>,
     /// The entities this player was told about.
     scope: Scope,
     /// The players in this player's scope at the last tick.
@@ -702,6 +708,7 @@ impl Sim {
                 joined: Instant::now(),
                 bucket: 0,
                 flags: VecDeque::new(),
+                fresh: Vec::new(),
                 scope: Scope::default(),
                 seen: BTreeSet::new(),
                 ping,
@@ -794,9 +801,26 @@ impl Sim {
         }
     }
 
+    /// A datagram for a player, dropped (and counted) if their queue is
+    /// full: the next tick has newer data.
+    fn datagram(&self, id: PlayerId, d: ServerDatagram) {
+        if let Some(p) = self.players.get(&id)
+            && p.out.try_send(Out::Datagram(d)).is_err()
+        {
+            self.shared
+                .dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn send(&mut self, id: PlayerId, msg: ServerMsg) {
+        // A closed queue is a player whose connection just ended: their
+        // leaving is on its way.
         let full = match self.players.get(&id) {
-            Some(p) => p.out.try_send(Out::Msg(msg)).is_err(),
+            Some(p) => matches!(
+                p.out.try_send(Out::Msg(msg)),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            ),
             None => false,
         };
         // A client that cannot keep up is dropped rather than buffered
@@ -927,6 +951,10 @@ impl Sim {
         };
         if bad != Some(Bad::Invalid) {
             p.state = Some((s, now));
+            if p.fresh.len() >= FRESH_KEEP {
+                p.fresh.remove(0);
+            }
+            p.fresh.push(s);
             self.world_dirty = true;
         }
         if let Some(bad) = bad
@@ -1041,11 +1069,18 @@ impl Sim {
             let d2: f32 = (0..3).map(|i| (them.pos[i] - me.pos[i]).powi(2)).sum();
             if d2 <= range * range {
                 // Dropped if the queue is full: late voice is useless.
-                let _ = p.out.try_send(Out::Datagram(ServerDatagram::Voice {
-                    from: id,
-                    target,
-                    frame: frame.clone(),
-                }));
+                if p.out
+                    .try_send(Out::Datagram(ServerDatagram::Voice {
+                        from: id,
+                        target,
+                        frame: frame.clone(),
+                    }))
+                    .is_err()
+                {
+                    self.shared
+                        .dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1108,6 +1143,9 @@ impl Sim {
     /// Other players' states to each player, and scope changes.
     fn sync_players(&mut self) {
         if self.players.len() < 2 {
+            for p in self.players.values_mut() {
+                p.fresh.clear();
+            }
             return;
         }
         // One grid a routing bucket: players only see their own bucket.
@@ -1140,11 +1178,20 @@ impl Sim {
             if now != p.seen {
                 scope_changes.push((*id, now));
             }
-            for chunk in near.chunks(STATES_PER_DATAGRAM) {
-                let players = chunk
-                    .iter()
-                    .filter_map(|o| self.players[o].state.map(|(s, _)| (*o, s)))
-                    .collect();
+            // Every state that came since the last tick, oldest first, so
+            // none is lost when two come within one tick; else the newest
+            // again (clients take a player as gone without states).
+            let mut entries = Vec::with_capacity(near.len());
+            for o in &near {
+                let other = &self.players[o];
+                if other.fresh.is_empty() {
+                    entries.extend(other.state.map(|(s, _)| (*o, s)));
+                } else {
+                    entries.extend(other.fresh.iter().map(|s| (*o, *s)));
+                }
+            }
+            for chunk in entries.chunks(STATES_PER_DATAGRAM) {
+                let players = chunk.to_vec();
                 sends.push((
                     *id,
                     ServerDatagram::States {
@@ -1154,9 +1201,12 @@ impl Sim {
                 ));
             }
         }
+        for p in self.players.values_mut() {
+            p.fresh.clear();
+        }
         for (id, d) in sends {
             // Dropped if the queue is full: the next tick has newer data.
-            let _ = self.players[&id].out.try_send(Out::Datagram(d));
+            self.datagram(id, d);
         }
         for (id, now) in scope_changes {
             let Some(p) = self.players.get_mut(&id) else {
@@ -1298,9 +1348,7 @@ impl Sim {
             self.send(id, m);
         }
         for (id, d) in datagrams {
-            if let Some(p) = self.players.get(&id) {
-                let _ = p.out.try_send(Out::Datagram(d));
-            }
+            self.datagram(id, d);
         }
         let player = |p: Option<PlayerId>| p.map_or(Value::Nil, |p| Value::Int(i64::from(p)));
         for (id, owner, old) in owner_events {
@@ -1896,6 +1944,10 @@ impl Sim {
             inbound_messages_total: t.inbound,
             network_sent_bytes_total: net.0,
             network_received_bytes_total: net.1,
+            datagrams_dropped_total: self
+                .shared
+                .dropped
+                .load(std::sync::atomic::Ordering::Relaxed),
             players: self.players.len() as u64,
             max_players: u64::from(self.cfg.max_players),
             resources: self
