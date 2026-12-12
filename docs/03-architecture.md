@@ -50,8 +50,12 @@ user works today.
 ## 3.4 Networking
 
 - QUIC through quinn on one UDP port (default 30120). A reliable control stream carries
-  postcard frames; unreliable datagrams carry state (≤34 bytes per update); one
-  stream is used per file download.
+  postcard frames; unreliable datagrams carry state; one stream is used per file
+  download.
+- A walking player's state is 26 bytes on the wire (at most 39; 46 before
+  protocol 16): positions in whole centimetres and velocity in cm/s as varints,
+  the heading in 2 bytes (1/65536 of a turn), and the action's age instead of its
+  time. The server relays up to 26 players' states in one datagram.
 - Servers use a stable self-signed certificate. Clients pin its BLAKE3 fingerprint on
   first contact and refuse a change.
 - Join: `Hello` (version, name, password, public key) → `Challenge(nonce)` →
