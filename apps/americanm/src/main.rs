@@ -102,6 +102,10 @@ enum Cmd {
         /// landing actions (the tour sends them with its hops).
         #[arg(long, conflicts_with_all = ["tour", "car"], value_parser = parse_jump_every)]
         jump_every: Option<f32>,
+        /// Die every this many seconds (lying still, health 0, for
+        /// [`bot::DEAD_FOR`]), then come back: shows deaths in the games.
+        #[arg(long, conflicts_with_all = ["tour", "car"], value_parser = parse_jump_every)]
+        die_every: Option<f32>,
         /// Hold back each datagram the bot sends this many milliseconds.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=10_000))]
         delay: u32,
@@ -423,6 +427,7 @@ fn main() -> Result<()> {
             speed,
             tour,
             jump_every,
+            die_every,
             delay,
             jitter,
             loss,
@@ -446,6 +451,7 @@ fn main() -> Result<()> {
                     speed,
                     tour,
                     jump_every,
+                    die_every,
                     impair: netem::Impair {
                         delay_ms: delay,
                         jitter_ms: jitter,

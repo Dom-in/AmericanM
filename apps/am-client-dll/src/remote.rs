@@ -118,6 +118,8 @@ struct State {
     circle: Option<([f32; 3], std::time::Instant)>,
     /// The leading stand-in's last sample of the player.
     lead: Option<Sample>,
+    /// Players whose game says they are dead.
+    dead: std::collections::HashSet<u32>,
     notes: Vec<String>,
 }
 
@@ -145,6 +147,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         stand_in_key: None,
         circle: None,
         lead: None,
+        dead: std::collections::HashSet::new(),
         notes: Vec::new(),
     });
     f(s)
@@ -162,9 +165,23 @@ pub fn states(players: impl IntoIterator<Item = (u32, u32, Target)>) {
     });
 }
 
+/// A player died or came back, as their game said.
+pub fn vitals(id: u32, dead: bool) {
+    with(|s| {
+        if dead {
+            s.dead.insert(id);
+        } else {
+            s.dead.remove(&id);
+        }
+    });
+}
+
 /// A player left the server.
 pub fn left(id: u32) {
-    with(|s| s.forget(id));
+    with(|s| {
+        s.forget(id);
+        s.dead.remove(&id);
+    });
 }
 
 /// The session ended: nobody is left.
@@ -455,6 +472,24 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 }
                 // Not moved until seen drawn.
                 Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
+                // Dead: the character goes (setting a character's health to
+                // 0 doesn't make the game kill it, #16) and a new one is made
+                // where the player comes back.
+                Some(&ped) if s.dead.contains(&id) => {
+                    if s.seated.remove(&id).is_some() {
+                        // SAFETY: a character we made, on the main thread.
+                        unsafe { crate::vehicles::unseat(ped) };
+                    }
+                    teleport(ped, [0.0, 0.0, -500.0]);
+                    s.peds.remove(&id);
+                    s.placed.remove(&id);
+                    s.ordered.remove(&id);
+                    s.speeds.remove(&id);
+                    s.tries.remove(&id);
+                    s.notes.push(format!(
+                        "player {id} died: character hidden until they are back"
+                    ));
+                }
                 Some(&ped) => {
                     // Played back a little in the past, between real states.
                     let at = now.duration_since(s.clock).as_secs_f64();
@@ -609,6 +644,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 // Not before the world around the player has streamed in,
                 // not out of it, and not past the tries.
                 None if !settled
+                    || s.dead.contains(&id)
                     || !near(t.pos)
                     || s.tries.get(&id).copied().unwrap_or(0) >= MAX_TRIES => {}
                 None => {
