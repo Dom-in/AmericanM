@@ -233,25 +233,35 @@ struct Motion {
 
 impl StateSender {
     pub fn send(&self, pos: [f32; 3], vel: [f32; 3], heading: f32) {
+        let state = self.state(pos, vel, heading);
+        self.send_datagram(&ClientDatagram::State(state));
+    }
+
+    /// The next state, numbered and timed now, without sending it: for a
+    /// caller that sends it later ([`Self::send_datagram`]), such as a test
+    /// bot holding it back like a slow network would.
+    pub fn state(&self, pos: [f32; 3], vel: [f32; 3], heading: f32) -> PlayerState {
         let seq = self
             .seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
         let m = *self.motion.lock().unwrap_or_else(|e| e.into_inner());
-        am_net::send_datagram(
-            &self.conn,
-            &ClientDatagram::State(PlayerState {
-                seq,
-                time_ms: clock_ms(),
-                pos,
-                vel,
-                heading,
-                pose: m.pose,
-                action: m.action,
-                action_seq: m.action_seq,
-                action_ms: m.action_ms,
-            }),
-        );
+        PlayerState {
+            seq,
+            time_ms: clock_ms(),
+            pos,
+            vel,
+            heading,
+            pose: m.pose,
+            action: m.action,
+            action_seq: m.action_seq,
+            action_ms: m.action_ms,
+        }
+    }
+
+    /// Sends a datagram as it is.
+    pub fn send_datagram(&self, d: &ClientDatagram) {
+        am_net::send_datagram(&self.conn, d);
     }
 
     /// The pose ([`am_protocol::pose`] bits) the next states carry.
