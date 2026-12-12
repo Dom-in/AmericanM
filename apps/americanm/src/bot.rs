@@ -29,6 +29,8 @@ pub struct Options {
     /// Run [`TOUR`] once round `around`, then leave (instead of walking
     /// for ever).
     pub tour: bool,
+    /// Hop every this many seconds while walking, sending jump actions.
+    pub jump_every: Option<f32>,
     /// Every other player's state received, as CSV.
     pub log: Option<std::path::PathBuf>,
 }
@@ -112,14 +114,10 @@ pub fn tour_at(center: [f32; 3], t: f32) -> Option<([f32; 3], [f32; 3], f32, &'s
                 heading += std::f32::consts::TAU * into / p.secs;
             }
             if p.hop > 0.0 {
-                // A ballistic hop each second: up and down in 0.7 s.
-                let s = into.fract();
-                const UP: f32 = 0.7;
-                if s < UP {
-                    let g = 8.0 * p.hop / (UP * UP);
-                    let v0 = g * UP / 2.0;
-                    pos[2] += v0 * s - g * s * s / 2.0;
-                    vel[2] = v0 - g * s;
+                // A hop each second.
+                if let Some((dz, vz)) = hop(into.fract(), p.hop) {
+                    pos[2] += dz;
+                    vel[2] = vz;
                 }
             }
             let heading = (heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
@@ -134,6 +132,19 @@ pub fn tour_at(center: [f32; 3], t: f32) -> Option<([f32; 3], [f32; 3], f32, &'s
         start += p.secs;
     }
     None
+}
+
+/// How long a hop is in the air, in seconds.
+pub const HOP_TIME: f32 = 0.7;
+
+/// A ballistic hop `height` metres high, `s` seconds after it started:
+/// height above the ground and vertical speed; `None` once it landed.
+pub fn hop(s: f32, height: f32) -> Option<(f32, f32)> {
+    (0.0..HOP_TIME).contains(&s).then(|| {
+        let g = 8.0 * height / (HOP_TIME * HOP_TIME);
+        let v0 = g * HOP_TIME / 2.0;
+        (v0 * s - g * s * s / 2.0, v0 - g * s)
+    })
 }
 
 /// Milliseconds since 1970, to line up both PCs' logs.
@@ -196,7 +207,10 @@ pub fn run(
             Some(path) => {
                 use std::io::Write;
                 let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-                writeln!(f, "unix_ms,player,seq,x,y,z,vx,vy,vz,heading")?;
+                writeln!(
+                    f,
+                    "unix_ms,player,seq,x,y,z,vx,vy,vz,heading,pose,action,action_seq,action_ms"
+                )?;
                 println!("logging what arrives to {}", path.display());
                 Some(f)
             }
@@ -218,7 +232,7 @@ pub fn run(
                     for (id, st) in &others {
                         let _ = writeln!(
                             f,
-                            "{at},{id},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4}",
+                            "{at},{id},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{},{},{},{}",
                             st.seq,
                             st.pos[0],
                             st.pos[1],
@@ -226,7 +240,11 @@ pub fn run(
                             st.vel[0],
                             st.vel[1],
                             st.vel[2],
-                            st.heading
+                            st.heading,
+                            st.pose,
+                            st.action,
+                            st.action_seq,
+                            st.action_ms
                         );
                     }
                     let _ = f.flush();
@@ -257,6 +275,7 @@ pub fn run(
         let car_id: Arc<Mutex<Option<am_protocol::EntityId>>> = Arc::new(Mutex::new(None));
         let car_seen = car_id.clone();
         let tour = o.tour && car.is_none();
+        let jump_every = o.jump_every.filter(|_| car.is_none() && !tour);
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let start = Instant::now();
@@ -264,6 +283,7 @@ pub fn run(
             let mut announced = false;
             let mut seq = 0u32;
             let mut phase = "";
+            let mut in_air = false;
             // The tour runs round where the bot started.
             let tour_center = *target.lock().unwrap();
             while !sender.closed() {
@@ -285,8 +305,33 @@ pub fn run(
                     }
                     (pos, vel, heading)
                 } else {
-                    orbit_at(center, radius, speed, t)
+                    let (mut pos, mut vel, heading) = orbit_at(center, radius, speed, t);
+                    if let Some((dz, vz)) = jump_every.and_then(|every| hop(t % every, 0.6)) {
+                        pos[2] += dz;
+                        vel[2] = vz;
+                    }
+                    (pos, vel, heading)
                 };
+                let ground = if tour {
+                    tour_center.unwrap_or(center)
+                } else {
+                    center
+                }[2];
+                // Leaving the ground is a jump, coming back a landing.
+                let airborne = car.is_none() && (vel[2] > 0.0 || pos[2] > ground + 0.01);
+                if airborne != in_air {
+                    in_air = airborne;
+                    sender.set_pose(if airborne {
+                        am_protocol::pose::IN_AIR
+                    } else {
+                        0
+                    });
+                    sender.act(if airborne {
+                        am_protocol::action::JUMP
+                    } else {
+                        am_protocol::action::LAND
+                    });
+                }
                 let state = |seq| am_protocol::EntityState {
                     seq,
                     pos,

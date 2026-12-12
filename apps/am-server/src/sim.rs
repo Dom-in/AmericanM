@@ -22,9 +22,9 @@ use crate::entities::{self, Host, Scope, SharedHub, Viewer};
 use crate::grid::Grid;
 use crate::{Inbound, Out, ServerConfig, Shared, perms};
 
-/// Players listed per state datagram: at most 43 bytes each, so a full one
+/// Players listed per state datagram: at most 51 bytes each, so a full one
 /// fits the ~1160 bytes a QUIC datagram is sure to carry.
-const STATES_PER_DATAGRAM: usize = 24;
+const STATES_PER_DATAGRAM: usize = 22;
 /// Entity states per datagram: ~45 bytes each.
 const ENTITIES_PER_DATAGRAM: usize = 20;
 /// Most other players one player hears about.
@@ -2183,13 +2183,18 @@ mod tests {
             pos: [1.0; 3],
             vel: [1.0; 3],
             heading: 1.0,
+            pose: u8::MAX,
+            action: u8::MAX,
+            action_seq: u8::MAX,
+            action_ms: u32::MAX,
         };
         let d = am_protocol::ServerDatagram::States {
             tick: u32::MAX,
             players: vec![(u32::MAX, s); super::STATES_PER_DATAGRAM],
         };
         // QUIC starts at 1200-byte packets, less its own headers.
-        assert!(am_protocol::encode(&d).len() <= 1160);
+        let len = am_protocol::encode(&d).len();
+        assert!(len <= 1160, "{len} bytes");
     }
 
     #[test]

@@ -17,6 +17,7 @@ fn states() -> ServerDatagram {
                     pos: [-1820.0 + f, -2004.0 - f, 4.9],
                     vel: [1.5, -0.5, 0.0],
                     heading: f * 0.1,
+                    ..Default::default()
                 },
             )
         })
