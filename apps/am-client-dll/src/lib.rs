@@ -71,6 +71,8 @@ mod natives;
 #[cfg(windows)]
 mod npc;
 #[cfg(windows)]
+mod objects;
+#[cfg(windows)]
 mod pausemouse;
 #[cfg(windows)]
 mod peds;
@@ -723,6 +725,9 @@ pub fn run() {
                                     for n in vehicles::take_notes() {
                                         notes_log.line(&format!("vehicles: {n}"));
                                     }
+                                    for n in objects::take_notes() {
+                                        notes_log.line(&format!("objects: {n}"));
+                                    }
                                     for n in peds::take_notes() {
                                         notes_log.line(&format!("peds: {n}"));
                                     }
@@ -1280,6 +1285,8 @@ fn session(
         #[cfg(windows)]
         vehicles::set_session(Some((mirror.clone(), s.player_id)));
         peds::set_session(Some((mirror.clone(), s.player_id)));
+        #[cfg(windows)]
+        objects::set_session(Some((mirror.clone(), s.player_id)));
         let view = Arc::new(Mutex::new(GameView {
             server_id: s.player_id,
             ..Default::default()
@@ -1548,6 +1555,8 @@ fn session(
         #[cfg(windows)]
         vehicles::set_session(None);
         peds::set_session(None);
+        #[cfg(windows)]
+        objects::set_session(None);
         conn.close(0u32.into(), b"left");
         Ok::<_, Box<dyn std::error::Error>>((end, then))
     })
