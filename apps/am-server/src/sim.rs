@@ -99,6 +99,18 @@ struct Bans {
     bans: BTreeSet<String>,
 }
 
+/// Counters since the server started (the metrics'; `Stats` is `perf`'s).
+#[derive(Default)]
+struct Totals {
+    started: Option<Instant>,
+    ticks: u64,
+    tick_time: Duration,
+    /// The slowest tick since the last publish.
+    tick_max: Duration,
+    inbound: u64,
+    published: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Stats {
     ticks: u64,
@@ -133,10 +145,16 @@ pub struct Sim {
     weather: String,
     world_sent: Instant,
     stats: Stats,
-    /// How long each resource's scripts ran since `resmon` last showed it
-    /// (an export call counts for its caller).
+    /// How long each resource's scripts ran since the server started (an
+    /// export call counts for its caller).
     script_time: BTreeMap<String, Duration>,
+    /// `script_time` when `resmon` last showed it, and when.
+    script_shown: BTreeMap<String, Duration>,
     script_since: Instant,
+    /// Since the server started, for the metrics.
+    totals: Totals,
+    /// Where the metrics are published, if they are on.
+    metrics: Option<crate::metrics::SharedSnapshot>,
     quit: bool,
     /// ConVars and state bags, shared by every resource.
     store: SharedStore,
@@ -377,7 +395,13 @@ impl Sim {
                 ..Default::default()
             },
             script_time: BTreeMap::new(),
+            script_shown: BTreeMap::new(),
             script_since: Instant::now(),
+            totals: Totals {
+                started: Some(Instant::now()),
+                ..Totals::default()
+            },
+            metrics: None,
             quit: false,
             store,
             hub: SharedHub::default(),
@@ -405,6 +429,7 @@ impl Sim {
             {
                 Ok(msg) => {
                     self.stats.inbound += 1;
+                    self.totals.inbound += 1;
                     self.handle(msg);
                     if Instant::now() < next {
                         continue;
@@ -419,6 +444,17 @@ impl Sim {
             self.stats.ticks += 1;
             self.stats.tick_total += spent;
             self.stats.tick_max = self.stats.tick_max.max(spent);
+            self.totals.ticks += 1;
+            self.totals.tick_time += spent;
+            self.totals.tick_max = self.totals.tick_max.max(spent);
+            if self.metrics.is_some()
+                && self
+                    .totals
+                    .published
+                    .is_none_or(|t| t.elapsed() >= crate::metrics::PUBLISH_EVERY)
+            {
+                self.publish_metrics();
+            }
             next += period;
             // Fell behind (debugger, overload): skip ticks rather than burst.
             if next < Instant::now() {
@@ -1696,6 +1732,65 @@ impl Sim {
 
     // ----- console -----
 
+    /// Publishes the metrics to `snapshot` from now on (`[metrics]`).
+    pub fn publish_metrics_to(&mut self, snapshot: crate::metrics::SharedSnapshot) {
+        self.metrics = Some(snapshot);
+    }
+
+    /// What the metrics say now.
+    fn metrics_snapshot(&self) -> crate::metrics::Snapshot {
+        let net = self.net_totals();
+        let (cpu, memory) = crate::metrics::process();
+        let t = &self.totals;
+        crate::metrics::Snapshot {
+            version: am_shared::VERSION.into(),
+            uptime_seconds: t.started.map_or(0.0, |s| s.elapsed().as_secs_f64()),
+            ticks_total: t.ticks,
+            tick_seconds_total: t.tick_time.as_secs_f64(),
+            tick_max_seconds: t.tick_max.as_secs_f64(),
+            tick_rate: self.cfg.tick_rate,
+            inbound_messages_total: t.inbound,
+            network_sent_bytes_total: net.0,
+            network_received_bytes_total: net.1,
+            players: self.players.len() as u64,
+            max_players: u64::from(self.cfg.max_players),
+            resources: self
+                .order
+                .iter()
+                .map(|r| {
+                    let res = &self.running[r];
+                    crate::metrics::ResourceStat {
+                        name: r.clone(),
+                        memory_bytes: (res.lua.memory_used()
+                            + res
+                                .js
+                                .as_ref()
+                                .map_or(0, am_script_js::JsResource::memory_used))
+                            as u64,
+                        script_seconds_total: self
+                            .script_time
+                            .get(r)
+                            .map_or(0.0, Duration::as_secs_f64),
+                    }
+                })
+                .collect(),
+            cpu_seconds_total: cpu,
+            memory_bytes: memory,
+        }
+    }
+
+    fn publish_metrics(&mut self) {
+        let Some(shared) = &self.metrics else {
+            return;
+        };
+        let s = self.metrics_snapshot();
+        if let Ok(mut g) = shared.lock() {
+            *g = s;
+        }
+        self.totals.tick_max = Duration::ZERO;
+        self.totals.published = Some(Instant::now());
+    }
+
     /// The server's UDP byte totals so far: (sent, received).
     fn net_totals(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1914,10 +2009,9 @@ impl Sim {
                     .order
                     .iter()
                     .map(|r| {
-                        let ms = self
-                            .script_time
-                            .get(r)
-                            .map_or(0.0, |d| d.as_secs_f64() * 1e3);
+                        let total = self.script_time.get(r).copied().unwrap_or_default();
+                        let shown = self.script_shown.get(r).copied().unwrap_or_default();
+                        let ms = total.saturating_sub(shown).as_secs_f64() * 1e3;
                         let res = &self.running[r];
                         let mem = res.lua.memory_used()
                             + res
@@ -1935,7 +2029,7 @@ impl Sim {
                         mem as f64 / (1 << 20) as f64
                     );
                 }
-                self.script_time.clear();
+                self.script_shown.clone_from(&self.script_time);
                 self.script_since = Instant::now();
             }
             "perf" => {

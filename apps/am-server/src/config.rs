@@ -38,6 +38,28 @@ pub struct ServerConfig {
     pub master: Option<String>,
     /// Remote console; off unless it has a password.
     pub rcon: RconConfig,
+    /// Numbers for dashboards over HTTP; off unless enabled.
+    pub metrics: MetricsConfig,
+}
+
+/// The metrics listener (`docs/metrics.md`): read-only numbers, no
+/// commands, no player names or keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    /// TCP address to listen on. Keep it on 127.0.0.1 unless the port is
+    /// firewalled to your own addresses: anyone who reaches it reads it.
+    pub bind: SocketAddr,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:30122".parse().unwrap(),
+        }
+    }
 }
 
 /// Remote console (`docs/rcon.md`).
@@ -158,6 +180,7 @@ impl Default for ServerConfig {
             lan: true,
             master: None,
             rcon: RconConfig::default(),
+            metrics: MetricsConfig::default(),
         }
     }
 }
@@ -242,6 +265,12 @@ weather = "SUNNY"
 # password = "a-long-random-password"
 bind = "127.0.0.1:30121"
 
+# Numbers for dashboards: http://127.0.0.1:30122/ shows them, /metrics is
+# for Prometheus (docs/metrics.md). Read-only; keep it on 127.0.0.1 too.
+[metrics]
+enabled = false
+bind = "127.0.0.1:30122"
+
 [permissions.principals]
 # Players are identified by their key; `players` on the console shows it.
 # "key:0123456789abcdef" = ["admin"]
@@ -260,6 +289,8 @@ mod tests {
         assert_eq!(c.ensure, ["hello"]);
         assert_eq!(c.permissions.groups["admin"], ["command"]);
         assert!(c.rcon.enabled().is_none(), "rcon is off by default");
+        assert!(!c.metrics.enabled, "metrics are off by default");
+        assert!(c.metrics.bind.ip().is_loopback());
     }
 
     #[test]

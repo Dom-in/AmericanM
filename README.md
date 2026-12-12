@@ -48,6 +48,7 @@ americanm update                                  # a newer signed release? `--i
 
 americanm-server --dir .\myserver --init          # example server.toml and `hello` resource
 americanm-server --dir .\myserver                 # console: help, status, players, kick, ban, restart <res>, perf, quit
+# [metrics] enabled = true in server.toml: dashboard at http://127.0.0.1:30122/, /metrics for Prometheus (docs/metrics.md)
 $env:AMERICANM_RCON_PASSWORD = "..." ; americanm rcon 127.0.0.1 status   # remote console; set [rcon] password first
 americanm servers add 127.0.0.1:30120 ; americanm servers list
 americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello

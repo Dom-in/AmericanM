@@ -28,6 +28,15 @@ tracing-subscriber.workspace = true
 rand.workspace = true
 hex.workspace = true
 blake3.workspace = true
+serde_json.workspace = true
+
+# The process's CPU time and memory, for the metrics.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 am-client-core.workspace = true
