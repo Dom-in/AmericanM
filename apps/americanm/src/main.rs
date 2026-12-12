@@ -99,6 +99,13 @@ enum Cmd {
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Update AmericanM itself from its signed GitHub releases. Without
+    /// `--install` it only says whether there is a newer version.
+    Update {
+        /// Download, verify and install the newer version.
+        #[arg(long)]
+        install: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -225,6 +232,58 @@ impl Ctx {
     }
 }
 
+/// The folder AmericanM runs from (the launcher with the server, the
+/// client DLL and `dotnet\`), which updates replace files in.
+fn install_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_owned)
+}
+
+/// A build from a release, not from source: `cargo build` puts the
+/// launcher under `target\`, which updates must never write into.
+fn from_release(dir: &Path) -> bool {
+    !dir.components().any(|c| c.as_os_str() == "target")
+}
+
+fn self_update(install: bool) -> Result<()> {
+    use am_updater::selfupdate;
+    let current = am_shared::VERSION;
+    let Some(update) = selfupdate::check(current, selfupdate::RELEASE_KEYS)? else {
+        println!("AmericanM {current} is the newest version.");
+        return Ok(());
+    };
+    let m = &update.manifest;
+    println!(
+        "AmericanM {} is out (this is {current}): {}",
+        m.version, update.page
+    );
+    let notes = update.notes.trim();
+    if !notes.is_empty() {
+        for line in notes.lines().take(20) {
+            println!("  {line}");
+        }
+    }
+    if !install {
+        println!("`americanm update --install` installs it.");
+        return Ok(());
+    }
+    let dir = install_dir().context("where AmericanM runs from is not known")?;
+    if !from_release(&dir) {
+        bail!(
+            "this AmericanM was built from source ({}): update it with `git pull` and `cargo build --release`",
+            dir.display()
+        );
+    }
+    let mb = m.package.size as f64 / (1 << 20) as f64;
+    println!("downloading {} ({mb:.1} MB)...", m.package.name);
+    let files = selfupdate::install(&update, &dir, |_| {})?;
+    println!(
+        "AmericanM {} installed ({} files). Start it again to use it.",
+        m.version,
+        files.len()
+    );
+    Ok(())
+}
+
 fn gpu() -> (Vec<am_gpu::AdapterInfo>, Option<am_gpu::Recommendation>) {
     let list = am_gpu::enumerate().unwrap_or_default();
     let rec = am_gpu::recommend(&list);
@@ -233,8 +292,14 @@ fn gpu() -> (Vec<am_gpu::AdapterInfo>, Option<am_gpu::Recommendation>) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Cmd::Rcon { address, command } = &cli.cmd {
-        return rcon(address, command);
+    // What the last update replaced (kept while it was running).
+    if let Some(dir) = install_dir().filter(|d| from_release(d)) {
+        am_updater::selfupdate::remove_old_files(&dir);
+    }
+    match &cli.cmd {
+        Cmd::Rcon { address, command } => return rcon(address, command),
+        Cmd::Update { install } => return self_update(*install),
+        _ => {}
     }
     let mut ctx = Ctx::load()?;
     match cli.cmd {
@@ -250,7 +315,7 @@ fn main() -> Result<()> {
         } => launch(&mut ctx, connect, dry_run, single_player, probe, language),
         Cmd::Servers { what } => servers(&mut ctx, what),
         Cmd::Connect { address } => connect(&mut ctx, &address),
-        Cmd::Rcon { .. } => unreachable!("handled above"),
+        Cmd::Rcon { .. } | Cmd::Update { .. } => unreachable!("handled above"),
         Cmd::Bot {
             address,
             name,

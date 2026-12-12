@@ -3,12 +3,15 @@
 //! * [`github`]: releases and the newest commit of an upstream repository.
 //! * [`download`]: a release asset fetched to disk, its size and SHA-256
 //!   checked against what GitHub publishes before anything uses it.
+//! * [`selfupdate`]: AmericanM's own releases: a signed manifest, the
+//!   package it names, and the swap into the launcher's folder.
 //! * [`store`]: versioned installs. Each version is extracted into its own
 //!   folder through a staging folder, so a failed install never touches
 //!   the current one; the previous versions stay for rollback.
 
 pub mod download;
 pub mod github;
+pub mod selfupdate;
 pub mod store;
 
 #[derive(Debug, thiserror::Error)]

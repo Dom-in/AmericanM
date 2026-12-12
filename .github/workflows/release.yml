@@ -1,0 +1,58 @@
+name: Release
+
+# A tag `v<version>` (the workspace version) builds the Windows package,
+# writes and signs its manifest, and publishes the three as a release that
+# `americanm update` installs. The signing key is the repository secret
+# AMERICANM_RELEASE_KEY; its public half must be in
+# am_updater::selfupdate::RELEASE_KEYS, or signing refuses.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build, sign, publish (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: The tag is the workspace version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} is not v$version (Cargo.toml)" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build dotnet/AmericanM.Runtime -c Release -o target/dotnet
+      - run: cargo build --release -p americanm -p am-server -p am-client-dll -p am-updater
+      - name: Package
+        shell: pwsh
+        run: |
+          $dist = "target/dist"
+          New-Item -ItemType Directory -Force "$dist/dotnet" | Out-Null
+          foreach ($f in "americanm.exe", "americanm-server.exe", "americanm_client.dll") {
+            Copy-Item "target/release/$f" $dist
+          }
+          Copy-Item target/dotnet/* "$dist/dotnet" -Recurse
+          Copy-Item LICENSE, README.md $dist
+          Compress-Archive -Path "$dist/*" -DestinationPath "target/americanm-$env:VERSION-windows-x64.zip"
+      - name: Manifest and signature
+        env:
+          AMERICANM_RELEASE_KEY: ${{ secrets.AMERICANM_RELEASE_KEY }}
+        run: |
+          target/release/americanm-release manifest target/americanm-${{ env.VERSION }}-windows-x64.zip ${{ env.VERSION }}
+          target/release/americanm-release sign target/americanm-manifest.json
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create ${{ github.ref_name }} --generate-notes --title "AmericanM ${{ env.VERSION }}"
+          target/americanm-${{ env.VERSION }}-windows-x64.zip
+          target/americanm-manifest.json
+          target/americanm-manifest.json.sig
