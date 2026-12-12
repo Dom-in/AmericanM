@@ -19,8 +19,8 @@ components added after `BeginTextCommandSetBlipName`, and
 `AddTextComponentSubstringPlainText` add text the same way. Numbers are
 added as text.
 
-**Not shown in the game yet:** the name is kept with the blip until the
-map can show it.
+The name is given to the game's own blip, the way the game's natives name
+a blip. A blip keeps its name when its style changes.
 
 ## Parameters
 
