@@ -330,6 +330,7 @@ fn tick() {
         };
         crate::vehicles::tick(IMAGE.load(Ordering::Acquire), settled(), &move_entity);
         crate::peds::tick(IMAGE.load(Ordering::Acquire), settled(), &move_entity);
+        crate::objects::tick(IMAGE.load(Ordering::Acquire), settled(), &move_entity);
     }
 }
 
