@@ -74,10 +74,25 @@ another player: sequence numbers skipped between the ones it did receive.
 
 The tick has 50 ms, so 128 players in one place use under 4% of it. What
 limits a crowd is bandwidth. Everyone sees everyone (up to 128), so the
-traffic out grows with the square of the players: 128 players in one place
-take about 13 MiB/s (100 Mbit/s) from the server, 0.8 Mbit/s for each of
-them. Spread over the map, each player gets only the players within
-`stream_radius`.
+traffic out grows with the square of the players. Spread over the map,
+each player gets only the players within `stream_radius`.
+
+Protocol 16 and the slower rates for far players (same test, 30 s,
+clean network). "Spread" is `--spread`: 30 m puts everyone within 100 m
+of each other, 400 m spreads them over the stream radius.
+
+| Bots | Spread | Tick avg | Out per player | Before | Server CPU |
+|---|---|---|---|---|---|
+| 64 | 30 m | 0.55 ms | 31 KiB/s | 49 KiB/s | 8% of a core |
+| 128 | 30 m | 1.87 ms | 64 KiB/s | 101 KiB/s | 21% |
+| 64 | 400 m | 0.46 ms | 7.7 KiB/s | | 7% |
+| 128 | 400 m | 1.39 ms | 15 KiB/s | | 13% |
+
+- Smaller states cut a crowd's traffic by about 37%. 128 players in one place
+  now take about 8 MiB/s (64 Mbit/s) from the server, 0.5 Mbit/s each.
+- Spread out, players more than 100 m apart come at 10 or 5 states a second.
+  So "missed" reads about 63% there: those states are skipped on purpose,
+  not lost.
 
 What the test found and fixed:
 
