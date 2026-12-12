@@ -204,6 +204,13 @@ impl ControlSender {
     }
 }
 
+/// Milliseconds on this process's clock, for `PlayerState::time_ms`.
+fn clock_ms() -> u32 {
+    static START: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u32
+}
+
 /// Sends this player's state as datagrams; cheap to clone, usable from any
 /// thread (sending never blocks).
 #[derive(Clone)]
@@ -222,6 +229,7 @@ impl StateSender {
             &self.conn,
             &ClientDatagram::State(PlayerState {
                 seq,
+                time_ms: clock_ms(),
                 pos,
                 vel,
                 heading,

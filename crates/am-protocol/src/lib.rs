@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -405,6 +405,10 @@ impl WorldState {
 pub struct PlayerState {
     /// Increases with every update; older ones are dropped.
     pub seq: u32,
+    /// When it was true, in milliseconds on the sender's own clock (any
+    /// start, wraps round): receivers space states by it, not by when the
+    /// network delivered them.
+    pub time_ms: u32,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub heading: f32,
@@ -688,12 +692,13 @@ mod tests {
         assert_eq!(decode::<ClientMsg>(&bytes).unwrap(), msg);
         let d = ClientDatagram::State(PlayerState {
             seq: 9,
+            time_ms: 70_000,
             pos: [1.0, 2.0, 3.0],
             vel: [0.0; 3],
             heading: 1.5,
         });
         assert_eq!(decode::<ClientDatagram>(&encode(&d)).unwrap(), d);
-        assert!(encode(&d).len() <= 34);
+        assert!(encode(&d).len() <= 37);
     }
 
     #[test]

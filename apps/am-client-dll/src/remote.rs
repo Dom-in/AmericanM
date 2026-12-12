@@ -57,19 +57,11 @@ pub struct Target {
     pub heading: f32,
 }
 
-/// After this long (s) without a state, a character stops walking.
-const STALE: f32 = 1.0;
+/// A player whose states stopped coming this long ago is gone from here
+/// (out of range, or left): the server sends nothing to say so.
+const GONE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long getting in or out of a car holds before it can change back.
 const SEAT_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
-
-/// How fast (m/s, horizontal) a character's walk plays: its player's
-/// speed, or none once the states have stopped coming.
-fn walk_speed(t: &Target, age: f32) -> f32 {
-    if age > STALE {
-        return 0.0;
-    }
-    t.vel[0].hypot(t.vel[1])
-}
 
 /// Per second, the share of the way a shown walk speed moves to the
 /// latest one: states come 20 times a second with noisy speeds (a 1.4 m/s
@@ -86,8 +78,10 @@ fn smooth_speed(shown: f32, latest: f32, dt: f32) -> f32 {
 }
 
 struct State {
-    /// Latest state of every remote player the server listed last.
+    /// Latest state of every remote player near enough to be sent.
     wanted: HashMap<u32, Target>,
+    /// When each one's last state came.
+    heard: HashMap<u32, std::time::Instant>,
     /// Characters we made, per remote player.
     peds: HashMap<u32, usize>,
     /// Where each character was last put. Characters are not moved until
@@ -111,8 +105,7 @@ struct State {
     fresh: Vec<(u32, usize, std::time::Instant)>,
     /// Characters made per remote player (one that isn't drawn is made again).
     tries: HashMap<u32, u32>,
-    /// When the last states came, and when the last frame was.
-    received: std::time::Instant,
+    /// When the last frame was.
     last_frame: Option<std::time::Instant>,
     /// When the characters' state was last logged.
     last_status: Option<std::time::Instant>,
@@ -134,6 +127,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(|| State {
         wanted: HashMap::new(),
+        heard: HashMap::new(),
         peds: HashMap::new(),
         placed: HashMap::new(),
         seated: HashMap::new(),
@@ -144,7 +138,6 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         clock: std::time::Instant::now(),
         fresh: Vec::new(),
         tries: HashMap::new(),
-        received: std::time::Instant::now(),
         last_frame: None,
         last_status: None,
         model: None,
@@ -156,13 +149,68 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(s)
 }
 
-/// The remote players the server listed, replacing the last list.
-pub fn set(players: impl IntoIterator<Item = (u32, Target)>) {
-    let list: HashMap<u32, Target> = players.into_iter().collect();
+/// States that just came: each player with the moment it was true on their
+/// own clock (ms). One message holds only some of the players near; the
+/// others keep theirs.
+pub fn states(players: impl IntoIterator<Item = (u32, u32, Target)>) {
+    let now = std::time::Instant::now();
     with(|s| {
-        s.wanted = list;
-        s.received = std::time::Instant::now();
+        for (id, time_ms, t) in players {
+            s.hear(id, time_ms, t, now);
+        }
     });
+}
+
+/// A player left the server.
+pub fn left(id: u32) {
+    with(|s| s.forget(id));
+}
+
+/// The session ended: nobody is left.
+pub fn clear() {
+    with(|s| {
+        s.wanted.clear();
+        s.heard.clear();
+        s.tracks.clear();
+    });
+}
+
+impl State {
+    fn hear(&mut self, id: u32, time_ms: u32, t: Target, now: std::time::Instant) {
+        let at = now.saturating_duration_since(self.clock).as_secs_f64();
+        self.tracks
+            .entry(id)
+            .or_default()
+            .push(time_ms, at, t.pos, t.heading);
+        self.wanted.insert(id, t);
+        self.heard.insert(id, now);
+    }
+
+    /// A stand-in, whose state is made here every frame.
+    fn hear_own(&mut self, id: u32, t: Target, now: std::time::Instant) {
+        let ms = now.saturating_duration_since(self.clock).as_millis() as u32;
+        self.hear(id, ms, t, now);
+    }
+
+    fn forget(&mut self, id: u32) {
+        self.wanted.remove(&id);
+        self.heard.remove(&id);
+        self.tracks.remove(&id);
+    }
+
+    /// Forgets players not heard of for [`GONE`]. Stand-ins stay until the
+    /// debug menu takes them away.
+    fn forget_gone(&mut self, now: std::time::Instant) {
+        let gone: Vec<u32> = self
+            .heard
+            .iter()
+            .filter(|(id, t)| !stand_in(**id) && now.saturating_duration_since(**t) > GONE)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.forget(id);
+        }
+    }
 }
 
 /// What happened since the last call, for the log.
@@ -358,6 +406,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
         // Stand-ins (the debug menu's, AMERICANM_TEST_PED at the start):
         // characters shown as other players' would be, with one game.
         stand_ins(s, image);
+        s.forget_gone(std::time::Instant::now());
         if s.wanted.is_empty() && s.peds.is_empty() {
             return;
         }
@@ -379,7 +428,6 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             .last_frame
             .map_or(0.0, |f| now.duration_since(f).as_secs_f32().min(0.1));
         s.last_frame = Some(now);
-        let age = now.duration_since(s.received).as_secs_f32();
         let due_status = s
             .last_status
             .is_none_or(|l| now.duration_since(l) >= std::time::Duration::from_secs(30));
@@ -408,15 +456,14 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 Some(&ped) if s.fresh.iter().any(|(_, p, _)| *p == ped) => {}
                 Some(&ped) => {
                     // Played back a little in the past, between real states.
-                    let track = s.tracks.entry(id).or_default();
-                    track.push(
-                        s.received.duration_since(s.clock).as_secs_f32(),
-                        t.pos,
-                        t.heading,
-                    );
-                    let Some(pose) = track.at(now.duration_since(s.clock).as_secs_f32()) else {
+                    let at = now.duration_since(s.clock).as_secs_f64();
+                    let Some(track) = s.tracks.get_mut(&id) else {
                         continue;
                     };
+                    let Some(pose) = track.at(at) else {
+                        continue;
+                    };
+                    let lag = track.lag();
                     let shown = s.placed.get(&id).copied().unwrap_or(t.pos);
                     // A player driving a car we show sits in it: the game
                     // moves the character with the car.
@@ -464,11 +511,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     }
                     let to = pose.pos;
                     if walk_on() {
-                        let speed = if age > STALE {
-                            0.0
-                        } else {
-                            t.vel[0].hypot(t.vel[1])
-                        };
+                        let speed = pose.speed();
                         let real = crate::player::read_at(
                             &am_memscan::SelfProcess,
                             ped,
@@ -490,8 +533,8 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             [(to[0] - r.pos[0]) * CATCH_UP, (to[1] - r.pos[1]) * CATCH_UP]
                         });
                         let aim = [
-                            to[0] + t.vel[0] * AHEAD + behind[0],
-                            to[1] + t.vel[1] * AHEAD + behind[1],
+                            to[0] + pose.vel[0] * AHEAD + behind[0],
+                            to[1] + pose.vel[1] * AHEAD + behind[1],
                             to[2],
                         ];
                         let ratio =
@@ -514,7 +557,8 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         }
                         if due_status {
                             s.notes.push(format!(
-                                "player {id} walked by the game, {gap:.2} m from its state, at {speed:.1} m/s"
+                                "player {id} walked by the game, {gap:.2} m from its state, at {speed:.1} m/s, {:.0} ms behind",
+                                lag * 1000.0
                             ));
                         }
                         continue;
@@ -534,7 +578,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             to[2],
                             (-fx).atan2(fy),
                             t.heading,
-                            walk_speed(&t, age)
+                            pose.speed()
                         ));
                     }
                     // SAFETY: a character we made, on the main thread.
@@ -542,7 +586,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                     // The game's own walk at the speed it is moved at
                     // (standing once its states stop coming).
                     let shown = s.speeds.get(&id).copied().unwrap_or(f32::NAN);
-                    let moving = if age > STALE { 0.0 } else { pose.speed };
+                    let moving = pose.speed();
                     let speed = smooth_speed(shown, moving, dt);
                     s.speeds.insert(id, speed);
                     // SAFETY: as above.
@@ -607,7 +651,6 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 s.peds.remove(&id);
                 s.placed.remove(&id);
                 s.speeds.remove(&id);
-                s.tracks.remove(&id);
             }
         }
         // Players who left: their character goes far below the map until
@@ -734,8 +777,7 @@ fn stand_ins(s: &mut State, image: usize) {
             // SAFETY: on the main thread with the world running (the
             // caller's promise).
             if let Some(t) = unsafe { crate::npc::step(image, model, &r) } {
-                s.wanted.insert(TEST_ID, t);
-                s.received = now;
+                s.hear_own(TEST_ID, t, now);
             }
             if let (Some(&copy), Some(npc)) = (s.peds.get(&TEST_ID), crate::npc::ped()) {
                 crate::npc::compare(copy, npc);
@@ -749,13 +791,14 @@ fn stand_ins(s: &mut State, image: usize) {
                 .into_iter()
                 .enumerate()
             {
-                s.wanted.entry(TEST_ID - i as u32).or_insert(Target {
+                let id = TEST_ID - i as u32;
+                let t = s.wanted.get(&id).copied().unwrap_or(Target {
                     pos: [r.pos[0] + dx, r.pos[1] + dy, r.pos[2]],
                     vel: [0.0; 3],
                     heading: r.heading,
                 });
+                s.hear_own(id, t, now);
             }
-            s.received = now;
         }
         StandIns::Circle => {
             // A 4 m circle 7 m in front of where the player was, at 1.5 m/s.
@@ -767,15 +810,15 @@ fn stand_ins(s: &mut State, image: usize) {
             let (radius, speed) = (4.0f32, 1.5f32);
             let a = now.duration_since(t0).as_secs_f32() * speed / radius;
             let (sa, ca) = a.sin_cos();
-            s.wanted.insert(
+            s.hear_own(
                 TEST_ID,
                 Target {
                     pos: [c[0] + radius * ca, c[1] + radius * sa, c[2]],
                     vel: [-speed * sa, speed * ca, 0.0],
                     heading: a,
                 },
+                now,
             );
-            s.received = now;
         }
         StandIns::Lead => {
             // 3 m ahead of the player, at its velocity (from its positions
@@ -797,15 +840,15 @@ fn stand_ins(s: &mut State, image: usize) {
                 s.lead = Some((r.pos, now, vel));
             }
             let (sh, ch) = r.heading.sin_cos();
-            s.wanted.insert(
+            s.hear_own(
                 TEST_ID,
                 Target {
                     pos: [r.pos[0] - sh * 3.0, r.pos[1] + ch * 3.0, r.pos[2]],
                     vel,
                     heading: r.heading,
                 },
+                now,
             );
-            s.received = now;
         }
     }
 }
@@ -876,6 +919,38 @@ mod tests {
         let h = (-m.0[4]).atan2(m.0[5]);
         assert!((h - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
         assert_eq!(&m.0[12..15], &[1.0, 2.0, 3.0]);
+    }
+
+    fn at(x: f32) -> Target {
+        Target {
+            pos: [x, 0.0, 0.0],
+            vel: [0.0; 3],
+            heading: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_crowd_in_several_messages_stays_and_the_silent_go() {
+        // One test for the shared state: others here do not touch it.
+        clear();
+        states((1..=24).map(|i| (i, 0, at(i as f32))));
+        states((25..=40).map(|i| (i, 0, at(i as f32))));
+        with(|s| assert_eq!(s.wanted.len(), 40));
+        left(40);
+        let now = std::time::Instant::now();
+        with(|s| {
+            assert!(!s.wanted.contains_key(&40));
+            s.hear_own(TEST_ID, at(0.0), now);
+            // Only player 1 is still heard of; the stand-in stays.
+            let later = now + GONE + std::time::Duration::from_millis(500);
+            s.hear(1, 50, at(1.0), later);
+            s.forget_gone(later);
+            let mut left: Vec<u32> = s.wanted.keys().copied().collect();
+            left.sort();
+            assert_eq!(left, [1, TEST_ID]);
+            assert_eq!(s.tracks.len(), 2);
+        });
+        clear();
     }
 
     #[test]

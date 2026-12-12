@@ -1036,7 +1036,7 @@ fn front(log: &mut Log, image: Option<usize>, build: &str) {
         }
         log.line(&format!("session ended: {end:?}"));
         // Nobody left in the world from that server.
-        remote::set(std::iter::empty());
+        remote::clear();
         world::clear();
         frontend::with(|f| {
             if let Some((title, text)) = frontend::ended_popup(&end)
@@ -1241,9 +1241,10 @@ fn session(
                 #[cfg(windows)]
                 {
                     voice::positions(players.iter().map(|(id, st)| (*id, st.pos)));
-                    remote::set(players.iter().filter(|(id, _)| *id != me).map(|(id, st)| {
+                    remote::states(players.iter().filter(|(id, _)| *id != me).map(|(id, st)| {
                         (
                             *id,
+                            st.time_ms,
                             remote::Target {
                                 pos: st.pos,
                                 vel: st.vel,
@@ -1474,6 +1475,8 @@ fn session(
                 }
                 ServerMsg::PlayerLeft { id, reason } => {
                     players::left(id);
+                    #[cfg(windows)]
+                    remote::left(id);
                     #[cfg(windows)]
                     voice::player_left(id);
                     log.line(&format!("player {id} left: {reason}"));
