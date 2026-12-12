@@ -22,6 +22,7 @@ pub mod config;
 pub mod entities;
 pub mod grid;
 pub mod metrics;
+pub mod movecheck;
 mod net;
 pub mod perms;
 pub mod rcon;

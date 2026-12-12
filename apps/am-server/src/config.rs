@@ -40,6 +40,8 @@ pub struct ServerConfig {
     pub rcon: RconConfig,
     /// Numbers for dashboards over HTTP; off unless enabled.
     pub metrics: MetricsConfig,
+    /// Checks on how players move (`docs/movement-checks.md`).
+    pub movement: crate::movecheck::MovementConfig,
 }
 
 /// The metrics listener (`docs/metrics.md`): read-only numbers, no
@@ -181,6 +183,7 @@ impl Default for ServerConfig {
             master: None,
             rcon: RconConfig::default(),
             metrics: MetricsConfig::default(),
+            movement: Default::default(),
         }
     }
 }
@@ -270,6 +273,15 @@ bind = "127.0.0.1:30121"
 [metrics]
 enabled = false
 bind = "127.0.0.1:30122"
+
+# Moves no player can make: speed, teleports, broken numbers
+# (docs/movement-checks.md). check: off, log, event (also the
+# playerBadMovement event for scripts) or kick (also kicks after 3 in a
+# minute).
+[movement]
+check = "log"
+max_speed = 200.0
+join_grace = 90
 
 [permissions.principals]
 # Players are identified by their key; `players` on the console shows it.

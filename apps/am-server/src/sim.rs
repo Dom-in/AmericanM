@@ -34,9 +34,6 @@ const EVENT_CHAIN: usize = 256;
 /// How often every player gets the shared clock again, so the game's own
 /// clock (a little faster or slower than the server's) stays close.
 const WORLD_RESEND: Duration = Duration::from_secs(30);
-/// How long after a server teleport a player's states may jump (the
-/// message on its way, the game moving them).
-const TELEPORT_GRACE: Duration = Duration::from_secs(3);
 /// The parts of a tick, in order, as `perf` and the slow-tick warning name
 /// them.
 const PHASES: [&str; 5] = ["joins", "scripts", "world", "entities", "players"];
@@ -52,9 +49,15 @@ struct Player {
     out: Sender<Out>,
     state: Option<(PlayerState, Instant)>,
     suspicious_moves: u32,
-    /// When a server script last moved this player (`SetEntityCoords`):
-    /// their next states may jump there.
+    /// When the server last moved this player (`SetEntityCoords`), changed
+    /// their routing bucket, or they stopped being dead: their next states
+    /// may jump.
     teleported: Option<Instant>,
+    joined: Instant,
+    /// The routing bucket at their last state.
+    bucket: u32,
+    /// When their recent movement flags were, for `kick` mode.
+    flags: VecDeque<Instant>,
     /// The entities this player was told about.
     scope: Scope,
     /// The players in this player's scope at the last tick.
@@ -696,6 +699,9 @@ impl Sim {
                 state: None,
                 suspicious_moves: 0,
                 teleported: None,
+                joined: Instant::now(),
+                bucket: 0,
+                flags: VecDeque::new(),
                 scope: Scope::default(),
                 seen: BTreeSet::new(),
                 ping,
@@ -883,40 +889,111 @@ impl Sim {
         }
     }
 
-    /// Client-reported state is only stored after plausibility checks.
-    /// Without a game on the server it cannot be fully verified: an
-    /// impossible move is ignored and counted, not acted on.
+    /// A player's own state, after the movement checks (see
+    /// [`movecheck`]). Without a game on the server it cannot be fully
+    /// verified: an invalid state is refused; an impossible move is
+    /// flagged as `[movement] check` says but accepted as the new
+    /// reference, so a move the server did not see (a client script's)
+    /// does not freeze the player.
     fn player_state(&mut self, id: PlayerId, s: PlayerState) {
+        use crate::movecheck::{self, Bad, Mode};
+        let cfg = self.cfg.movement.clone();
+        let bucket = self.hub().bucket(id);
         let Some(p) = self.players.get_mut(&id) else {
             return;
         };
-        if !s.plausible() {
-            p.suspicious_moves += 1;
-            return;
-        }
         let now = Instant::now();
-        if let Some((prev, at)) = p.state {
+        if let Some((prev, _)) = p.state {
             if s.seq <= prev.seq && prev.seq.wrapping_sub(s.seq) < u32::MAX / 2 {
                 return;
             }
-            let moved = p
-                .teleported
-                .is_some_and(|t| now.duration_since(t) < TELEPORT_GRACE);
-            if !moved && !s.reachable_from(&prev, now.duration_since(at).as_secs_f32()) {
-                p.suspicious_moves += 1;
-                if p.suspicious_moves.is_power_of_two() {
-                    warn!(
-                        id,
-                        count = p.suspicious_moves,
-                        "impossible movement reported"
-                    );
-                }
-                // Accepted as the new reference anyway, so a legitimate
-                // teleport (game script, respawn) does not freeze the player.
+            let dead = |s: &PlayerState| s.pose & am_protocol::pose::DEAD != 0;
+            if dead(&prev) && !dead(&s) {
+                p.teleported = Some(now);
             }
         }
-        p.state = Some((s, now));
-        self.world_dirty = true;
+        if bucket != p.bucket {
+            p.bucket = bucket;
+            p.teleported = Some(now);
+        }
+        let excused = now.duration_since(p.joined) < Duration::from_secs(cfg.join_grace.into())
+            || p.teleported
+                .is_some_and(|t| now.duration_since(t) < movecheck::MOVE_GRACE);
+        let bad = if cfg.check == Mode::Off {
+            (!s.plausible()).then_some(Bad::Invalid)
+        } else {
+            let prev = p.state.as_ref().map(|(s, at)| (s, *at));
+            movecheck::check(prev, &s, now, excused, cfg.max_speed)
+        };
+        if bad != Some(Bad::Invalid) {
+            p.state = Some((s, now));
+            self.world_dirty = true;
+        }
+        if let Some(bad) = bad
+            && cfg.check != Mode::Off
+        {
+            self.flag_movement(id, bad, cfg.check);
+        }
+    }
+
+    /// Logs (now and then), tells scripts and kicks, as `mode` says.
+    fn flag_movement(
+        &mut self,
+        id: PlayerId,
+        bad: crate::movecheck::Bad,
+        mode: crate::movecheck::Mode,
+    ) {
+        use crate::movecheck::{KICK_AFTER, KICK_WINDOW, Mode};
+        let Some(p) = self.players.get_mut(&id) else {
+            return;
+        };
+        p.suspicious_moves += 1;
+        if p.suspicious_moves.is_power_of_two() {
+            warn!(
+                id,
+                name = %p.name,
+                count = p.suspicious_moves,
+                "impossible movement: {bad}"
+            );
+        }
+        let now = Instant::now();
+        p.flags.push_back(now);
+        while p
+            .flags
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > KICK_WINDOW)
+        {
+            p.flags.pop_front();
+        }
+        let kick = mode == Mode::Kick && p.flags.len() >= KICK_AFTER;
+        if matches!(mode, Mode::Event | Mode::Kick) {
+            let (distance, seconds, speed) = match bad {
+                crate::movecheck::Bad::Teleport { distance, seconds } => (distance, seconds, 0.0),
+                crate::movecheck::Bad::Speed { speed } => (0.0, 0.0, speed),
+                crate::movecheck::Bad::Invalid => (0.0, 0.0, 0.0),
+            };
+            let detail = [
+                ("distance", distance),
+                ("seconds", seconds),
+                ("speed", speed),
+            ]
+            .into_iter()
+            .map(|(k, v)| (Value::Str(k.into()), Value::Float(f64::from(v))))
+            .collect();
+            self.emit(
+                "playerBadMovement",
+                None,
+                vec![
+                    Value::Int(i64::from(id)),
+                    Value::Str(bad.reason().into()),
+                    Value::Map(detail),
+                ],
+                false,
+            );
+        }
+        if kick && self.players.contains_key(&id) {
+            self.kick(id, "impossible movement");
+        }
     }
 
     /// Relays a voice frame to the players it is for. Proximity: everyone
