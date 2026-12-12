@@ -18,4 +18,4 @@ All of a player's identifiers.
 
 ## Return value
 
-`{ "key:…" }`, or an empty list.
+`{ "key:â€¦" }`, or an empty list.

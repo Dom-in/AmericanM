@@ -61,6 +61,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 
 - [IS_CONTROL_PRESSED](CONTROLS/IS_CONTROL_PRESSED.md) (client)
 - [IS_PAUSE_MENU_ACTIVE](CONTROLS/IS_PAUSE_MENU_ACTIVE.md) (client)
+- [IS_PAUSE_MENU_OPEN](CONTROLS/IS_PAUSE_MENU_OPEN.md) (client)
 - [REGISTER_KEY_MAPPING](CONTROLS/REGISTER_KEY_MAPPING.md) (client)
 - [SET_CONTROL_ENABLED](CONTROLS/SET_CONTROL_ENABLED.md) (client)
 
@@ -102,9 +103,15 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 ## HUD
 
 - [ADD_BLIP_FOR_COORD](HUD/ADD_BLIP_FOR_COORD.md) (client)
+- [ADD_BLIP_FOR_ENTITY](HUD/ADD_BLIP_FOR_ENTITY.md) (client)
 - [DOES_BLIP_EXIST](HUD/DOES_BLIP_EXIST.md) (client)
+- [GET_BLIP_COORDS](HUD/GET_BLIP_COORDS.md) (client)
+- [GET_BLIP_FROM_ENTITY](HUD/GET_BLIP_FROM_ENTITY.md) (client)
+- [GET_BLIP_INFO_ID_COORD](HUD/GET_BLIP_INFO_ID_COORD.md) (client)
+- [GET_BLIP_INFO_ID_ENTITY_INDEX](HUD/GET_BLIP_INFO_ID_ENTITY_INDEX.md) (client)
 - [REMOVE_BLIP](HUD/REMOVE_BLIP.md) (client)
 - [SET_BLIP_COLOUR](HUD/SET_BLIP_COLOUR.md) (client)
+- [SET_BLIP_COORDS](HUD/SET_BLIP_COORDS.md) (client)
 - [SET_BLIP_SCALE](HUD/SET_BLIP_SCALE.md) (client)
 - [SET_BLIP_SPRITE](HUD/SET_BLIP_SPRITE.md) (client)
 
@@ -194,6 +201,13 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [SAVE_RESOURCE_FILE](RESOURCE/SAVE_RESOURCE_FILE.md) (server)
 - [START_RESOURCE](RESOURCE/START_RESOURCE.md) (server)
 - [STOP_RESOURCE](RESOURCE/STOP_RESOURCE.md) (server)
+
+## SETTINGS
+
+- [ADD_SETTINGS_TAB](SETTINGS/ADD_SETTINGS_TAB.md) (client)
+- [GET_SETTINGS_VALUE](SETTINGS/GET_SETTINGS_VALUE.md) (client)
+- [REMOVE_SETTINGS_TAB](SETTINGS/REMOVE_SETTINGS_TAB.md) (client)
+- [SET_SETTINGS_VALUE](SETTINGS/SET_SETTINGS_VALUE.md) (client)
 
 ## STATEBAG
 
