@@ -137,6 +137,9 @@ pub struct PlayerView {
     /// With it: radians from +y, counter-clockwise, and metres a second.
     pub heading: Option<f32>,
     pub velocity: Option<[f32; 3]>,
+    /// Health as their game last reported it (`GetEntityHealth`,
+    /// `GetPedArmour` on their ped).
+    pub vitals: Option<am_protocol::Vitals>,
     /// Round-trip time in ms, live.
     pub ping: Arc<std::sync::atomic::AtomicU32>,
 }
@@ -1205,10 +1208,17 @@ impl LuaResource {
                     s.push(Action::Teleport { player: id, pos });
                     Ok(())
                 })?;
+        // A player's health, armour and whether they are dead; 0, 0, false
+        // before their game said.
+        let s = self.shared.clone();
+        let vitals = self.lua.create_function(move |_, id: PlayerId| {
+            let v = s.player(id).and_then(|p| p.vitals).unwrap_or_default();
+            Ok((v.health, v.armour, v.dead))
+        })?;
         self.lua
             .load(PLAYER_PEDS_LUA)
             .set_name("=playerpeds")
-            .call::<()>((state, teleport))?;
+            .call::<()>((state, teleport, vitals))?;
         Ok(())
     }
 }
@@ -1217,7 +1227,7 @@ impl LuaResource {
 /// `GetPlayerPed(player)` is a handle above every entity id, and the entity
 /// functions answer for it from what the player's client last reported.
 const PLAYER_PEDS_LUA: &str = r#"
-local state, teleport = ...
+local state, teleport, vitals = ...
 local PEDS = 131072
 local function player_of(ped)
     ped = tonumber(ped)
@@ -1255,6 +1265,9 @@ over("GetEntityVelocity", function(id)
     return vec(x, y, z)
 end)
 over("GetEntityType", function() return 1 end)
+over("GetEntityHealth", function(id) return (vitals(id)) end)
+over("GetPedArmour", function(id) return select(2, vitals(id)) end)
+over("IsPedDeadOrDying", function(id) return select(3, vitals(id)) end)
 over("NetworkGetEntityOwner", function(id) return id end)
 over("GetEntityRoutingBucket", function(id) return GetPlayerRoutingBucket(id) end)
 local move_entity = rawget(_G, "SetEntityCoords")

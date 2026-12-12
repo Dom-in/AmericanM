@@ -19,7 +19,7 @@ pub mod value;
 
 pub use value::Value;
 
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 /// QUIC ALPN: a client of another protocol version fails the handshake
 /// early instead of sending frames the server cannot read.
 pub const ALPN: &[u8] = b"americanm/1";
@@ -115,6 +115,29 @@ pub enum ClientMsg {
     DeleteEntity {
         id: EntityId,
     },
+    /// The sender's health changed, or they died or came back: sent when
+    /// it changes, not every tick.
+    Vitals(Vitals),
+}
+
+/// A player's health as their game has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Vitals {
+    /// The game's own units (a fresh character has 130), at most
+    /// [`Vitals::MAX`].
+    pub health: u16,
+    pub armour: u16,
+    pub dead: bool,
+    /// While dead: the player who killed them, if it was a player.
+    pub killer: Option<PlayerId>,
+}
+
+impl Vitals {
+    pub const MAX: u16 = 10_000;
+
+    pub fn valid(&self) -> bool {
+        self.health <= Self::MAX && self.armour <= Self::MAX && (self.dead || self.killer.is_none())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,6 +276,12 @@ pub enum ServerMsg {
     MoveEntity {
         id: EntityId,
         pos: [f32; 3],
+    },
+    /// Another player's health changed (also sent for everyone already
+    /// there when the receiver joins).
+    PlayerVitals {
+        id: PlayerId,
+        vitals: Vitals,
     },
 }
 

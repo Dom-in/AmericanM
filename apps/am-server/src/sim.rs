@@ -64,6 +64,8 @@ struct Player {
     /// States accepted since the last tick, oldest first (at most
     /// [`FRESH_KEEP`]).
     fresh: Vec<PlayerState>,
+    /// Health as their game last reported it.
+    vitals: Option<am_protocol::Vitals>,
     /// The entities this player was told about.
     scope: Scope,
     /// The players in this player's scope at the last tick.
@@ -709,6 +711,7 @@ impl Sim {
                 bucket: 0,
                 flags: VecDeque::new(),
                 fresh: Vec::new(),
+                vitals: None,
                 scope: Scope::default(),
                 seen: BTreeSet::new(),
                 ping,
@@ -756,6 +759,16 @@ impl Sim {
                     value: encode_list(&[value]),
                 },
             );
+        }
+        // Everyone else's health, as far as their games said.
+        let vitals: Vec<_> = self
+            .players
+            .iter()
+            .filter(|(other, _)| **other != id)
+            .filter_map(|(other, p)| p.vitals.map(|vitals| (*other, vitals)))
+            .collect();
+        for (other, vitals) in vitals {
+            self.send(id, ServerMsg::PlayerVitals { id: other, vitals });
         }
         self.emit("playerJoining", Some(id), vec![], false);
         (id, welcome)
@@ -909,6 +922,7 @@ impl Sim {
             ClientMsg::DeleteEntity { id: entity } => {
                 self.hub().registry.delete_by(entity, id);
             }
+            ClientMsg::Vitals(v) => self.player_vitals(id, v),
             ClientMsg::Hello { .. } | ClientMsg::Auth { .. } | ClientMsg::Query => {}
         }
     }
@@ -942,7 +956,8 @@ impl Sim {
         }
         let excused = now.duration_since(p.joined) < Duration::from_secs(cfg.join_grace.into())
             || p.teleported
-                .is_some_and(|t| now.duration_since(t) < movecheck::MOVE_GRACE);
+                .is_some_and(|t| now.duration_since(t) < movecheck::MOVE_GRACE)
+            || p.vitals.is_some_and(|v| v.dead);
         let bad = if cfg.check == Mode::Off {
             (!s.plausible()).then_some(Bad::Invalid)
         } else {
@@ -961,6 +976,51 @@ impl Sim {
             && cfg.check != Mode::Off
         {
             self.flag_movement(id, bad, cfg.check);
+        }
+    }
+
+    /// A player's health, as their game reports it: kept for scripts,
+    /// passed on to everyone else, and `playerDied(player, killer)` or
+    /// `playerRevived(player)` when they die or come back.
+    fn player_vitals(&mut self, id: PlayerId, mut v: am_protocol::Vitals) {
+        if !v.valid() {
+            return;
+        }
+        // Only a player who is here, and not themselves, kills.
+        if v.killer
+            .is_some_and(|k| k == id || !self.players.contains_key(&k))
+        {
+            v.killer = None;
+        }
+        let Some(p) = self.players.get_mut(&id) else {
+            return;
+        };
+        let was = p.vitals.replace(v);
+        if was == Some(v) {
+            return;
+        }
+        let was_dead = was.is_some_and(|w| w.dead);
+        if was_dead && !v.dead {
+            // Respawns move the player: no movement flags for it.
+            p.teleported = Some(Instant::now());
+        }
+        self.world_dirty = true;
+        self.broadcast(&ServerMsg::PlayerVitals { id, vitals: v }, Some(id));
+        if v.dead && !was_dead {
+            let killer = v.killer.map_or(Value::Nil, |k| Value::Int(i64::from(k)));
+            self.emit(
+                "playerDied",
+                None,
+                vec![Value::Int(i64::from(id)), killer],
+                false,
+            );
+        } else if was_dead && !v.dead {
+            self.emit(
+                "playerRevived",
+                None,
+                vec![Value::Int(i64::from(id))],
+                false,
+            );
         }
     }
 
@@ -1414,6 +1474,7 @@ impl Sim {
                         position: p.state.map(|(s, _)| s.pos),
                         heading: p.state.map(|(s, _)| s.heading),
                         velocity: p.state.map(|(s, _)| s.vel),
+                        vitals: p.vitals,
                         ping: p.ping.clone(),
                     })
                     .collect(),

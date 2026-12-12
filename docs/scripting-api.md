@@ -1,4 +1,6 @@
 | `playerBadMovement(player, reason, detail)` | A player sent a move no player can make, with `[movement] check = "event"` or `"kick"`: `reason` is `invalid` (the state was refused), `speed` or `teleport`; `detail` has `distance` (metres), `seconds` and `speed` (m/s). See [movement checks](movement-checks.md) |
+| `playerDied(player, killer)` | A player's game says they died. `killer` is the player who killed them, or nil (a fall, drowning, not a player). The killer is the victim's game's word: the server checks only that it is another player on the server |
+| `playerRevived(player)` | A player who was dead is alive again (respawned or brought back) |
 # Scripting API (Lua, API version 1)
 
 AmericanM is a sandbox: the game gives the map and the players, and
@@ -428,7 +430,7 @@ the players that can see it.
 | `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
 | `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
-| `GetPlayerPed(id)` | A joined player's character, or 0. `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`, `GetEntityVelocity` (a `vector3`, metres per second), `GetEntityType` (1), `NetworkGetEntityOwner` (the player) and `GetEntityRoutingBucket` take it, from the state the player last sent; `SetEntityCoords(ped, x, y, z)` moves the player there (given an entity id, it moves the entity). `GetAllPeds()` does not list players |
+| `GetPlayerPed(id)` | A joined player's character, or 0. `DoesEntityExist`, `GetEntityCoords`, `GetEntityHeading`, `GetEntityVelocity` (a `vector3`, metres per second), `GetEntityType` (1), `NetworkGetEntityOwner` (the player) and `GetEntityRoutingBucket` take it, from the state the player last sent; `SetEntityCoords(ped, x, y, z)` moves the player there (given an entity id, it moves the entity). `GetAllPeds()` does not list players. `GetEntityHealth(ped)`, `GetPedArmour(ped)` and `IsPedDeadOrDying(ped)` give what the player's game last reported (0, 0 and false before it did) |
 | `SetEntityRoutingBucket(id, bucket)`, `GetEntityRoutingBucket(id)` | |
 | `SetPlayerRoutingBucket(id, bucket)`, `GetPlayerRoutingBucket(id)` | |
 | `SetEntityOrphanMode(id, mode)`, `GetEntityOrphanMode(id)` | `mode`: 0 delete when nobody can own it, 1 delete when its owner leaves, 2 keep. Other modes raise an error. The setter returns true if the entity exists; the getter nil if not |
@@ -496,6 +498,7 @@ after the call.
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | The server's entities in this player's scope (see [Entities and routing buckets](#entities-and-routing-buckets)) |
 | `DoesEntityExist(id)`, `GetEntityCoords(id)`, `GetEntityHeading(id)`, `GetEntityModel(id)`, `GetEntityType(id)`, `NetworkGetEntityOwner(id)` | As on the server, from this client's copy: positions are what the owner last sent. Clients cannot create, delete or move entities, or change buckets |
 | `PlayerPedId()`, `GetPlayerPed(-1)`, `PlayerId()` | FiveM's names for this player's character and this player (`GetPlayerServerId(PlayerId())` works). `GetPlayerPed(player)` gives another player's character while they are in scope, for `NetworkGetPlayerIndexFromPed(ped)` and `IsPedAPlayer(ped)`; `GetPedSourceOfDeath(PlayerPedId())` says what killed this player (its own ped, the killer's ped, or 0). The entity functions take the ped too: `GetEntityCoords`, `GetEntityHeading` (degrees, 0 north, counter-clockwise), `GetEntitySpeed`, `GetEntityType` (1), `DoesEntityExist`, `IsPedInAnyVehicle(ped, false)`, `IsEntityDead(ped)`, `IsPedDeadOrDying(ped, true)` (both as `IsPlayerDead()`), `GetEntityHealth(ped)` (130 for a fresh character, 0 dead; as `GetPlayerHealth()`), `SetEntityHealth(ped, health)` (0 to 10000, does not revive; as `SetPlayerHealth`) and `SetEntityCoords(ped, x, y, z)` (as `SetPlayerCoords`; other entities cannot be moved from a client) |
+| `GetEntityHealth(GetPlayerPed(id))`, `GetPedArmour`, `IsEntityDead`, `IsPedDeadOrDying` on another player's ped | What that player's game last reported, sent on by the server when it changes; 0 and false before it did |
 | `GetClockHours()`, `GetClockMinutes()`, `GetClockSeconds()`, `GetClockDayOfMonth()`, `GetClockMonth()` (from 0), `GetClockYear()`, `GetClockDayOfWeek()` (0 is Sunday) | The game clock as players see it, which follows the server's (`time` on the console). `GetPrevWeatherTypeHashName()` / `GetNextWeatherTypeHashName()` give the server's weather as `GetHashKey("RAIN")` would |
 
 ```lua
