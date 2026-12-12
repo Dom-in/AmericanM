@@ -954,6 +954,12 @@ pub trait EntityHost: Send + Sync {
     fn set_coords(&self, _id: EntityId, _pos: [f32; 3]) -> bool {
         false
     }
+    /// Turns an entity to `rot`, pitch, roll and yaw in degrees
+    /// (`SetEntityRotation`, `SetEntityHeading`); false when there is no
+    /// such entity.
+    fn set_rotation(&self, _id: EntityId, _rot: [f32; 3]) -> bool {
+        false
+    }
     /// Whether scripts may create, delete and move entities here (the
     /// server); a client only reads its copy.
     fn writable(&self) -> bool {
@@ -1467,8 +1473,18 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
                 Ok(entity_id(id).is_some_and(|i| h.set_culling_radius(i, radius)))
             })?,
         )?;
+        let h = host.clone();
+        g.set(
+            "GetEntityRotation",
+            lua.create_function(move |_, (id, _order): (i64, Option<mlua::Value>)| {
+                Ok(match entity_id(id).and_then(|i| h.get(i)) {
+                    Some((_, _, s, _)) => (Some(s.rot[0]), Some(s.rot[1]), Some(s.rot[2])),
+                    None => (None, None, None),
+                })
+            })?,
+        )?;
         if writable {
-            let h = host;
+            let h = host.clone();
             g.set(
                 "SetEntityCoords",
                 lua.create_function(move |_, (id, x, y, z): (i64, f32, f32, f32)| {
@@ -1483,6 +1499,40 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
                         return Err(mlua::Error::runtime("coordinates off the map"));
                     }
                     Ok(entity_id(id).is_some_and(|i| h.set_coords(i, pos)))
+                })?,
+            )?;
+            let h = host.clone();
+            g.set(
+                "SetEntityRotation",
+                // The rotation order and the last flag are FiveM's; only
+                // its default order (2) is kept.
+                lua.create_function(
+                    move |_,
+                          (id, pitch, roll, yaw, _order, _p5): (
+                        i64,
+                        f32,
+                        f32,
+                        f32,
+                        Option<mlua::Value>,
+                        Option<mlua::Value>,
+                    )| {
+                        let rot = angles([pitch, roll, yaw])?;
+                        Ok(entity_id(id).is_some_and(|i| h.set_rotation(i, rot)))
+                    },
+                )?,
+            )?;
+            let h = host.clone();
+            g.set(
+                "SetEntityHeading",
+                lua.create_function(move |_, (id, heading): (i64, f32)| {
+                    let Some(i) = entity_id(id) else {
+                        return Ok(false);
+                    };
+                    let Some((_, _, s, _)) = h.get(i) else {
+                        return Ok(false);
+                    };
+                    let rot = angles([s.rot[0], s.rot[1], heading])?;
+                    Ok(h.set_rotation(i, rot))
                 })?,
             )?;
         }
@@ -1501,9 +1551,20 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
                 g.set(name, mlua::Value::Nil)?;
             }
         }
-        compat::coords_as_vectors(lua, &["GetEntityCoords"])?;
+        compat::coords_as_vectors(lua, &["GetEntityCoords", "GetEntityRotation"])?;
         Ok(())
     }
+}
+
+/// Angles in degrees as kept: finite, each brought into -180..=180.
+fn angles(rot: [f32; 3]) -> mlua::Result<[f32; 3]> {
+    if !rot.iter().all(|v| v.is_finite()) {
+        return Err(mlua::Error::runtime("angles must be numbers"));
+    }
+    Ok(rot.map(|a| {
+        let a = a.rem_euclid(360.0);
+        if a > 180.0 { a - 360.0 } else { a }
+    }))
 }
 
 fn target_of(t: i64) -> mlua::Result<Target> {
@@ -1751,6 +1812,79 @@ mod tests {
             [(4, [1.0, 2.0, 3.0]), (5, [0.0, 0.0, 0.0])]
         );
         assert!(r.exec("off.lua", "SetEntityCoords(4, 0, 1e9, 0)").is_err());
+    }
+
+    /// A server's host with entity 4, recording what scripts turn.
+    #[derive(Default)]
+    struct Turner(Mutex<Vec<(EntityId, [f32; 3])>>);
+    impl EntityHost for Turner {
+        fn create(&self, _: EntityKind, _: u32, _: [f32; 3], _: f32) -> Option<EntityId> {
+            None
+        }
+        fn delete(&self, _: EntityId) -> bool {
+            false
+        }
+        fn get(&self, id: EntityId) -> Option<(EntityKind, u32, EntityState, Option<PlayerId>)> {
+            OneCar.get(id).map(|(k, m, mut s, o)| {
+                s.rot = [5.0, -3.0, 45.0];
+                (k, m, s, o)
+            })
+        }
+        fn all(&self, _: Option<EntityKind>) -> Vec<EntityId> {
+            vec![4]
+        }
+        fn entity_bucket(&self, _: EntityId) -> Option<u32> {
+            Some(0)
+        }
+        fn set_entity_bucket(&self, _: EntityId, _: u32) -> bool {
+            false
+        }
+        fn player_bucket(&self, _: PlayerId) -> Option<u32> {
+            Some(0)
+        }
+        fn set_player_bucket(&self, _: PlayerId, _: u32) -> bool {
+            false
+        }
+        fn set_rotation(&self, id: EntityId, rot: [f32; 3]) -> bool {
+            self.0.lock().unwrap().push((id, rot));
+            id == 4
+        }
+    }
+
+    #[test]
+    fn scripts_read_and_set_rotations() {
+        let r = LuaResource::new("turn").unwrap();
+        let host = Arc::new(Turner::default());
+        r.install_entities(host.clone()).unwrap();
+        let actions = r
+            .exec(
+                "turn.lua",
+                r#"local rot = GetEntityRotation(4)
+                print(rot.x, rot.y, rot.z, GetEntityRotation(9).x)
+                print(SetEntityRotation(4, 10.0, 0.0, 270.0, 2, true), SetEntityHeading(4, -450.0), SetEntityRotation(9, 0, 0, 0))"#,
+            )
+            .unwrap();
+        let printed: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Log { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(printed, ["5.0\t-3.0\t45.0\t0.0", "true\ttrue\tfalse"]);
+        // 270 is -90; the heading keeps pitch and roll, and -450 is -90.
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            [
+                (4, [10.0, 0.0, -90.0]),
+                (4, [5.0, -3.0, -90.0]),
+                (9, [0.0, 0.0, 0.0])
+            ]
+        );
+        assert!(
+            r.exec("nan.lua", "SetEntityRotation(4, 0/0, 0, 0)")
+                .is_err()
+        );
     }
     #[test]
     fn read_only_hosts_have_no_create_or_delete() {

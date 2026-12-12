@@ -255,6 +255,22 @@ impl Registry {
         Some(None)
     }
 
+    /// Turns an entity to `rot` (pitch, roll, yaw in degrees), as
+    /// [`Registry::move_to`] moves it: clients see a new state, except for
+    /// a car a player simulates, whose owner's next state decides (its
+    /// owner is returned).
+    pub fn rotate_to(&mut self, id: EntityId, rot: [f32; 3]) -> Option<Option<PlayerId>> {
+        let e = self.entities.get_mut(&id)?;
+        e.state.rot = rot;
+        if e.kind == EntityKind::Vehicle
+            && let Some(owner) = e.owner
+        {
+            return Some(Some(owner));
+        }
+        e.state.seq = e.state.seq.wrapping_add(1);
+        Some(None)
+    }
+
     /// Moves an entity to another routing bucket (its owner is checked at
     /// the next [`Registry::rebalance`]).
     pub fn set_bucket(&mut self, id: EntityId, bucket: u32) -> bool {
@@ -583,6 +599,10 @@ impl am_script_lua::EntityHost for Host {
         }
     }
 
+    fn set_rotation(&self, id: EntityId, rot: [f32; 3]) -> bool {
+        self.hub().registry.rotate_to(id, rot).is_some()
+    }
+
     fn set_entity_bucket(&self, id: EntityId, bucket: u32) -> bool {
         self.hub().registry.set_bucket(id, bucket)
     }
@@ -846,6 +866,24 @@ mod tests {
         assert_eq!(r.move_to(ped, to), Some(None));
         assert_eq!(r.get(ped).unwrap().state.pos, to);
         assert_eq!(r.move_to(999, to), None);
+    }
+    #[test]
+    fn scripts_turn_entities_but_an_owned_car_turns_with_its_owner() {
+        let mut r = Registry::new();
+        let prop = r
+            .create(Entity {
+                kind: EntityKind::Object,
+                ..car([0.0; 3], Some(4), Orphan::Keep)
+            })
+            .unwrap();
+        let driven = r.create(car([0.0; 3], Some(4), Orphan::Keep)).unwrap();
+        let rot = [10.0, 0.0, 90.0];
+        assert_eq!(r.rotate_to(prop, rot), Some(None));
+        assert_eq!(r.get(prop).unwrap().state.rot, rot);
+        assert_eq!(r.get(prop).unwrap().state.seq, 1);
+        assert_eq!(r.rotate_to(driven, rot), Some(Some(4)));
+        assert_eq!(r.get(driven).unwrap().state.seq, 0);
+        assert_eq!(r.rotate_to(999, rot), None);
     }
     #[test]
     fn orphans_are_deleted_or_kept_per_mode_and_kept_ones_get_an_owner_back() {

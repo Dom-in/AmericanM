@@ -30,6 +30,8 @@ struct Shown {
     handle: Option<u32>,
     made: std::time::Instant,
     checked: bool,
+    /// The heading (degrees) last given to it.
+    heading: f32,
 }
 
 #[derive(Default)]
@@ -134,6 +136,11 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                     continue;
                 }
             }
+            if p.heading != state.rot[2] {
+                // SAFETY: a character we made, still ours (handle checked).
+                unsafe { crate::remote::face(p.record, state.rot[2].to_radians()) };
+                p.heading = state.rot[2];
+            }
             let at = position(p.record);
             if at.is_none_or(|a| dist(a, state.pos) > DRIFT) {
                 teleport(p.record, state.pos);
@@ -182,6 +189,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                 handle: handle_of(record),
                 made: now,
                 checked: false,
+                heading: state.rot[2],
             },
         );
     }

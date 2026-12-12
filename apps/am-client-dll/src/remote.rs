@@ -401,7 +401,7 @@ pub unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
 ///
 /// # Safety
 /// `ped` is a live character record, on the main thread.
-unsafe fn face(ped: usize, heading: f32) {
+pub(crate) unsafe fn face(ped: usize, heading: f32) {
     let (s, c) = heading.sin_cos();
     let m = (ped + 0x40) as *mut f32;
     // SAFETY: the caller's promise; the matrix is 16 floats at +0x40.
