@@ -19,6 +19,8 @@ struct Players {
     /// When each player's position last arrived, and where it was: position,
     /// heading (radians from +y, counter-clockwise).
     seen: HashMap<PlayerId, (Instant, [f32; 3], f32)>,
+    /// Their health as their games said.
+    vitals: HashMap<PlayerId, am_protocol::Vitals>,
 }
 
 static PLAYERS: Mutex<Option<Players>> = Mutex::new(None);
@@ -35,6 +37,7 @@ pub fn reset(me: PlayerId, others: impl IntoIterator<Item = (PlayerId, String)>)
             me,
             names: others.into_iter().collect(),
             seen: HashMap::new(),
+            vitals: HashMap::new(),
         }
     });
 }
@@ -47,7 +50,26 @@ pub fn left(id: PlayerId) {
     with(|p| {
         p.names.remove(&id);
         p.seen.remove(&id);
+        p.vitals.remove(&id);
     });
+}
+
+/// Another player's health changed.
+pub fn vitals_changed(id: PlayerId, v: am_protocol::Vitals) {
+    with(|p| {
+        if p.names.contains_key(&id) {
+            p.vitals.insert(id, v);
+        }
+    });
+}
+
+/// Other players' health, as far as their games said.
+pub fn vitals() -> Vec<(PlayerId, am_protocol::Vitals)> {
+    with(|p| {
+        let mut out: Vec<_> = p.vitals.iter().map(|(id, v)| (*id, *v)).collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
+    })
 }
 
 pub fn name(id: PlayerId) -> Option<String> {

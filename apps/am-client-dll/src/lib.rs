@@ -1473,6 +1473,9 @@ fn session(
                         args: chat_event_args(author, text),
                     });
                 }
+                ServerMsg::PlayerVitals { id, vitals } => {
+                    players::vitals_changed(id, vitals);
+                }
                 ServerMsg::PlayerLeft { id, reason } => {
                     players::left(id);
                     #[cfg(windows)]
@@ -1723,6 +1726,7 @@ fn script_loop(
             }
             v.players = players::active(Instant::now());
             v.places = players::places(Instant::now());
+            v.vitals = players::vitals();
         }
         // The player's changes on resources' settings tabs, saved for this
         // server.
@@ -2021,6 +2025,7 @@ fn sync(
     let mut sent = 0u64;
     let mut health_seen: Option<f32> = None;
     let mut dead_since: Option<Instant> = None;
+    let mut vitals_sent: Option<(am_protocol::Vitals, Instant)> = None;
     while !sender.closed() {
         let now = Instant::now();
         let reading = player::read(mem, image, layout);
@@ -2094,6 +2099,34 @@ fn sync(
             }
         } else {
             dead_since = Some(now);
+        }
+        // Health, death and killer for the server: when they change, at
+        // most four times a second while health runs down (a death at once).
+        if reading.is_some() {
+            sender.set_pose(if dead { am_protocol::pose::DEAD } else { 0 });
+            let vitals = am_protocol::Vitals {
+                health: health.map_or(0, |h| {
+                    h.round().clamp(0.0, f32::from(am_protocol::Vitals::MAX)) as u16
+                }),
+                armour: 0,
+                dead,
+                killer: match killer {
+                    Some(am_client_script::Killer::Player { id, .. }) if dead => Some(id),
+                    _ => None,
+                },
+            };
+            let due = match vitals_sent {
+                None => true,
+                Some((v, at)) => {
+                    v != vitals
+                        && (v.dead != vitals.dead
+                            || now.duration_since(at) >= Duration::from_millis(250))
+                }
+            };
+            if due {
+                vitals_sent = Some((vitals, now));
+                let _ = outbox.send(ClientMsg::Vitals(vitals));
+            }
         }
         if let Some(r) = reading {
             let vel = match last {

@@ -32,7 +32,7 @@ The console's `players` shows each player's flag count.
 - **The first spawn:** the first `join_grace` seconds after joining.
 - **Moves by the server:** 3 seconds after `SetEntityCoords(GetPlayerPed(id), ...)`
   or `SetPlayerRoutingBucket`.
-- **Respawns:** a dead player (the `DEAD` pose), and 3 seconds after they stop
+- **Respawns:** a dead player (the `DEAD` pose, or their game reporting the death), and 3 seconds after they stop
   being dead.
 - **Falling:** moving down isn't limited.
 - **Cars:** `max_speed` is above any vehicle.

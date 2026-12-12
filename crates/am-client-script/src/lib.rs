@@ -141,6 +141,8 @@ pub struct GameView {
     /// The other players in scope: server id, position, heading (radians
     /// from +y, counter-clockwise).
     pub places: Vec<(u32, [f32; 3], f32)>,
+    /// Other players' health as their games said (server id first).
+    pub vitals: Vec<(u32, am_protocol::Vitals)>,
     pub voice: VoiceView,
     /// Once the world is drawn.
     pub camera: Option<Camera>,
@@ -1507,10 +1509,21 @@ impl ClientScript {
                 at.map(|a| a.2),
             ))
         })?;
+        // Another player's health, armour and death, once their game said.
+        let s = self.shared.clone();
+        let vitals = self.lua.create_function(move |_, id: i64| {
+            let v = s.view.lock().unwrap();
+            let at = v.vitals.iter().find(|p| i64::from(p.0) == id).map(|p| p.1);
+            Ok((
+                at.map(|a| a.health),
+                at.map(|a| a.armour),
+                at.map(|a| a.dead),
+            ))
+        })?;
         self.lua
             .load(LOCAL_PED_LUA)
             .set_name("=localped")
-            .call::<()>((killer, place))?;
+            .call::<()>((killer, place, vitals))?;
         am_script_lua::compat::coords_as_vectors(
             &self.lua,
             &[
@@ -1645,7 +1658,7 @@ local function over(name, mine, none)
 end
 -- Other players' characters: OTHERS + their server id, while in scope.
 local OTHERS = 131072
-local killer, place = ...
+local killer, place, vitals_of = ...
 function PlayerPedId() return PED end
 -- The local player: as in `GetPlayerServerId(PlayerId())`.
 function PlayerId() return 0 end
@@ -1715,6 +1728,21 @@ others("DoesEntityExist", function() return true end)
 others("GetEntityCoords", function(x, y, z) return x, y, z end)
 others("GetEntityHeading", function(_, _, _, h) return math.deg(h) % 360 end)
 others("GetEntityType", function() return 1 end)
+-- Their health, as their game said.
+local function other_vitals(name, f)
+    local under = rawget(_G, name)
+    _G[name] = function(id, ...)
+        if math.type(id) == "integer" and id > OTHERS then
+            local h, a, d = vitals_of(id - OTHERS)
+            if h then return f(h, a, d) end
+        end
+        if under then return under(id, ...) end
+    end
+end
+other_vitals("GetEntityHealth", function(h) return h end)
+other_vitals("GetPedArmour", function(_, a) return a end)
+other_vitals("IsEntityDead", function(_, _, d) return d end)
+other_vitals("IsPedDeadOrDying", function(_, _, d) return d end)
 "#;
 
 /// Blips that follow an entity (FiveM's names): a blip at the entity's
@@ -1927,6 +1955,7 @@ mod tests {
             pressed: vec!["horn".into()],
             players: vec![(3, "Me".into())],
             places: Vec::new(),
+            vitals: Vec::new(),
             voice: VoiceView::default(),
             camera: None,
             clock: None,
@@ -2323,6 +2352,41 @@ mod tests {
                 "[k] 0\t7\t0\t7\t-1\ttrue\tfalse\ttrue\t0\tfalse".into()
             )]
         );
+    }
+
+    #[test]
+    fn other_players_health_as_their_games_said() {
+        let mut s = ClientScript::new("h").unwrap();
+        s.install_local_ped().unwrap();
+        s.exec(
+            "a.lua",
+            r#"
+            CreateThread(function()
+                local ann, bob = GetPlayerPed(7), GetPlayerPed(8)
+                print(GetEntityHealth(ann), GetPedArmour(ann), IsEntityDead(ann),
+                      IsPedDeadOrDying(ann, true), GetEntityHealth(bob))
+            end)
+            "#,
+        )
+        .unwrap();
+        let view = GameView {
+            server_id: 3,
+            players: vec![(3, "Me".into()), (7, "Ann".into()), (8, "Bob".into())],
+            places: vec![(7, [1.0; 3], 0.0), (8, [2.0; 3], 0.0)],
+            vitals: vec![(
+                7,
+                am_protocol::Vitals {
+                    health: 0,
+                    armour: 40,
+                    dead: true,
+                    killer: Some(3),
+                },
+            )],
+            ..Default::default()
+        };
+        let out = s.tick(Instant::now(), &view);
+        // Bob's game has not said: nothing known.
+        assert_eq!(out, [Output::Log("[h] 0\t40\ttrue\ttrue\t0".into())]);
     }
 
     #[test]
