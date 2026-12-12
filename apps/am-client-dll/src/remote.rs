@@ -88,7 +88,8 @@ struct State {
     /// they are seen drawn (moving one every frame from the start keeps it
     /// from ever being drawn).
     placed: HashMap<u32, [f32; 3]>,
-    /// When each character was last ordered to walk on (see `walk_on`).
+    /// When each character was last ordered to walk on (see `walk_on`),
+    /// where to and how fast (a move ratio; 0: told to stand).
     ordered: HashMap<u32, (std::time::Instant, [f32; 3], f32)>,
     /// The car each character sits in.
     seated: HashMap<u32, crate::vehicles::Car>,
@@ -504,6 +505,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             None => s.seated.remove(&id),
                         };
                         s.placed.remove(&id);
+                        s.ordered.remove(&id);
                     }
                     // In a car (or held in one): the game moves the character.
                     if s.seated.contains_key(&id) {
@@ -539,16 +541,19 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             unsafe { face(ped, pose.heading) };
                         }
                         // A little ahead, so it keeps going between orders.
+                        let standing = speed <= WALKING;
                         let aim = [
                             to[0] + pose.vel[0] * AHEAD,
                             to[1] + pose.vel[1] * AHEAD,
                             to[2],
                         ];
-                        let ratio = move_ratio(speed);
+                        let ratio = if standing { 0.0 } else { move_ratio(speed) };
                         // A new order restarts the walk: only when the point
                         // or the gait changed enough, or the old one ran out.
                         let due = match s.ordered.get(&id) {
-                            None => true,
+                            None => !standing,
+                            // Stopping and setting off at once; standing, once.
+                            Some((_, _, r)) if standing || *r == 0.0 => *r != ratio,
                             Some((at, last, r)) => {
                                 let moved = (aim[0] - last[0]).hypot(aim[1] - last[1]);
                                 now.duration_since(*at) >= ORDER_EVERY
@@ -556,8 +561,11 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                                     || now.duration_since(*at) >= ORDER_STALE
                             }
                         };
-                        if due && speed > WALKING {
+                        if due {
                             s.ordered.insert(id, (now, aim, ratio));
+                            // Told to go where it is, it ends its walk: the
+                            // old order would have it walk on the spot.
+                            let (aim, ratio) = if standing { (to, 1.0) } else { (aim, ratio) };
                             // SAFETY: a character we made, on the main thread.
                             unsafe { crate::npc::go_to(image, ped, aim, ratio) };
                         }
@@ -656,6 +664,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                 teleport(ped, [0.0, 0.0, -500.0]);
                 s.peds.remove(&id);
                 s.placed.remove(&id);
+                s.ordered.remove(&id);
                 s.speeds.remove(&id);
             }
         }
@@ -669,6 +678,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
             .collect();
         for id in gone {
             s.placed.remove(&id);
+            s.ordered.remove(&id);
             s.speeds.remove(&id);
             s.tracks.remove(&id);
             s.tries.remove(&id);
