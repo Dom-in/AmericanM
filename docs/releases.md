@@ -51,13 +51,23 @@ Files the package doesn't have, such as your own, are left alone. Settings, save
 
 ## The release key
 
-Until there is a key, `RELEASE_KEYS` is empty and `americanm update` says that updates are off. To set one up, once:
+Releases are signed with the key whose public half is in `RELEASE_KEYS` (made 2026-12-12). Its secret half is in two places:
 
-```text
-cargo run -p am-updater --bin americanm-release -- keygen
-```
+- the repository secret `AMERICANM_RELEASE_KEY`, which the release workflow uses
+- the owner's offline copy
 
-1. Put the `secret` line's value in the repository secret `AMERICANM_RELEASE_KEY`. Keep a copy offline. Whoever has it can ship code to every AmericanM install.
-2. Put the `public` line's value in `RELEASE_KEYS` and release that build.
+Whoever has the secret can ship code to every AmericanM install, so it is never committed, logged or shared.
 
-To change keys, add the new public key to `RELEASE_KEYS` in a release signed with the old key. Remove the old key a release later, once installs have the new one.
+To change keys:
+
+1. Make a new one:
+
+   ```text
+   cargo run -p am-updater --bin americanm-release -- keygen
+   ```
+
+2. Add its `public` value to `RELEASE_KEYS`, and ship that in a release still signed with the old key.
+3. Then put the new `secret` in `AMERICANM_RELEASE_KEY`.
+4. Remove the old public key a release later, once installs have the new one.
+
+If the secret is ever exposed, do the same, and remove the exposed key from `RELEASE_KEYS` in that first release.
