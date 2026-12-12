@@ -75,7 +75,8 @@ enum Cmd {
     /// throwaway key, walks a circle round `--around x,y,z`, then round the
     /// first other player it receives (unless `--fixed`), printing them.
     /// `--car <model>` drives a car of that model (name or 0x hash) instead,
-    /// at `--speed` m/s, as a networked entity.
+    /// as a networked entity. `--speed` sets the metres a second: 1.5 on
+    /// foot and 8 in a car when not given (the tour sets its own).
     Bot {
         address: String,
         #[arg(long, default_value = "Bot")]
@@ -88,8 +89,8 @@ enum Cmd {
         fixed: bool,
         #[arg(long, value_parser = parse_model)]
         car: Option<u32>,
-        #[arg(long, default_value_t = 8.0)]
-        speed: f32,
+        #[arg(long, conflicts_with = "tour", value_parser = parse_speed)]
+        speed: Option<f32>,
         /// Two minutes of standing, turning, walking, jogging, sprinting
         /// and hopping round `--around` (printing when each starts), then
         /// leave. For testing sync between two PCs.
@@ -997,6 +998,15 @@ fn parse_model(s: &str) -> std::result::Result<u32, String> {
         Some(h) => u32::from_str_radix(h, 16).map_err(|e| e.to_string()),
         None if !s.is_empty() => Ok(am_protocol::joaat(s)),
         None => Err("empty model".into()),
+    }
+}
+
+/// Metres a second: above 0, at most 100.
+fn parse_speed(s: &str) -> std::result::Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(v) if v > 0.0 && v <= 100.0 => Ok(v),
+        Ok(_) => Err("a speed is above 0 and at most 100 m/s".into()),
+        Err(e) => Err(e.to_string()),
     }
 }
 

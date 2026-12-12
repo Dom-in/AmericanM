@@ -23,13 +23,24 @@ pub struct Options {
     /// registered as the bot's own entity and its state sent like a
     /// player's game sends its car's.
     pub car: Option<u32>,
-    /// Metres a second along the circle.
-    pub speed: f32,
+    /// Metres a second along the circle; [`WALK_SPEED`] on foot and
+    /// [`CAR_SPEED`] in a car when not given.
+    pub speed: Option<f32>,
     /// Run [`TOUR`] once round `around`, then leave (instead of walking
     /// for ever).
     pub tour: bool,
     /// Every other player's state received, as CSV.
     pub log: Option<std::path::PathBuf>,
+}
+
+/// The bot's pace without `--speed`: walking, or driving.
+pub const WALK_SPEED: f32 = 1.5;
+pub const CAR_SPEED: f32 = 8.0;
+
+/// Metres a second along the circle: `--speed`, or the default for
+/// walking or driving.
+pub fn speed_of(asked: Option<f32>, driving: bool) -> f32 {
+    asked.unwrap_or(if driving { CAR_SPEED } else { WALK_SPEED })
 }
 
 /// One part of the tour: `secs` long, `speed` m/s along the circle.
@@ -241,7 +252,7 @@ pub fn run(
         let sender = s.state_sender();
         let control = s.control_sender();
         let radius = o.radius;
-        let (car, speed) = (o.car, if o.car.is_some() { o.speed } else { 1.5 });
+        let (car, speed) = (o.car, speed_of(o.speed, o.car.is_some()));
         // The car's server id once the server answers.
         let car_id: Arc<Mutex<Option<am_protocol::EntityId>>> = Arc::new(Mutex::new(None));
         let car_seen = car_id.clone();
@@ -381,6 +392,14 @@ mod tests {
         }
         // Moving +y at t = 0: heading 0 (facing +y).
         assert!(orbit_at(c, 6.0, 1.5, 0.0).2.abs() < 1e-6);
+    }
+
+    #[test]
+    fn speed_applies_on_foot_and_in_a_car() {
+        assert_eq!(speed_of(None, false), WALK_SPEED);
+        assert_eq!(speed_of(None, true), CAR_SPEED);
+        assert_eq!(speed_of(Some(5.0), false), 5.0);
+        assert_eq!(speed_of(Some(20.0), true), 20.0);
     }
 
     #[test]
