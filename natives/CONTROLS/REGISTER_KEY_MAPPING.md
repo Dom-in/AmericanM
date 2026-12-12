@@ -17,7 +17,7 @@ Binds a key to a console command while the game has the keyboard. For a `+name` 
 * **command**: The command, e.g. `+scoreboard`.
 * **description**: Shown to players.
 * **mapper**: `"keyboard"`; other mappers are ignored.
-* **key**: A `keybinds.txt` key name: `T`, `F5`, `Num4`, `Enter`, `Home`, `PageUp`, …
+* **key**: A `keybinds.txt` key name: `T`, `F5`, `Num4`, `Enter`, `Home`, `PageUp`, â€¦
 
 ## Examples
 
