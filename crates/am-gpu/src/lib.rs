@@ -100,6 +100,34 @@ pub struct Recommendation {
 
 const GIB: u64 = 1 << 30;
 
+/// Commit memory (RAM plus pagefile) Windows can still hand out, in bytes.
+#[cfg(windows)]
+pub fn free_commit() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a correctly sized struct with its length set.
+    unsafe { GlobalMemoryStatusEx(&mut m) }.ok()?;
+    Some(m.ullAvailPageFile)
+}
+
+#[cfg(not(windows))]
+pub fn free_commit() -> Option<u64> {
+    None
+}
+
+/// Free commit below which a layer should build only the pipelines in use
+/// (`LARP_LAZY_PIPELINES=1`): the game takes about 10 GB, and replaying
+/// the whole pipeline list on top of it ran Windows out of commit memory
+/// and hung the driver on a 16 GB PC with a 5 GB pagefile.
+pub const LAZY_PIPELINES_BELOW: u64 = 14 * GIB;
+
+pub fn lazy_pipelines_advised(free_commit: Option<u64>) -> bool {
+    free_commit.is_some_and(|f| f < LAZY_PIPELINES_BELOW)
+}
+
 /// Picks the first hardware adapter (adapters come in DXGI's
 /// high-performance order, the order Windows would use for the game) and
 /// says what to run on it.
@@ -163,6 +191,12 @@ pub fn recommend(adapters: &[AdapterInfo]) -> Option<Recommendation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lazy_pipelines_when_commit_is_short() {
+        assert!(lazy_pipelines_advised(Some(11 * GIB)));
+        assert!(!lazy_pipelines_advised(Some(20 * GIB)));
+        assert!(!lazy_pipelines_advised(None), "unknown: the layer decides");
+    }
 
     fn card(vendor_id: u32, vram_gib: u64, mesh: u32) -> AdapterInfo {
         AdapterInfo {
