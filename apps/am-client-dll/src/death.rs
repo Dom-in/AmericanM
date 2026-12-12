@@ -187,6 +187,44 @@ impl Respawns {
     }
 }
 
+/// When to stop the game's own death effect (see `deathfx`), frame by frame.
+///
+/// While the player is dead and no resource wants the game's death look,
+/// the effect is stopped once at the death and again whenever it is found
+/// running. When the player comes back it is stopped once more, wanted or
+/// not, so nothing of it is left over.
+#[derive(Debug, Default)]
+pub struct FxPlan {
+    was_dead: bool,
+    stopped: bool,
+}
+
+impl FxPlan {
+    pub const fn new() -> Self {
+        FxPlan {
+            was_dead: false,
+            stopped: false,
+        }
+    }
+
+    /// This frame: the player is `dead`, a resource `wants` the death look,
+    /// the effect is `running`. True to stop it now.
+    pub fn step(&mut self, dead: bool, wants: bool, running: bool) -> bool {
+        let back = self.was_dead && !dead;
+        self.was_dead = dead;
+        if !dead {
+            self.stopped = false;
+            return back;
+        }
+        if wants {
+            return false;
+        }
+        let first = !self.stopped;
+        self.stopped = true;
+        first || running
+    }
+}
+
 /// What killed the local player, from the handle of what last hurt it
 /// ([`damage_source`]): itself, another player's character (`players`:
 /// server id and handle), another player's car (`cars`: driver and
@@ -261,6 +299,37 @@ mod tests {
         assert!(r.seen(Sign::Revived, s(400)));
         assert!(r.seen(Sign::Story, s(420)));
         assert_eq!(r.count(), 6);
+    }
+
+    #[test]
+    fn the_death_effect_is_stopped_while_dead_and_on_the_way_back() {
+        let mut p = FxPlan::default();
+        // Alive: never, even with the effect running.
+        assert!(!p.step(false, false, true));
+        // A death: stopped at once, then only when it runs again.
+        assert!(p.step(true, false, true));
+        assert!(!p.step(true, false, false));
+        assert!(p.step(true, false, true));
+        assert!(!p.step(true, false, false));
+        // Back: once more, then nothing.
+        assert!(p.step(false, false, false));
+        assert!(!p.step(false, false, false));
+        // A second death stops it again.
+        assert!(p.step(true, false, false));
+    }
+
+    #[test]
+    fn a_resource_keeps_the_death_effect_until_the_player_is_back() {
+        let mut p = FxPlan::default();
+        assert!(!p.step(true, true, true));
+        assert!(!p.step(true, true, true));
+        // It stops wanting it while the player is still dead.
+        assert!(p.step(true, false, true));
+        assert!(!p.step(true, false, false));
+        // Wanted again, then the player comes back: cleared all the same.
+        assert!(!p.step(true, true, true));
+        assert!(p.step(false, true, true));
+        assert!(!p.step(false, true, true));
     }
 
     /// Sparse memory: unwritten bytes are unreadable.

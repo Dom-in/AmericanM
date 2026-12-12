@@ -39,6 +39,8 @@ mod console;
 mod crash;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod death;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod deathfx;
 #[cfg(windows)]
 mod debug;
 #[cfg(windows)]
@@ -736,6 +738,9 @@ pub fn run() {
                                     }
                                     for n in world::take_notes() {
                                         notes_log.line(&format!("world: {n}"));
+                                    }
+                                    for n in deathfx::take_notes() {
+                                        notes_log.line(&format!("death effect: {n}"));
                                     }
                                     for n in debug::take_notes() {
                                         notes_log.line(&format!("debug menu: {n}"));
@@ -2072,6 +2077,7 @@ fn sync(
         let flag = reading.is_some_and(|_| death::dead(mem, image).unwrap_or(false));
         if let Some(now_dead) = dead_flag.update(flag, now) {
             dead = now_dead;
+            deathfx::player_dead(dead);
             killer = None;
             match reading.filter(|_| dead) {
                 Some(r) => {
