@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AmericanM server</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f6f4; --card: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e3de; --accent: #2f6fd6; --warn: #c2410c; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141413; --card: #1e1e1c; --ink: #ecece8; --muted: #9a9a93; --line: #34342f; --accent: #6ea0f0; --warn: #f0894e; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 16px 20px 4px; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; }
+  .muted { color: var(--muted); }
+  main { padding: 12px 20px 24px; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .label { color: var(--muted); font-size: 12px; }
+  .value { font-size: 24px; font-variant-numeric: tabular-nums; margin: 2px 0 6px; }
+  canvas { width: 100%; height: 48px; display: block; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .wide { grid-column: 1 / -1; }
+  .bad { color: var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1>AmericanM server</h1>
+  <span class="muted" id="about">connecting…</span>
+</header>
+<main>
+  <div class="card"><div class="label">Players</div><div class="value" id="players">–</div><canvas id="c-players"></canvas></div>
+  <div class="card"><div class="label">Tick time, average / slowest (ms)</div><div class="value" id="tick">–</div><canvas id="c-tick"></canvas></div>
+  <div class="card"><div class="label">CPU (% of one core)</div><div class="value" id="cpu">–</div><canvas id="c-cpu"></canvas></div>
+  <div class="card"><div class="label">Memory (MiB)</div><div class="value" id="mem">–</div><canvas id="c-mem"></canvas></div>
+  <div class="card"><div class="label">Network out / in (KiB/s)</div><div class="value" id="net">–</div><canvas id="c-net"></canvas></div>
+  <div class="card"><div class="label">Messages handled (per second)</div><div class="value" id="msgs">–</div><canvas id="c-msgs"></canvas></div>
+  <div class="card wide">
+    <div class="label">Resources</div>
+    <table>
+      <thead><tr><th>Resource</th><th>Script time (ms/s)</th><th>Memory (MiB)</th></tr></thead>
+      <tbody id="resources"><tr><td colspan="3" class="muted">–</td></tr></tbody>
+    </table>
+  </div>
+</main>
+<script>
+"use strict";
+const EVERY = 2000, KEEP = 150; // 5 minutes of points
+const series = {};
+let last = null;
+
+function push(name, ...values) {
+  const s = series[name] || (series[name] = values.map(() => []));
+  values.forEach((v, i) => { s[i].push(v); if (s[i].length > KEEP) s[i].shift(); });
+}
+
+function draw(name) {
+  const c = document.getElementById("c-" + name), s = series[name];
+  if (!c || !s) return;
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext("2d");
+  g.scale(dpr, dpr);
+  const top = Math.max(1e-9, ...s.flat());
+  const style = getComputedStyle(document.documentElement);
+  const colours = [style.getPropertyValue("--accent"), style.getPropertyValue("--muted")];
+  s.forEach((line, i) => {
+    g.beginPath();
+    line.forEach((v, j) => {
+      const x = KEEP > 1 ? (j + KEEP - line.length) / (KEEP - 1) * w : 0;
+      const y = h - 2 - (v / top) * (h - 4);
+      j ? g.lineTo(x, y) : g.moveTo(x, y);
+    });
+    g.strokeStyle = colours[i] || colours[0];
+    g.lineWidth = 1.5;
+    g.stroke();
+  });
+}
+
+function text(id, t, bad) {
+  const e = document.getElementById(id);
+  e.textContent = t;
+  e.classList.toggle("bad", !!bad);
+}
+
+function fixed(v, n) { return Number.isFinite(v) ? v.toFixed(n) : "–"; }
+
+function show(m) {
+  const mins = Math.floor(m.uptime_seconds / 60);
+  text("about", `version ${m.version} · up ${Math.floor(mins / 60)} h ${mins % 60} min · ${m.tick_rate} ticks/s · ${m.resources.length} resources`);
+  text("players", `${m.players} / ${m.max_players}`);
+  push("players", m.players);
+  if (last) {
+    const dt = Math.max(1e-3, m.uptime_seconds - last.uptime_seconds);
+    const dTicks = m.ticks_total - last.ticks_total;
+    const avg = dTicks > 0 ? (m.tick_seconds_total - last.tick_seconds_total) / dTicks * 1e3 : 0;
+    const max = m.tick_max_seconds * 1e3;
+    // A tick slower than its share of a second is late.
+    text("tick", `${fixed(avg, 2)} / ${fixed(max, 2)}`, max > 1000 / m.tick_rate);
+    push("tick", avg, max);
+    if (m.cpu_seconds_total != null && last.cpu_seconds_total != null) {
+      const cpu = (m.cpu_seconds_total - last.cpu_seconds_total) / dt * 100;
+      text("cpu", fixed(cpu, 1));
+      push("cpu", cpu);
+    }
+    const out = (m.network_sent_bytes_total - last.network_sent_bytes_total) / 1024 / dt;
+    const inn = (m.network_received_bytes_total - last.network_received_bytes_total) / 1024 / dt;
+    text("net", `${fixed(out, 1)} / ${fixed(inn, 1)}`);
+    push("net", out, inn);
+    const msgs = (m.inbound_messages_total - last.inbound_messages_total) / dt;
+    text("msgs", fixed(msgs, 1));
+    push("msgs", msgs);
+    const before = Object.fromEntries(last.resources.map(r => [r.name, r]));
+    const rows = m.resources.map(r => {
+      const b = before[r.name];
+      const ms = b ? (r.script_seconds_total - b.script_seconds_total) / dt * 1e3 : 0;
+      return { name: r.name, ms, mib: r.memory_bytes / 1048576 };
+    }).sort((a, b) => b.ms - a.ms);
+    const body = document.getElementById("resources");
+    body.replaceChildren(...rows.map(r => {
+      const tr = document.createElement("tr");
+      for (const v of [r.name, fixed(r.ms, 2), fixed(r.mib, 1)]) {
+        const td = document.createElement("td");
+        td.textContent = v;
+        tr.append(td);
+      }
+      return tr;
+    }));
+  }
+  if (m.memory_bytes != null) {
+    const mib = m.memory_bytes / 1048576;
+    text("mem", fixed(mib, 1));
+    push("mem", mib);
+  }
+  Object.keys(series).forEach(draw);
+  last = m;
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/metrics.json", { cache: "no-store" });
+    show(await r.json());
+  } catch (e) {
+    text("about", "the server does not answer", true);
+  }
+  setTimeout(poll, EVERY);
+}
+poll();
+window.addEventListener("resize", () => Object.keys(series).forEach(draw));
+</script>
+</body>
+</html>

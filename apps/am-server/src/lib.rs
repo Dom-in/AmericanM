@@ -21,6 +21,7 @@ pub mod capture;
 pub mod config;
 pub mod entities;
 pub mod grid;
+pub mod metrics;
 mod net;
 pub mod perms;
 pub mod rcon;
@@ -103,6 +104,8 @@ pub struct ServerHandle {
     pub fingerprint: am_net::Fingerprint,
     /// Where RCON listens, if it is on.
     pub rcon_addr: Option<SocketAddr>,
+    /// Where the metrics listener is, if it is on.
+    pub metrics_addr: Option<SocketAddr>,
     pub inbound: std::sync::mpsc::Sender<Inbound>,
     sim: Option<std::thread::JoinHandle<()>>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -209,7 +212,17 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
         )?),
         None => None,
     };
-    let sim = sim::Sim::new(cfg, dir.to_owned(), shared, rx)?;
+    let (snapshot, metrics_addr) = if cfg.metrics.enabled {
+        let snapshot = metrics::SharedSnapshot::default();
+        let addr = metrics::start(&runtime, cfg.metrics.bind, snapshot.clone())?;
+        (Some(snapshot), Some(addr))
+    } else {
+        (None, None)
+    };
+    let mut sim = sim::Sim::new(cfg, dir.to_owned(), shared, rx)?;
+    if let Some(s) = snapshot {
+        sim.publish_metrics_to(s);
+    }
     let sim = std::thread::Builder::new()
         .name("am-sim".into())
         .spawn(move || sim.run())?;
@@ -218,6 +231,7 @@ pub fn start(cfg: ServerConfig, dir: &Path) -> anyhow::Result<ServerHandle> {
         addr,
         fingerprint: cert.fingerprint,
         rcon_addr,
+        metrics_addr,
         inbound: tx,
         sim: Some(sim),
         runtime: Some(runtime),
