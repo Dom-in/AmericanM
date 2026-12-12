@@ -168,7 +168,10 @@ fn boot_watch(log: &mut Log, image: usize) {
     let mut spied = None;
     let mut load_seen = false;
     let mut load_last = u32::MAX;
-    while t0.elapsed() < Duration::from_secs(600) {
+    // Ten minutes, and on until the world is ready: a first start that
+    // builds a layer's shader cache can take longer, and the session waits
+    // for the ready this loop sees.
+    while t0.elapsed() < Duration::from_secs(600) || !loading::is_ready() {
         let (session, run) = boot::states();
         let (signal, started, ticks) = boot::status();
         let now = (session, run, signal, started);
