@@ -205,9 +205,17 @@ pub const UNBOUND_CONTROLS: &str = concat!(
 
 /// Releases AmericanM has installed, launched into the world and played
 /// with its client loaded, by layer, tag and archive hash. The `Validated`
-/// channel installs only these. Empty until a release passes that check;
-/// see `docs/04-roadmap-and-risks.md` ("Validating a layer release").
-pub const VALIDATED: &[(LayerId, &str, &str)] = &[];
+/// channel installs only these; see `docs/04-roadmap-and-risks.md`
+/// ("Validating a layer release").
+pub const VALIDATED: &[(LayerId, &str, &str)] = &[
+    // 2026-12-12, RTX card, 16 GB RAM: world loaded, joined a server,
+    // resources, chat, another player drawn; a 15-minute session.
+    (
+        LayerId::Vodka,
+        "v0.6.3",
+        "648141989cbd35a587e784c62411f35020a91a6a2b477e69dbe3951f2b952786",
+    ),
+];
 
 pub fn is_validated(layer: LayerId, tag: &str, sha256: Option<&str>) -> bool {
     VALIDATED.iter().any(|(l, t, h)| {
