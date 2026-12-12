@@ -62,6 +62,9 @@ user works today.
   queue (512) overflowing disconnects it.
 - Interest: a uniform grid. Each tick a player receives the states of others within
   `stream_radius` (default 400 m), nearest first, at most 128, packed 32 per datagram.
+  Player states go every tick, also when the player stands still. Entity states
+  (cars, peds, objects) go every tick while they move or change owner, 3 more
+  ticks after they stop, then once a second.
 - Interpolation and prediction are client-side and come with M3, once remote
   peds exist to move.
 

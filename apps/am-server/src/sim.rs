@@ -1140,7 +1140,8 @@ impl Sim {
     /// fitting player (see [`entities::Registry::rebalance`]); every player
     /// is told what entered and left its scope (a deleted entity leaves it)
     /// and who owns what it sees; and gets the states of the entities in
-    /// scope that others own.
+    /// scope that others own (those standing still at a heartbeat, see
+    /// [`entities::Scope::due`]).
     fn sync_entities(&mut self) {
         let hub = self.hub.clone();
         let mut hub = hub.lock().unwrap_or_else(|e| e.into_inner());
@@ -1174,6 +1175,7 @@ impl Sim {
             }
         }
         let mut datagrams = Vec::new();
+        let sent_at = Instant::now();
         for (pid, p) in &mut self.players {
             // A player not placed yet sees nothing.
             let now = viewers
@@ -1190,15 +1192,17 @@ impl Sim {
                     msgs.push((*pid, ServerMsg::EntityCreated(info)));
                 }
             }
-            let mut states: Vec<_> = p
-                .scope
-                .known()
+            let known: Vec<_> = p.scope.known().collect();
+            let mut states: Vec<_> = known
+                .into_iter()
                 .filter_map(|id| {
                     let e = hub.registry.get(id)?;
                     // Only cars are simulated by their owner; peds and objects
                     // stand where the server has them, for the owner too.
-                    (e.owner != Some(*pid) || e.kind != am_protocol::EntityKind::Vehicle)
-                        .then_some((id, e.state))
+                    // What stands still goes at a heartbeat.
+                    ((e.owner != Some(*pid) || e.kind != am_protocol::EntityKind::Vehicle)
+                        && p.scope.due(id, e.state, e.owner, sent_at))
+                    .then_some((id, e.state))
                 })
                 .collect();
             states.sort_unstable_by_key(|(id, _)| *id);
