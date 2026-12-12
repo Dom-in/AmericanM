@@ -36,6 +36,9 @@ const FIRST_DELAY: f64 = 0.1;
 /// Seconds the delay changes per second: playback runs at most this much
 /// too fast or too slow.
 const SLEW: f64 = 0.08;
+/// After a character was carried past the newest state, what that was off
+/// by shrinks by this much a second (e-fold) instead of showing as a leap.
+const BLEND: f64 = 8.0;
 /// A delay this wrong (s) is put right at once.
 const RESYNC: f64 = 1.0;
 /// A gap this long (ms) on the sender's clock, or a step back, starts over.
@@ -81,6 +84,11 @@ pub struct Track {
     late: VecDeque<(f64, f64)>,
     /// Our clock less the sender's moment being shown, and when that was.
     delay: Option<(f64, f64)>,
+    /// How the character was last drawn and the sender's moment it showed,
+    /// if that was past the newest state; and what is still left of having
+    /// been wrong there.
+    ahead: Option<(Pose, f64)>,
+    off: [f32; 3],
 }
 
 impl Track {
@@ -144,7 +152,29 @@ impl Track {
             };
         }
         self.delay = Some((delay, now.max(last)));
-        self.pose(now - delay)
+        let t = now - delay;
+        let mut pose = self.pose(t)?;
+        if let Some((drawn, then)) = self.ahead.take() {
+            // Off from where it would be by now, had nothing new come.
+            let on = (t - then) as f32;
+            let would: [f32; 3] = std::array::from_fn(|i| drawn.pos[i] + drawn.vel[i] * on);
+            self.off = if dist(would, pose.pos) > SNAP {
+                [0.0; 3]
+            } else {
+                std::array::from_fn(|i| would[i] - pose.pos[i])
+            };
+        }
+        let left = (-(now - last).max(0.0) * BLEND).exp() as f32;
+        for i in 0..3 {
+            self.off[i] *= left;
+            pose.pos[i] += self.off[i];
+        }
+        if self.samples.back().is_some_and(|s| t > s.t) {
+            self.ahead = Some((pose, t));
+            // All of it counted again from here.
+            self.off = [0.0; 3];
+        }
+        Some(pose)
     }
 
     /// How far behind the newest possible state characters are drawn (s).
@@ -300,6 +330,24 @@ mod tests {
         let (lo, hi) = pace(&drawn, 20.0);
         assert!(lo > -0.1 && hi < 14.0, "{lo}..{hi} m/s for 7");
         assert!(drawn.iter().all(|d| d.1 <= 7.0 * d.0 as f32 + 0.01));
+    }
+
+    #[test]
+    fn a_stalled_connection_is_caught_up_without_a_leap() {
+        // Nothing comes for half a second, once, then all of it.
+        let (drawn, _) = sprint(20.0, |sent| {
+            Some(if (10.0..10.5).contains(&sent) {
+                10.53 - sent
+            } else {
+                0.03
+            })
+        });
+        let (lo, hi) = pace(&drawn, 20.0);
+        // It stands meanwhile and then runs after, over several frames.
+        // (5 mm back as it comes to stand is not seen.)
+        assert!(lo > -0.5 && hi < 25.0, "{lo}..{hi} m/s for 7");
+        let end = drawn.iter().find(|d| d.0 > 12.0).unwrap();
+        assert!((7.0 * end.0 as f32 - end.1) < 1.8, "{end:?}");
     }
 
     #[test]

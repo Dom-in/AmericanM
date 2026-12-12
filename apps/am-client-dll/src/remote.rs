@@ -524,21 +524,27 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                             // SAFETY: a character we made, on the main thread.
                             unsafe { face(ped, pose.heading) };
                         }
-                        // A little ahead, so it keeps going between orders;
-                        // a gait faster when behind.
-                        // Behind: aim past the state by the gap, so the walk
-                        // itself catches up (the game's physics owns the
-                        // position: writing it does not stick).
-                        let behind = real.map_or([0.0; 2], |r| {
-                            [(to[0] - r.pos[0]) * CATCH_UP, (to[1] - r.pos[1]) * CATCH_UP]
-                        });
+                        // The steps are the game's; where they go is the
+                        // state's: its own walk strays by metres.
+                        else if let Some(r) = real
+                            && let Some(at) = corrected(r.pos, to, speed)
+                        {
+                            teleport(ped, at);
+                        }
+                        // Walking, the game turns it the way it goes.
+                        if speed <= WALKING
+                            && real.is_some_and(|r| turn(r.heading, pose.heading).abs() > 0.02)
+                        {
+                            // SAFETY: as above.
+                            unsafe { face(ped, pose.heading) };
+                        }
+                        // A little ahead, so it keeps going between orders.
                         let aim = [
-                            to[0] + pose.vel[0] * AHEAD + behind[0],
-                            to[1] + pose.vel[1] * AHEAD + behind[1],
+                            to[0] + pose.vel[0] * AHEAD,
+                            to[1] + pose.vel[1] * AHEAD,
                             to[2],
                         ];
-                        let ratio =
-                            (move_ratio(speed) + if gap > 0.8 { 1.0 } else { 0.0 }).min(3.0);
+                        let ratio = move_ratio(speed);
                         // A new order restarts the walk: only when the point
                         // or the gait changed enough, or the old one ran out.
                         let due = match s.ordered.get(&id) {
@@ -550,7 +556,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                                     || now.duration_since(*at) >= ORDER_STALE
                             }
                         };
-                        if due && (speed > 0.3 || gap > 0.5) {
+                        if due && speed > WALKING {
                             s.ordered.insert(id, (now, aim, ratio));
                             // SAFETY: a character we made, on the main thread.
                             unsafe { crate::npc::go_to(image, ped, aim, ratio) };
@@ -698,8 +704,9 @@ fn find_model(s: &mut State, image: usize) -> bool {
 }
 
 /// Other players' characters are walked by the game toward their states
-/// (its own steps, turns and slopes) rather than placed each frame
-/// (`AMERICANM_PED_FOLLOW=place`: placed).
+/// (its own steps, turns and slopes) and put right each frame, rather than
+/// only placed, which slides them along standing
+/// (`AMERICANM_PED_FOLLOW=place`: only placed).
 fn walk_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("AMERICANM_PED_FOLLOW").map_or(true, |v| v != "place")
@@ -714,8 +721,34 @@ const ORDER_EVERY: std::time::Duration = std::time::Duration::from_millis(400);
 const ORDER_STALE: std::time::Duration = std::time::Duration::from_millis(1500);
 const AHEAD: f32 = 1.0;
 const LOST: f32 = 3.0;
-/// How far past the state a character behind it aims, per metre behind.
-const CATCH_UP: f32 = 1.0;
+/// Slower than this (m/s) a character stands.
+const WALKING: f32 = 0.3;
+/// A character this near (m) its state is left alone: standing (else it
+/// would never settle) and moving.
+const NEAR_STANDING: f32 = 0.05;
+const NEAR_MOVING: f32 = 0.005;
+/// The game keeps a walked character's feet on the ground, so its height
+/// is its own unless this far (m) off: in the air, or on another floor.
+const HEIGHT_OFF: f32 = 0.4;
+
+/// Where to put a character that is at `here` and should be at `to`,
+/// moving at `speed`; `None` when it is well where it is.
+fn corrected(here: [f32; 3], to: [f32; 3], speed: f32) -> Option<[f32; 3]> {
+    let near = if speed > WALKING {
+        NEAR_MOVING
+    } else {
+        NEAR_STANDING
+    };
+    let high = (to[2] - here[2]).abs() > HEIGHT_OFF;
+    let off = (to[0] - here[0]).hypot(to[1] - here[1]) > near;
+    (off || high).then_some([to[0], to[1], if high { to[2] } else { here[2] }])
+}
+
+/// The way round from heading `a` to `b` (radians, the short way).
+fn turn(a: f32, b: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (b - a + PI).rem_euclid(TAU) - PI
+}
 
 /// The game's move ratio for a speed (m/s): 1 walks, 2 runs, 3 sprints.
 fn move_ratio(speed: f32) -> f32 {
@@ -951,6 +984,29 @@ mod tests {
             assert_eq!(s.tracks.len(), 2);
         });
         clear();
+    }
+
+    #[test]
+    fn characters_are_put_right_but_keep_their_feet_on_the_ground() {
+        let here = [10.0, 10.0, 4.9];
+        // Moving: onto the state, at the height the game gave it.
+        assert_eq!(
+            corrected(here, [10.2, 10.0, 4.7], 1.5),
+            Some([10.2, 10.0, 4.9])
+        );
+        // Standing a few centimetres off is well enough.
+        assert_eq!(corrected(here, [10.03, 10.0, 4.9], 0.0), None);
+        assert_eq!(
+            corrected(here, [10.1, 10.0, 4.9], 0.0),
+            Some([10.1, 10.0, 4.9])
+        );
+        // In the air, or a floor up.
+        assert_eq!(
+            corrected(here, [10.0, 10.0, 5.8], 0.0),
+            Some([10.0, 10.0, 5.8])
+        );
+        assert!((turn(3.1, -3.1) - 0.083).abs() < 0.01);
+        assert!((turn(0.5, 0.2) + 0.3).abs() < 1e-5);
     }
 
     #[test]
