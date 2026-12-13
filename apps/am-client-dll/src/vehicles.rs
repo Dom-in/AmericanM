@@ -537,30 +537,89 @@ pub unsafe fn follow(
     turn: [f32; 3],
     wakes: &mut Wakes,
     teleport: &dyn Fn(usize, [f32; 3]),
-) -> Option<(f32, Feed)> {
+) -> Option<Step> {
     let here = car::read(&am_memscan::SelfProcess, veh)?;
     let gap = car::dist(here.pos, want);
+    let mut step = Step {
+        gap,
+        feed: Feed::Rest,
+        snap: None,
+        here: (here.pos, here.rows),
+        after: (here.pos, here.rows),
+        sent: ([0.0; 3], [0.0; 3]),
+    };
     let asleep = car::physics(&am_memscan::SelfProcess, veh) == Some(car::Physics::Asleep);
     if asleep && car::resting(gap, vel, &here.rows, rows) {
-        return Some((gap, Feed::Rest));
+        return Some(step);
     }
     // SAFETY: the caller's promise.
     unsafe {
         let d = car::drive((here.pos, &here.rows), (want, rows), vel, turn);
-        if d.snap {
+        step.snap = d.snap;
+        step.sent = (d.vel, d.spin);
+        if d.snap.is_some() {
             set_rows(veh, rows);
             teleport(veh, want);
+            step.after = (want, *rows);
         }
-        let fed = feed(veh, handle, d.vel, d.spin);
-        if fed == Feed::Fed {
+        step.feed = feed(veh, handle, d.vel, d.spin);
+        if step.feed == Feed::Fed {
             wakes.failed = 0;
-            return Some((gap, fed));
+            return Some(step);
         }
         // Placed above: no gap left.
-        let (left, at) = if d.snap { (0.0, want) } else { (gap, here.pos) };
+        let (left, at) = if d.snap.is_some() {
+            (0.0, want)
+        } else {
+            (gap, here.pos)
+        };
         follow_placed(veh, left, want, vel, rows, wakes, teleport, at);
-        Some((gap, fed))
+        step.after = (want, *rows);
+        Some(step)
     }
+}
+
+/// This frame of a shown car, for its status line: where the game had it
+/// against its state, before anything was done, and what was done.
+fn now_line(d: &Step, want: [f32; 3]) -> String {
+    let (flat, height) = car::gaps(d.here.0, want);
+    format!(
+        "now at {:?}, {:.1} m from its state ({flat:.1} m flat, {height:+.1} m in height) {}",
+        d.here.0,
+        d.gap,
+        match (d.snap, d.feed) {
+            (Some(why), f) => format!("so put there ({why:?}), then {f:?}"),
+            (None, f) => format!("{f:?}"),
+        }
+    )
+}
+
+/// A shown car's last few seconds, for its status line.
+fn window_line(w: &car::Window) -> String {
+    let rates = match w.rates() {
+        Some(([speed, turn], [sent_speed, sent_turn])) => format!(
+            "the game moved it at {speed:.1} m/s and {turn:+.2} rad/s, given {sent_speed:.1} m/s and {sent_turn:+.2} rad/s"
+        ),
+        None => "no motion measured".into(),
+    };
+    format!(
+        "{} frames: velocity taken {}, put in place {} far + {} turned (largest gap {:.1} m), {rates}",
+        w.frames, w.fed, w.far, w.turned, w.worst
+    )
+}
+
+/// What [`follow`] did to a car this frame.
+pub struct Step {
+    /// How far (m) it was from where it should be, before anything was done.
+    pub gap: f32,
+    pub feed: Feed,
+    /// Whether, and why, it was put in place first.
+    pub snap: Option<car::Snap>,
+    /// Where the game had it, and where it was left.
+    pub here: ([f32; 3], car::Rows),
+    pub after: ([f32; 3], car::Rows),
+    /// The velocity and spin given.
+    pub sent: ([f32; 3], [f32; 3]),
 }
 
 /// [`follow`] for a car the game will not give a velocity: placed and
@@ -625,10 +684,9 @@ struct Shown {
     /// world) from the states before.
     rows: car::Rows,
     turn: [f32; 3],
-    /// Frames since the last status line its velocity was taken in, and
-    /// all of them.
-    fed: u32,
-    frames: u32,
+    /// What it did since the last status line, and when the last frame was.
+    window: car::Window,
+    frame: std::time::Instant,
 }
 
 impl Shown {
@@ -645,8 +703,8 @@ impl Shown {
             want,
             rows,
             turn: [0.0; 3],
-            fed: 0,
-            frames: 0,
+            window: car::Window::default(),
+            frame: std::time::Instant::now(),
         }
     }
 
@@ -936,8 +994,13 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                     && alive(v, h)
                 {
                     // SAFETY: a live car of ours, on the main thread.
-                    let wheels = unsafe { wheel_angle(h) }.map(|(_, a)| a);
-                    note(format!("own car {id}: wheel angle {wheels:?}"));
+                    let (wheels, health) =
+                        unsafe { (wheel_angle(h).map(|(_, a)| a), crate::health::of(image, v)) };
+                    note(format!(
+                        "own car {id}: at {:?}, physics {:?}, health {health:.0}, +0x148 of its part {wheels:?}",
+                        car::read(mem, v).map(|c| c.pos),
+                        car::physics(mem, v),
+                    ));
                 }
             }
             continue;
@@ -969,23 +1032,38 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                         teleport,
                     )
                 };
-                s.frames += 1;
-                if done.is_some_and(|(_, f)| matches!(f, Feed::Fed | Feed::Rest)) {
-                    s.fed += 1;
+                let dt = now.duration_since(s.frame).as_secs_f32();
+                s.frame = now;
+                if let Some(d) = &done {
+                    s.window.frame(
+                        d.here,
+                        d.after,
+                        dt,
+                        d.gap,
+                        d.snap,
+                        matches!(d.feed, Feed::Fed | Feed::Rest),
+                        d.sent,
+                    );
                 }
                 let wheels = car::steer(vel, &rows, turn)
                     // SAFETY: as above.
                     .map(|a| (a, unsafe { set_steer(s.handle, a) }));
                 if status {
-                    let at = car::read(mem, s.record).map(|c| c.pos);
-                    let (flat, height) = at.map_or((f32::NAN, f32::NAN), |p| car::gaps(p, want));
+                    // SAFETY: as above.
+                    let health = unsafe { crate::health::of(image, s.record) };
                     note(format!(
-                        "car {id} shown at {at:?}, physics {:?}, {:.1} m from its state ({flat:.1} m flat, {height:+.1} m in height), velocity taken {}/{} frames ({:?} now), turning {:.2} rad/s, wheels {}",
+                        "car {id}: {}; {}; physics {:?}, full body {}, health {health:.0}; turning {:.2} rad/s by its states; wheels {}",
+                        match &done {
+                            Some(d) => now_line(d, want),
+                            None => "not read".into(),
+                        },
+                        window_line(&s.window),
                         car::physics(mem, s.record),
-                        done.map_or(f32::NAN, |(g, _)| g),
-                        s.fed,
-                        s.frames,
-                        done.map(|(_, f)| f),
+                        if car::body(mem, s.record).is_some() {
+                            "yes"
+                        } else {
+                            "no"
+                        },
                         s.turn[2],
                         match wheels {
                             Some((a, true)) => format!("at {a:+.2} rad"),
@@ -993,8 +1071,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                             None => "left".into(),
                         }
                     ));
-                    s.fed = 0;
-                    s.frames = 0;
+                    s.window.reset();
                 }
             }
             Some(_) => {

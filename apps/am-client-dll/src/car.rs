@@ -305,10 +305,19 @@ pub fn spin(here: &Rows, want: &Rows, turn: [f32; 3]) -> [f32; 3] {
 /// How a remote car is moved this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drive {
-    /// Put where it should be first: it was too far off.
-    pub snap: bool,
+    /// Put where it should be first, and why.
+    pub snap: Option<Snap>,
     pub vel: [f32; 3],
     pub spin: [f32; 3],
+}
+
+/// Why a remote car was put in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snap {
+    /// More than [`SNAP`] m off.
+    Far,
+    /// Near enough, but turned more than [`SNAP_TURN`] off.
+    Turned,
 }
 
 /// The move that keeps a car at `here` on its network state. A car put in
@@ -320,17 +329,104 @@ pub fn drive(
     vel: [f32; 3],
     turn: [f32; 3],
 ) -> Drive {
-    if dist(here.0, want.0) > SNAP || angle(here.1, want.1) > SNAP_TURN {
+    let snap = if dist(here.0, want.0) > SNAP {
+        Some(Snap::Far)
+    } else if angle(here.1, want.1) > SNAP_TURN {
+        Some(Snap::Turned)
+    } else {
+        None
+    };
+    if snap.is_some() {
         return Drive {
-            snap: true,
+            snap,
             vel,
             spin: turn,
         };
     }
     Drive {
-        snap: false,
+        snap: None,
         vel: follow(want.0, here.0, vel),
         spin: spin(here.1, want.1, turn),
+    }
+}
+
+/// What a remote car did over a few seconds, for the log: how often it was
+/// put in place and why, and how fast the game moved and turned it against
+/// what it was given.
+#[derive(Debug, Default)]
+pub struct Window {
+    pub frames: u32,
+    /// Frames its velocity was taken (or it rested where it should).
+    pub fed: u32,
+    pub far: u32,
+    pub turned: u32,
+    /// The largest gap a snap closed.
+    pub worst: f32,
+    moved: f32,
+    spun: f32,
+    time: f32,
+    sent_speed: f32,
+    sent_turn: f32,
+    /// Where it was left last frame (after any snap).
+    last: Option<([f32; 3], Rows)>,
+}
+
+impl Window {
+    /// One frame. `here`: where the game had the car before we moved it;
+    /// `after`: where we left it (`here`, or the state after a snap); `dt`:
+    /// seconds since the last frame; `sent`: the velocity and turn given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame(
+        &mut self,
+        here: ([f32; 3], Rows),
+        after: ([f32; 3], Rows),
+        dt: f32,
+        gap: f32,
+        snap: Option<Snap>,
+        fed: bool,
+        sent: ([f32; 3], [f32; 3]),
+    ) {
+        self.frames += 1;
+        self.fed += u32::from(fed);
+        match snap {
+            Some(Snap::Far) => self.far += 1,
+            Some(Snap::Turned) => self.turned += 1,
+            None => {}
+        }
+        if snap.is_some() {
+            self.worst = self.worst.max(gap);
+        }
+        if let Some((p, r)) = self.last
+            && dt > 0.0
+            && dt < 1.0
+        {
+            self.moved += (here.0[0] - p[0]).hypot(here.0[1] - p[1]);
+            self.spun += rotvec(&r, &here.1)[2];
+            self.time += dt;
+            self.sent_speed += sent.0[0].hypot(sent.0[1]) * dt;
+            self.sent_turn += sent.1[2] * dt;
+        }
+        self.last = Some(after);
+    }
+
+    /// The flat speed (m/s) and turn (rad/s, counter-clockwise) the game
+    /// moved the car at, and what it was given, on average.
+    pub fn rates(&self) -> Option<([f32; 2], [f32; 2])> {
+        (self.time > 0.0).then(|| {
+            let t = self.time;
+            (
+                [self.moved / t, self.spun / t],
+                [self.sent_speed / t, self.sent_turn / t],
+            )
+        })
+    }
+
+    /// Starts a new window (where the car was left is kept).
+    pub fn reset(&mut self) {
+        *self = Window {
+            last: self.last,
+            ..Window::default()
+        };
     }
 }
 
@@ -638,18 +734,84 @@ mod tests {
     }
 
     #[test]
+    fn the_window_tells_snaps_and_how_fast_the_game_moved_it() {
+        let r0 = rows([0.0; 3]);
+        let r1 = rows([0.0, 0.0, 4.0]);
+        let sent = ([0.0, 8.0, 0.0], [0.0, 0.0, 0.8]);
+        let mut w = Window::default();
+        assert!(w.rates().is_none());
+        w.frame(([0.0; 3], r0), ([0.0; 3], r0), 0.1, 0.0, None, true, sent);
+        // 0.1 s later: moved 0.4 m and turned 4 degrees, half of what was sent.
+        w.frame(
+            ([0.0, 0.4, 0.0], r1),
+            ([0.0, 0.4, 0.0], r1),
+            0.1,
+            0.3,
+            None,
+            true,
+            sent,
+        );
+        let ([speed, turn], [sent_speed, sent_turn]) = w.rates().unwrap();
+        assert!((speed - 4.0).abs() < 1e-3 && (sent_speed - 8.0).abs() < 1e-3);
+        assert!((turn - 4f32.to_radians() / 0.1).abs() < 1e-3);
+        assert!((sent_turn - 0.8).abs() < 1e-3);
+        // Fallen 10 m behind: snapped to the state; the jump is not motion.
+        let want = ([0.0, 10.4, 0.0], r1);
+        w.frame(
+            ([0.0, 0.4, 0.0], r1),
+            want,
+            0.1,
+            10.0,
+            Some(Snap::Far),
+            false,
+            sent,
+        );
+        w.frame(
+            ([0.0, 10.4, 0.0], r1),
+            ([0.0, 10.4, 0.0], r1),
+            0.1,
+            0.0,
+            None,
+            true,
+            sent,
+        );
+        assert_eq!((w.frames, w.fed, w.far, w.turned), (4, 3, 1, 0));
+        assert_eq!(w.worst, 10.0);
+        assert!((w.rates().unwrap().0[0] - 0.4 / 0.3).abs() < 1e-3);
+        w.reset();
+        assert_eq!((w.frames, w.far), (0, 0));
+        assert!(w.rates().is_none());
+        // The place it was left is kept across windows.
+        w.frame(
+            ([0.0, 11.2, 0.0], r1),
+            ([0.0, 11.2, 0.0], r1),
+            0.1,
+            0.0,
+            None,
+            true,
+            sent,
+        );
+        assert!((w.rates().unwrap().0[0] - 8.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn a_car_put_in_place_is_not_thrown() {
         let (a, b) = (rows([0.0; 3]), rows([0.0, 0.0, 90.0]));
         let (vel, turn) = ([8.0, 0.0, 0.0], [0.0, 0.0, 0.5]);
         // Far off, or turned far off: placed, with its owner's motion only.
-        for (pos, r) in [([100.0, 0.0, 0.0], &a), ([0.0; 3], &b)] {
+        for (pos, r, why) in [
+            ([100.0, 0.0, 0.0], &a, Snap::Far),
+            ([0.0; 3], &b, Snap::Turned),
+            // Both: told as far.
+            ([100.0, 0.0, 0.0], &b, Snap::Far),
+        ] {
             let d = drive(([0.0; 3], &a), (pos, r), vel, turn);
-            assert!(d.snap);
+            assert_eq!(d.snap, Some(why));
             assert_eq!((d.vel, d.spin), (vel, turn));
         }
         // Near: the gap is closed by its motion.
         let d = drive(([0.0; 3], &a), ([1.0, 0.0, 0.0], &a), vel, turn);
-        assert!(!d.snap);
+        assert_eq!(d.snap, None);
         assert_eq!(d.vel, [8.0 + GAIN, 0.0, 0.0]);
     }
 

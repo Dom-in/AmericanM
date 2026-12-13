@@ -38,6 +38,16 @@ static HEALTH: AtomicU32 = AtomicU32::new(NONE);
 /// A health to set at the next frame (f32 bits); NaN for none.
 static SET: AtomicU32 = AtomicU32::new(NONE);
 
+/// Any entity's health ([`GET_HEALTH`] looks the entity's health part up
+/// by its handle at +0x9c, as GET_ENTITY_HEALTH does).
+///
+/// # Safety
+/// The title's main thread; `record` is a live entity of image `image`.
+pub unsafe fn of(image: usize, record: usize) -> f32 {
+    // SAFETY: the caller's promise.
+    unsafe { std::mem::transmute::<usize, extern "C" fn(usize) -> f32>(image + GET_HEALTH)(record) }
+}
+
 /// Reads the local player's health now.
 ///
 /// # Safety
