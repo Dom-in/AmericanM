@@ -65,7 +65,7 @@ $env:AMERICANM_RCON_PASSWORD = "..." ; americanm rcon 127.0.0.1 status   # remot
 americanm servers add 127.0.0.1:30120 ; americanm servers list
 americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12   # emulated 2nd player: walks round you, prints your position
-americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --car adder   # the same, driving a networked car at 8 m/s
+americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --car sultan  # the same, driving a networked car at 8 m/s
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --jump-every 3   # walks and jumps every 3 s, sending jump and landing actions
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --delay 150 --jitter 50 --loss 5 --reorder 2 --seed 7   # the same over a bad network
 americanm load 127.0.0.1:30120 --bots 64 --around 0,0,10 --metrics 127.0.0.1:30122   # load test on your own server (docs/benchmarks.md)
