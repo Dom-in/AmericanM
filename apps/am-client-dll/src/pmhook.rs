@@ -43,7 +43,13 @@ const DROP: [u64; 4] = [
 
 /// Taken off the map screen: the bar of place categories with their lists,
 /// and the tabs (the journal and the progress are the story's).
-const MAP_DROP: [u64; 2] = [0x2a1b_76ec_8646_b488, 0xfea1_fa60_8646_b488];
+/// The bar is shown again with the personal category only, see
+/// [`crate::mapbar`].
+pub const BAR: u64 = 0x2a1b_76ec_8646_b488;
+const TABS: u64 = 0xfea1_fa60_8646_b488;
+const MAP_DROP: [u64; 2] = [BAR, TABS];
+/// The map screen's hash (the low half of its panels' ids).
+const MAP: u32 = 0x8646_b488;
 
 /// A key hint the HUD shows for a few seconds after the player is put in
 /// the world (a key cap, `1` with the keyboard prompts, an arrow before):
@@ -141,6 +147,20 @@ fn heap(p: usize) -> bool {
     (0x1_0000_0000..0x7fff_0000_0000).contains(&p) && p.is_multiple_of(8)
 }
 
+/// Whether a panel of the trimmed map screen is hidden: the tabs always;
+/// the category bar and its rows as [`crate::mapbar`] says, or the whole
+/// bar when that is off.
+fn map_hidden(id: u64, this: usize) -> bool {
+    if id as u32 != MAP {
+        return false;
+    }
+    if id == TABS || !crate::mapbar::on() {
+        return MAP_DROP.contains(&id);
+    }
+    // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
+    unsafe { crate::mapbar::hide(id, this, crate::screens::now_ms(), heap) }
+}
+
 /// Before each call on a panel (slot 0 is the destructor).
 extern "system" fn on_panel(slot: u32, this: usize) {
     if slot == 0 || !heap(this) {
@@ -155,7 +175,7 @@ extern "system" fn on_panel(slot: u32, this: usize) {
         crate::settings::on_panel(id, this);
         let shown = (this + PANEL_SHOWN) as *mut u16;
         if (DROP.contains(&id) && trimmed())
-            || (MAP_DROP.contains(&id) && map_only())
+            || (map_only() && map_hidden(id, this))
             || HUD_DROP.contains(&id)
         {
             shown.write(0);

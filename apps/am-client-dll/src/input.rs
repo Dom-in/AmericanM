@@ -782,13 +782,14 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     if let Ok(mut p) = PRESSED.lock() {
         *p = f.pressed;
     }
+    // These open the map's category lists and its other tabs, which are
+    // not there (but the personal category, when it is the only one).
+    // Before the injected taps: the map's own Up goes through.
+    if MAP_OPEN.load(Ordering::Relaxed) && crate::pmhook::map_only() {
+        state.buttons &= !crate::mapbar::pad_mask();
+    }
     if let Ok(mut q) = TAPS.lock() {
         state.buttons |= q.step(now);
-    }
-    // These open the map's category lists and its other tabs, which are
-    // not there.
-    if MAP_OPEN.load(Ordering::Relaxed) && crate::pmhook::map_only() {
-        state.buttons &= !(UP | DOWN | LEFT | RIGHT | LB | RB);
     }
     let a = state.buttons & A != 0;
     if a && !ACCEPT_DOWN.swap(a, Ordering::Relaxed) {

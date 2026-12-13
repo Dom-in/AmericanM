@@ -133,6 +133,9 @@ fn find_all(mem: &dyn Memory, value: u32) -> Option<Vec<usize>> {
                 }
             }
             at += n;
+            // Gently: in one run the map closed itself during the first
+            // scan, which went at full speed.
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     Some(out)
