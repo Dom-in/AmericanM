@@ -54,6 +54,11 @@ use am_protocol::{EntityId, EntityKind, EntityState, PlayerId};
 const NEAR: f32 = 150.0;
 /// Objects made for one server object before we give up on it.
 const MAX_TRIES: u32 = 3;
+/// How often a model not found in the pool is looked for again, and for
+/// how long (a game test found a common model missing while the world was
+/// still streaming in).
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+const LOOK_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 /// Farther than this (m) from its state, an object is put back.
 const DRIFT: f32 = 0.25;
 /// How long after its delete an object must be gone from the game.
@@ -119,8 +124,12 @@ struct State {
     shown: HashMap<EntityId, Shown>,
     leaving: Vec<Leaving>,
     tries: HashMap<EntityId, u32>,
-    /// Model name hash -> pool index (`None`: not an object in this game).
-    models: HashMap<u32, Option<u32>>,
+    /// Model name hash -> pool index, once found.
+    models: HashMap<u32, u32>,
+    /// Models not found in the pool yet: when first and last looked for.
+    /// The pool fills while the world streams in, so a model missing at
+    /// first may be there later.
+    missing: HashMap<u32, (std::time::Instant, std::time::Instant)>,
     /// Models asked for and not loaded yet.
     asks: Asks,
     /// Whether the title's REQUEST_MODEL is where we expect it (checked
@@ -485,16 +494,33 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         if !near || *tries >= MAX_TRIES {
             continue;
         }
-        let index = *s
-            .models
-            .entry(model)
-            .or_insert_with(|| model_index(image, model));
-        let Some(index) = index else {
-            *tries = MAX_TRIES;
-            s.notes.push(format!(
-                "object {id}: no object model {model:#010x} in this game"
-            ));
-            continue;
+        let index = if let Some(&i) = s.models.get(&model) {
+            i
+        } else {
+            let seen = s.missing.get(&model).copied();
+            if seen.is_some_and(|(_, last)| now.duration_since(last) < LOOK_AGAIN) {
+                continue;
+            }
+            match model_index(image, model) {
+                Some(i) => {
+                    s.missing.remove(&model);
+                    s.models.insert(model, i);
+                    i
+                }
+                None => {
+                    let first = seen.map_or(now, |(f, _)| f);
+                    if now.duration_since(first) >= LOOK_FOR {
+                        *tries = MAX_TRIES;
+                        s.missing.remove(&model);
+                        s.notes.push(format!(
+                            "object {id}: no object model {model:#010x} in this game"
+                        ));
+                    } else {
+                        s.missing.insert(model, (first, now));
+                    }
+                    continue;
+                }
+            }
         };
         if !loaded(image, index) {
             let can_ask = *s.can_ask.get_or_insert_with(|| {
