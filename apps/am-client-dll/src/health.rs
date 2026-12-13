@@ -3,7 +3,10 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The title's "health of an entity" (the entity record) -> f32.
+/// The title's "health of an entity" (the entity record) -> f32. Not for
+/// vehicles: on a car our client had just had made, it went through
+/// 0x88c0b0 and 0xb44f40, which read near null (+0x2b) and took the game
+/// down (#181's test).
 const GET_HEALTH: usize = 0x62_de50;
 
 /// The title's "set a character's health" (record, health, flags).
