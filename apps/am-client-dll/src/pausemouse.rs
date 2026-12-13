@@ -113,9 +113,24 @@ pub fn open() -> bool {
     OPEN.load(Ordering::Relaxed)
 }
 
-/// How many entries the menu shows now.
-fn rows() -> usize {
-    if crate::pmhook::trimmed() { 2 } else { 6 }
+/// The entry last selected by the pointer (0 when the menu opens).
+pub fn hovered() -> usize {
+    HOVER.load(Ordering::Relaxed)
+}
+
+/// How many entries the menu shows now: Map, the resources' entries and
+/// Settings when trimmed.
+pub fn rows() -> usize {
+    if crate::pmhook::trimmed() {
+        2 + crate::pause_entries::count()
+    } else {
+        6
+    }
+}
+
+/// What the page is told: how many entry rows it has.
+pub fn page_message(rows: usize) -> String {
+    format!(r#"{{"type":"americanm:pausemouse","rows":{rows}}}"#)
 }
 
 /// A message from the page.
@@ -132,14 +147,16 @@ pub fn from_page(text: &str) {
             };
             let was = HOVER.swap(i, Ordering::Relaxed);
             // Where the selection really is, when the menu's icons tell.
-            let taps = match crate::pmhook::menu_selected().filter(|_| n == 2) {
+            let taps = match crate::pmhook::menu_selected() {
                 Some(at) => moves(at, i, n, !hover),
                 None => match hover {
                     // The selection may have been moved with the keys since;
                     // with two entries one press settles it either way.
-                    true if i == was || n != 2 => return,
-                    true => vec![[crate::input::UP, crate::input::DOWN][i]],
-                    false => presses(i, n),
+                    true if i == was => return,
+                    true if n == 2 => vec![[crate::input::UP, crate::input::DOWN][i]],
+                    false if n == 2 => presses(i, n),
+                    // More entries: from where the pointer last put it.
+                    _ => moves(was, i, n, !hover),
                 },
             };
             for b in taps {

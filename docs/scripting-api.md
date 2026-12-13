@@ -42,7 +42,7 @@ One page per function, FiveM-style, is in [natives/](../natives/README.md).
 - [The sandbox and its limits](#the-sandbox-and-its-limits)
 - [Shared by both sides](#shared-by-both-sides): threads and timers, ConVars, state bags, exports, JSON and other FiveM names
 - [Server functions](#server-functions): resource KVP, database (MySQL), permissions, entities and routing buckets
-- [Client functions](#client-functions): loading screen, controls, voice chat, settings tabs
+- [Client functions](#client-functions): loading screen, controls, voice chat, settings tabs, pause menu entries
 - [Events](#events)
 - [JavaScript](#javascript)
 - [Values](#values)
@@ -695,6 +695,33 @@ AddEventHandler("americanm:settingChanged", function(tab, row, value)
         SendNUIMessage({ reset = true })
     else
         SendNUIMessage({ [row] = value })
+    end
+end)
+```
+
+### Pause menu entries
+
+A resource adds entries of its own to the game's pause menu, between Map
+and Settings. When the player picks one, the menu closes and the resource
+hears the client event `americanm:pauseMenuEntry(id)`; the game's screen
+does not open. The menu has room for 4 entries, all resources together,
+given out first come, first served (the client log says when one is left
+out). The menu builds its list when it opens, so an entry added, relabelled
+or removed while it is open changes the next time it opens. A stopped
+resource's entries go.
+
+| Function | Notes |
+|---|---|
+| `AddPauseMenuEntry(id, label)` | A new entry, or a new label for the resource's entry with this `id` (1-32 of `A-Z a-z 0-9 _ -`). The label is one line of up to 40 characters. At most 4 entries a resource |
+| `RemovePauseMenuEntry(id)` | |
+
+```lua
+AddPauseMenuEntry("garage", "Garage")
+
+AddEventHandler("americanm:pauseMenuEntry", function(id)
+    if id == "garage" then
+        SendNUIMessage({ open = "garage" })
+        SetNuiFocus(true, true)
     end
 end)
 ```
