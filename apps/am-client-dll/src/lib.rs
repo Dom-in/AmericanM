@@ -65,6 +65,8 @@ mod map;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod map_mouse;
 #[cfg(windows)]
+mod mapcat;
+#[cfg(windows)]
 mod minimap;
 #[cfg(windows)]
 mod natives;
@@ -585,6 +587,13 @@ fn install_input(log: &mut Log, base: usize) {
             "game screens trimmed: pause menu {menu}, map only {map_only}, no death screen ({n} calls watched)"
         )),
         Err(e) => log.line(&format!("game screens as they are: {e}")),
+    }
+    // A read-only look at the map's category bar (#98); off by default.
+    if mapcat::init() {
+        let mut l = log.try_clone();
+        let _ = std::thread::Builder::new()
+            .name("americanm-map-categories".into())
+            .spawn(move || mapcat::run(base, move |s| l.line(&s)));
     }
     // The settings without the account tab.
     match settings::install(base) {
