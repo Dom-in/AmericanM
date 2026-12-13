@@ -420,7 +420,7 @@ the players that can see it.
 | Function | Notes |
 |---|---|
 | `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
-| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`, held at the position the server has for it (`SetEntityCoords` moves it). It does not walk or react yet |
+| `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`, held at the position the server has for it (`SetEntityCoords` moves it). When `model` is not loaded, each client asks the game for it and makes the ped once it is; a model not loaded within 60 s is given up (the client log says so). It does not walk or react yet |
 | `CreateObject(model, x, y, z)` | Players within 150 m see it there, made by the game from `model` once their game has that model loaded (it does when the same prop is near), and put back when it is knocked away |
 | `DeleteEntity(id)` | true if it existed |
 | `SetEntityCoords(id, x, y, z)` | Puts it there, standing still; true if it exists. A car a player simulates is moved by their game (with anyone in it); peds, objects and cars nobody simulates move on the server at once. Also takes a `vector3`, and players' peds (see `GetPlayerPed`) |
