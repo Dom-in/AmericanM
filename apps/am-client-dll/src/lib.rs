@@ -69,6 +69,10 @@ mod map;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod map_mouse;
 #[cfg(windows)]
+mod mapbar;
+#[cfg(windows)]
+mod mapcat;
+#[cfg(windows)]
 mod minimap;
 #[cfg(windows)]
 mod natives;
@@ -592,6 +596,22 @@ fn install_input(log: &mut Log, base: usize) {
         )),
         Err(e) => log.line(&format!("game screens as they are: {e}")),
     }
+    // The map's category bar with the personal category only
+    // (AMERICANM_MAP_PERSONAL=0 hides the whole bar, as before).
+    if map_only && std::env::var_os("AMERICANM_MAP_PERSONAL").is_none_or(|v| v != "0") {
+        mapbar::set_on(true);
+        log.line("map: category bar with the personal category only");
+        if mapbar::init_trace() {
+            log.line("map: row trace on (once, after the first selection)");
+        }
+    }
+    // A read-only look at the map's category bar (#98); off by default.
+    if mapcat::init() {
+        let mut l = log.try_clone();
+        let _ = std::thread::Builder::new()
+            .name("americanm-map-categories".into())
+            .spawn(move || mapcat::run(base, move |s| l.line(&s)));
+    }
     // The settings without the account tab.
     match settings::install(base) {
         Ok(()) => {
@@ -757,6 +777,9 @@ pub fn run() {
                                     }
                                     for n in language::take_notes() {
                                         notes_log.line(&format!("language: {n}"));
+                                    }
+                                    for n in mapbar::take_notes() {
+                                        notes_log.line(&format!("map: {n}"));
                                     }
                                     if let Some(n) = minimap::take_note() {
                                         notes_log.line(&format!("minimap: {n}"));
