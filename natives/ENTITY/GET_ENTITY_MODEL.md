@@ -18,4 +18,4 @@ An entity's model.
 
 ## Return value
 
-The model hash, signed 32-bit: `GetEntityModel(car) == GetHashKey("adder")`.
+The model key, signed 32-bit: `GetEntityModel(car) == GetModelKey("sultan")`.

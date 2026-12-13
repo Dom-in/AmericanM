@@ -14,7 +14,7 @@ Adds a vehicle to the server's entity registry.
 
 ## Parameters
 
-* **model**: A model name (hashed) or hash.
+* **model**: A model name, its model key ([GET_MODEL_KEY](../ANM/GET_MODEL_KEY.md)) or a `GetHashKey` hash of its name.
 * **x**: East.
 * **y**: North.
 * **z**: Height.
