@@ -1,5 +1,6 @@
 //! Globals FiveM resources take for granted, for both sides: the `json`
-//! library, the `Citizen` table, `IsDuplicityVersion`, `GetHashKey` and the
+//! library, the `Citizen` table, `IsDuplicityVersion`, `GetHashKey`,
+//! `GetModelKey` and the
 //! older or bandwidth-limited event names.
 
 use mlua::{Lua, Table};
@@ -412,6 +413,36 @@ pub fn coords_as_vectors(lua: &Lua, names: &[&str]) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Most names one Lua state remembers from `GetHashKey`; later ones are
+/// hashed but not remembered.
+const HASHED_NAMES_MAX: usize = 1 << 16;
+
+/// The names a Lua state gave `GetHashKey`, as joaat -> model key.
+///
+/// `GetHashKey` is joaat, which the game uses for weather, UI apps and
+/// more, but its models are keyed by [`am_protocol::model_key`]. FiveM
+/// scripts still write `CreateVehicle(GetHashKey("sultan"), ...)`, so the
+/// model functions turn a hash `GetHashKey` gave into that name's model
+/// key. No list of the game's model names is needed.
+#[derive(Default)]
+pub(crate) struct HashedNames(std::collections::HashMap<u32, u32>);
+
+impl HashedNames {
+    fn remember(&mut self, hash: u32, name: &str) {
+        if self.0.len() < HASHED_NAMES_MAX || self.0.contains_key(&hash) {
+            self.0.insert(hash, am_protocol::model_key(name));
+        }
+    }
+}
+
+/// `hash` as a model: the model key of the name `GetHashKey` hashed to it
+/// in `lua`, else `hash` itself (a model key already).
+pub(crate) fn model_hash(lua: &Lua, hash: u32) -> u32 {
+    lua.app_data_ref::<HashedNames>()
+        .and_then(|n| n.0.get(&hash).copied())
+        .unwrap_or(hash)
+}
+
 /// Puts the FiveM compatibility globals into `lua`; `server` for the
 /// server's side.
 pub fn install(lua: &Lua, server: bool) -> mlua::Result<()> {
@@ -442,9 +473,20 @@ pub fn install(lua: &Lua, server: bool) -> mlua::Result<()> {
         })?,
     )?;
     g.set("json", json)?;
+    lua.set_app_data(HashedNames::default());
     g.set(
         "GetHashKey",
-        lua.create_function(|_, name: String| Ok(am_protocol::joaat(&name) as i32))?,
+        lua.create_function(|lua, name: String| {
+            let hash = am_protocol::joaat(&name);
+            if let Some(mut names) = lua.app_data_mut::<HashedNames>() {
+                names.remember(hash, &name);
+            }
+            Ok(hash as i32)
+        })?,
+    )?;
+    g.set(
+        "GetModelKey",
+        lua.create_function(|_, name: String| Ok(am_protocol::model_key(&name) as i32))?,
     )?;
     vectors(lua)?;
     lua.load(ALIASES_LUA).set_name("=compat").call::<()>(server)

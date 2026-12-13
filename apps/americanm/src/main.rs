@@ -1110,11 +1110,11 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
     })
 }
 
-/// A model: its name, or its hash as `0x` hex.
+/// A model: its name, or its model key as `0x` hex.
 fn parse_model(s: &str) -> std::result::Result<u32, String> {
     match s.strip_prefix("0x") {
         Some(h) => u32::from_str_radix(h, 16).map_err(|e| e.to_string()),
-        None if !s.is_empty() => Ok(am_protocol::joaat(s)),
+        None if !s.is_empty() => Ok(am_protocol::model_key(s)),
         None => Err("empty model".into()),
     }
 }

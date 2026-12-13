@@ -17,6 +17,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [GET_GAME_TIMER](ANM/GET_GAME_TIMER.md) (client)
 - [GET_HASH_KEY](ANM/GET_HASH_KEY.md) (shared)
 - [GET_INVOKING_RESOURCE](ANM/GET_INVOKING_RESOURCE.md) (shared)
+- [GET_MODEL_KEY](ANM/GET_MODEL_KEY.md) (shared)
 - [IS_ACE_ALLOWED](ANM/IS_ACE_ALLOWED.md) (server)
 - [IS_DUPLICITY_VERSION](ANM/IS_DUPLICITY_VERSION.md) (shared)
 - [JSON_DECODE](ANM/JSON_DECODE.md) (shared)
