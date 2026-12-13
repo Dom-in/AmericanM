@@ -7,8 +7,18 @@
 //! ([`crate::icons`]); a script's blip gets the records its style uses back
 //! and is then made once more, because the game looks the records up only
 //! when it first draws a blip.
+//!
+//! A blip's name is given the way the game's own natives give it (found
+//! statically on b99f876b, from the blip natives next to "add a blip for a
+//! place" at 0x44bc1c0): the native for a player's name (helper 0x44ef1c0)
+//! and the one for a script's text (helper 0x44f85e0) both build a name
+//! value with [`NAME_VALUE`] (the text, kept as a copy, and its hash), hand
+//! it to [`SET_NAME`] with the blip, then free it with [`NAME_DROP`]. The
+//! blip keeps the name in an object of its own at +0x130 (or the manager
+//! does it a little later, through a message, while the blip is busy).
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::sync::Mutex;
 
 use am_memscan::Memory;
@@ -33,6 +43,13 @@ const SCALE_AT: usize = 0xe8;
 const RECORD_AT: usize = 0xe0;
 /// The style records' vtable (see [`crate::icons`]).
 const RECORD_VT: usize = 0x630_e580;
+/// The title's "make a name value" (&value, text, keep the text): a
+/// 16-byte value, a copy of the text at +0 (when kept) and its hash at +8.
+const NAME_VALUE: usize = 0x375_e010;
+/// The title's "name a blip" (blip, &value); it copies the value.
+const SET_NAME: usize = 0xc1_b770;
+/// The title's "free a name value" (&value).
+const NAME_DROP: usize = 0xc1_b950;
 
 /// A plain dot: the style a blip has until a script sets another.
 pub const DEFAULT_STYLE: u32 = 0xb10e_6543;
@@ -67,7 +84,7 @@ pub enum Request {
         id: u32,
         pos: [f32; 3],
     },
-    /// The icon's name on the map's list. Kept, not drawn yet.
+    /// The icon's name, given to the game's blip.
     Name {
         id: u32,
         name: String,
@@ -99,8 +116,9 @@ struct Made {
     settle: Option<u8>,
     colour: Option<[u8; 3]>,
     scale: Option<f32>,
-    /// What scripts asked for that the game is not given yet: the map
-    /// drawing reads them from here.
+    /// Name, range and alpha as scripts set them. The name is given to the
+    /// game (again each time the blip is made); range and alpha are only
+    /// kept for now.
     look: Look,
 }
 
@@ -218,10 +236,12 @@ pub unsafe fn tick(image: usize) {
             }
             Request::Name { id, name } => {
                 if let Some(m) = made.get_mut(&id) {
-                    note(format!(
-                        "blip {id} named {name:?} (names are not drawn yet)"
-                    ));
+                    note(format!("blip {id} named {name:?}"));
                     m.look.name = Some(name);
+                    if let Some((blip, _)) = m.blip {
+                        // SAFETY: as above; a live blip of the game's.
+                        unsafe { name_blip(image, blip, m.look.name.as_deref()) };
+                    }
                 }
             }
             Request::ShortRange { id, on } => {
@@ -339,8 +359,49 @@ unsafe fn make(image: usize, m: &mut Made) {
     // SAFETY: the caller's promise.
     m.blip = unsafe { create(image, m.pos, m.style) };
     m.settle = m.blip.map(|_| 2);
-    if m.blip.is_none() {
-        note(format!("the game made no blip (style {:08x})", m.style));
+    match m.blip {
+        // A blip made again (new style, settling) gets its name again.
+        // SAFETY: the caller's promise; the blip was just made.
+        Some((blip, _)) if m.look.name.is_some() => unsafe {
+            name_blip(image, blip, m.look.name.as_deref())
+        },
+        Some(_) => {}
+        None => note(format!("the game made no blip (style {:08x})", m.style)),
+    }
+}
+
+/// The text the game is given for a name: NUL and other control
+/// characters left out (the game copies up to the first NUL). None for no
+/// name at all.
+fn game_text(name: &str) -> Option<CString> {
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    CString::new(clean).ok()
+}
+
+/// Gives a blip its name (or takes it away, for `None` or an empty one), as
+/// the game's own natives do.
+///
+/// # Safety
+/// As [`tick`]; `blip` is a live blip of the game's.
+unsafe fn name_blip(image: usize, blip: usize, name: Option<&str>) {
+    let text = name.and_then(game_text);
+    let ptr = text.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
+    // The value as the game lays it out: the text's copy, then its hash.
+    let mut value = [0u64; 2];
+    // SAFETY: the caller's promise: this build's functions, with the
+    // arguments its natives give them. The game copies the text into the
+    // value and the value into the blip, so neither has to outlive this.
+    unsafe {
+        let make: extern "C" fn(*mut [u64; 2], *const std::ffi::c_char, bool) -> *mut [u64; 2] =
+            std::mem::transmute(image + NAME_VALUE);
+        let set: extern "C" fn(usize, *const [u64; 2]) = std::mem::transmute(image + SET_NAME);
+        let drop: extern "C" fn(*mut [u64; 2]) = std::mem::transmute(image + NAME_DROP);
+        make(&mut value, ptr, true);
+        set(blip, &value);
+        drop(&mut value);
     }
 }
 
@@ -428,5 +489,106 @@ unsafe fn remove(image: usize, handle: u32) {
             let f: extern "C" fn(usize, i32) = std::mem::transmute(image + REMOVE);
             f(manager, handle as i32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc,
+        VirtualFree,
+    };
+
+    #[test]
+    fn names_lose_control_characters() {
+        assert_eq!(game_text("Gas station").unwrap().as_bytes(), b"Gas station");
+        assert_eq!(game_text("a\0b\nc\x07").unwrap().as_bytes(), b"abc");
+        assert_eq!(game_text("Café ★").unwrap().as_bytes(), "Café ★".as_bytes());
+        assert!(game_text("").is_none());
+        assert!(game_text("\0\r\n").is_none());
+    }
+
+    /// What the stand-ins below were called with.
+    static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn log(s: String) {
+        CALLS.lock().unwrap().push(s);
+    }
+
+    extern "C" fn fake_value(
+        v: *mut [u64; 2],
+        text: *const std::ffi::c_char,
+        keep: bool,
+    ) -> *mut [u64; 2] {
+        // SAFETY: the value and text name_blip hands over.
+        let t = (!text.is_null()).then(|| {
+            unsafe { std::ffi::CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        log(format!("value {t:?} keep={keep}"));
+        // SAFETY: as above.
+        unsafe { *v = [0x1111, 0x2222] };
+        v
+    }
+
+    extern "C" fn fake_set(blip: usize, v: *const [u64; 2]) {
+        // SAFETY: as above.
+        log(format!("set {blip:#x} {:x?}", unsafe { *v }));
+    }
+
+    extern "C" fn fake_drop(v: *mut [u64; 2]) {
+        // SAFETY: as above.
+        log(format!("drop {:x?}", unsafe { *v }));
+    }
+
+    /// The game's three name functions at their offsets in a stand-in
+    /// image: a reserved range with a page committed at each, holding a
+    /// jump to a stand-in.
+    #[test]
+    fn a_name_goes_through_the_games_functions_in_order() {
+        let size = NAME_VALUE + 0x1000;
+        // SAFETY: our own reservation, committed only where written,
+        // freed at the end.
+        unsafe {
+            let image = VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(image, 0);
+            for (at, f) in [
+                (NAME_VALUE, fake_value as *const () as usize),
+                (SET_NAME, fake_set as *const () as usize),
+                (NAME_DROP, fake_drop as *const () as usize),
+            ] {
+                let p = VirtualAlloc(
+                    Some((image + at) as *const _),
+                    16,
+                    MEM_COMMIT,
+                    PAGE_EXECUTE_READWRITE,
+                ) as usize;
+                assert_ne!(p, 0);
+                // mov rax, f; jmp rax
+                let mut code = vec![0x48, 0xb8];
+                code.extend_from_slice(&(f as u64).to_le_bytes());
+                code.extend_from_slice(&[0xff, 0xe0]);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), (image + at) as *mut u8, code.len());
+            }
+            name_blip(image, 0xb11b, Some("Gas\nstation"));
+            name_blip(image, 0xb11b, None);
+            let _ = VirtualFree(image as *mut _, 0, MEM_RELEASE);
+        }
+        let calls = std::mem::take(&mut *CALLS.lock().unwrap());
+        assert_eq!(
+            calls,
+            [
+                "value Some(\"Gasstation\") keep=true",
+                "set 0xb11b [1111, 2222]",
+                "drop [1111, 2222]",
+                // No name: the game is given no text, so the blip's goes.
+                "value None keep=true",
+                "set 0xb11b [1111, 2222]",
+                "drop [1111, 2222]",
+            ]
+        );
     }
 }

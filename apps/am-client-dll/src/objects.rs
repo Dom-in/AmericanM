@@ -12,10 +12,37 @@
 //!   +0x60, the population kind at +0x8c); 0x343680(desc) makes the object
 //!   from it and returns it. The title's own spawn (0x19a2c20) clears bit 0
 //!   of +0x91 before that call.
+//! * Models are asked for with the native handler at 0x4461060 (hash
+//!   0x9db903cf05d701c5, the title's REQUEST_MODEL). It passes its one
+//!   argument, the model's name, to 0x1947800(name, 0), which finds the
+//!   model with 0xbf810 (the name hash table at 0x76d5cd0), makes a
+//!   model resource (0x16f7450: resource type 0xf, vtable 0x6622f10; it
+//!   queues the streaming request through 0x7a0f90) and gives it to the
+//!   running script's handler (the thread's +0x378, from 0xa54d90). The
+//!   names in that table are the eight bytes at a model info's +0x60:
+//!   SET_MODEL_AS_NO_LONGER_NEEDED (0x4460770 -> 0x4482280) passes a
+//!   trailer's `[info+0x60]` back into the same lookup. The handler
+//!   returns nothing; a model is loaded once its info holds its drawing.
+//! * 0x1363ea0(object, now) is the title's object delete: it takes the
+//!   object apart and ends in 0x50df6c0, which sets bit 0 of the object's
+//!   +0xb0 and puts its slot on the list (one per entity type, from
+//!   0x77d8d98 on) that 0x33a790 frees objects from. Without `now` it
+//!   asks 0x9eaa50 first, which can send the object to a ring of objects
+//!   to use again (0x49da60, the ring at 0x926a990) instead. An object
+//!   there stays in the world unchanged: a game test of DELETE_OBJECT's
+//!   way (0x160150, then 0x437110, which asks the same) left ours
+//!   standing. The title's object manager deletes with `now` set
+//!   (0x2e7e910).
+//! * An object's handle is its slot in the pool (17 bits), its type (5
+//!   bits) and the slot's generation (10 bits). A handle is good while the
+//!   slot's word in the pool's flags has that generation (from bit 17 on)
+//!   and the pool's "used" bits, as 0x44801f0 checks it.
+//! * Bit 0x20 of +0x34 does not say that an object is drawn: props in
+//!   plain sight have it clear.
 //!
 //! An object stands where the server has it, turned as it has it, and is
 //! put back there when it is moved away (by the server or knocked over
-//! here).
+//! here). When the server's object goes, ours is deleted.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -27,12 +54,34 @@ use am_protocol::{EntityId, EntityKind, EntityState, PlayerId};
 const NEAR: f32 = 150.0;
 /// Objects made for one server object before we give up on it.
 const MAX_TRIES: u32 = 3;
-/// How long after it is made an object must be drawn.
-const DRAWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+/// How often a model not found in the pool is looked for again, and for
+/// how long (a game test found a common model missing while the world was
+/// still streaming in).
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+const LOOK_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 /// Farther than this (m) from its state, an object is put back.
 const DRIFT: f32 = 0.25;
-/// Where objects of server objects that are gone are kept.
+/// How long after its delete an object must be gone from the game.
+const FREED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// Where objects are put when they cannot be deleted.
 const AWAY: [f32; 3] = [0.0, 0.0, -500.0];
+/// How often a model that is not loaded yet is asked for again.
+const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often it is asked for before we give up on it (loading took 3 to 4 s
+/// in a game test; some models have no data and never load).
+const MAX_ASKS: u32 = 30;
+
+/// The title's REQUEST_MODEL handler and its hash (checked before use).
+const REQUEST_MODEL: usize = 0x0446_1060;
+const REQUEST_MODEL_HASH: u64 = 0x9db9_03cf_05d7_01c5;
+/// The model's name as the title's model natives take it.
+const MODEL_NAME: usize = 0x60;
+/// Deletes an object: `fn(object, now)`.
+const DELETE: usize = 0x0136_3ea0;
+/// Bit 0: the object is on the title's list of entities to free.
+const GOING: usize = 0xb0;
+/// Holds the object pool's header.
+const OBJECT_POOL: usize = 0x0abb_e7e0;
 
 const DESC_INIT: usize = 0x0068_de80;
 const CREATE: usize = 0x0034_3680;
@@ -57,22 +106,161 @@ struct Shown {
     /// The object's handle when made: once the record holds another, the
     /// game deleted ours and made something else there.
     handle: Option<u32>,
-    made: std::time::Instant,
-    checked: bool,
     /// The rotation last given to it.
     rot: [f32; 3],
+}
+
+/// An object we deleted that the title has not freed yet.
+struct Leaving {
+    id: EntityId,
+    object: Shown,
+    since: std::time::Instant,
+    moved: bool,
 }
 
 #[derive(Default)]
 struct State {
     mirror: Option<crate::scripts::SharedMirror>,
     shown: HashMap<EntityId, Shown>,
+    leaving: Vec<Leaving>,
     tries: HashMap<EntityId, u32>,
-    /// Model name hash -> pool index (`None`: not an object in this game).
-    models: HashMap<u32, Option<u32>>,
-    /// Objects already noted as waiting for their model.
-    unloaded: std::collections::HashSet<EntityId>,
+    /// Model name hash -> pool index, once found.
+    models: HashMap<u32, u32>,
+    /// Models not found in the pool yet: when first and last looked for.
+    /// The pool fills while the world streams in, so a model missing at
+    /// first may be there later.
+    missing: HashMap<u32, (std::time::Instant, std::time::Instant)>,
+    /// Models asked for and not loaded yet.
+    asks: Asks,
+    /// Whether the title's REQUEST_MODEL is where we expect it (checked
+    /// once).
+    can_ask: Option<bool>,
     notes: Vec<String>,
+}
+
+/// What to do about a model that is not loaded.
+#[derive(Debug, PartialEq)]
+enum Ask {
+    First,
+    Again,
+    GiveUp,
+    Wait,
+}
+
+/// The models we asked the title for, by name hash: when first, when last,
+/// and how often.
+#[derive(Default)]
+struct Asks(HashMap<u32, (std::time::Instant, std::time::Instant, u32)>);
+
+impl Asks {
+    /// Whether to ask for `model` now: once every [`ASK_EVERY`] until it is
+    /// loaded, [`MAX_ASKS`] times at most. `GiveUp` comes once.
+    fn due(&mut self, model: u32, now: std::time::Instant) -> Ask {
+        let Some((_, last, times)) = self.0.get_mut(&model) else {
+            self.0.insert(model, (now, now, 1));
+            return Ask::First;
+        };
+        if *times > MAX_ASKS || now.duration_since(*last) < ASK_EVERY {
+            return Ask::Wait;
+        }
+        *last = now;
+        *times += 1;
+        if *times > MAX_ASKS {
+            Ask::GiveUp
+        } else {
+            Ask::Again
+        }
+    }
+
+    /// `model` is loaded: how long after we first asked, if we did.
+    fn loaded(&mut self, model: u32, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.0
+            .remove(&model)
+            .map(|(first, ..)| now.duration_since(first))
+    }
+}
+
+/// Asks the title to load the model named `name` (eight bytes, as its
+/// model info holds them at +0x60), on a script thread: the request goes
+/// to a worker, as a native call waits for a script to run.
+fn ask(name: u64) {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<u64>>> =
+        std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<u64>();
+        std::thread::Builder::new()
+            .name("americanm-model-requests".into())
+            .spawn(move || {
+                for name in rx {
+                    if crate::natives::call(REQUEST_MODEL, &[name]).is_none() {
+                        note(format!(
+                            "no script ran the request for model {:#010x}",
+                            name as u32
+                        ));
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.send(name);
+    }
+}
+
+fn note(text: String) {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(State::default).notes.push(text);
+}
+
+/// Whether `handle` still names what it was given for: `word` is its
+/// slot's in the pool's flags, `used` the pool's "used" bits.
+fn handle_good(handle: u32, word: u32, used: u32) -> bool {
+    (word >> 17) & 0x3ff == handle >> 22 && word & used == used
+}
+
+/// Whether the object we made is still there: its record holds the handle
+/// it had, and the pool has not freed the slot.
+fn ours(image: usize, o: &Shown) -> bool {
+    let Some(handle) = o.handle.filter(|_| handle_of(o.record) == o.handle) else {
+        return false;
+    };
+    let word = || {
+        let pool = read::<usize>(image + OBJECT_POOL)?;
+        let flags = read::<usize>(pool + 0x28)?;
+        let word = read::<u32>(flags + (handle & 0x1_ffff) as usize * 4)?;
+        Some((word, read::<u32>(pool + 0x30)?))
+    };
+    word().is_some_and(|(word, used)| handle_good(handle, word, used))
+}
+
+/// Whether the title is about to free the object at `e`.
+fn going(e: usize) -> bool {
+    read::<u8>(e + GOING).is_some_and(|b| b & 1 != 0)
+}
+
+/// Deletes an object we made, or moves it away if the title doesn't take
+/// the delete. Says what came of it, and whether it is still there (the
+/// title frees objects a little later).
+fn take_away(image: usize, o: &Shown, teleport: &dyn Fn(usize, [f32; 3])) -> (&'static str, bool) {
+    if !ours(image, o) {
+        return ("the game had deleted it", false);
+    }
+    // SAFETY: this build's function, called as its object manager calls it,
+    // on an object we made that is still there, on the main thread (tick's
+    // caller).
+    unsafe {
+        let f: extern "C" fn(usize, u32) = std::mem::transmute(image + DELETE);
+        f(o.record, 1);
+    }
+    if !ours(image, o) {
+        ("deleted", false)
+    } else if going(o.record) {
+        ("delete queued", true)
+    } else {
+        teleport(o.record, AWAY);
+        ("the game did not take the delete; moved away", true)
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -82,6 +270,8 @@ pub fn set_session(mirror: Option<(crate::scripts::SharedMirror, PlayerId)>) {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(State::default);
     s.mirror = mirror.map(|(m, _)| m);
+    // A new session may ask again for models that did not load.
+    s.asks = Asks::default();
 }
 
 /// What happened since the last call, for the log.
@@ -99,11 +289,6 @@ fn read<T: Copy>(at: usize) -> Option<T> {
     am_memscan::SelfProcess
         .read(at, &mut b)
         .then(|| unsafe { (b.as_ptr() as *const T).read_unaligned() })
-}
-
-/// Whether the entity at `e` is drawn (its flag at +0x34).
-fn drawn(e: usize) -> bool {
-    read::<u8>(e + 0x34).is_some_and(|b| b & 0x20 != 0)
 }
 
 fn handle_of(e: usize) -> Option<u32> {
@@ -222,9 +407,32 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         }
         None => Vec::new(),
     };
-    if wanted.is_empty() && s.shown.is_empty() {
+    if wanted.is_empty() && s.shown.is_empty() && s.leaving.is_empty() {
         return;
     }
+    let now = std::time::Instant::now();
+    let notes = &mut s.notes;
+    s.leaving.retain_mut(|l| {
+        let took = now.duration_since(l.since);
+        if !ours(image, &l.object) {
+            notes.push(format!(
+                "object {} deleted ({:.1} s)",
+                l.id,
+                took.as_secs_f32()
+            ));
+            return false;
+        }
+        if !l.moved && took >= FREED_WITHIN {
+            l.moved = true;
+            teleport(l.object.record, AWAY);
+            notes.push(format!(
+                "object {} still there {:.1} s after its delete; moved away",
+                l.id,
+                took.as_secs_f32()
+            ));
+        }
+        true
+    });
     let gone: Vec<EntityId> = s
         .shown
         .keys()
@@ -233,10 +441,16 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         .collect();
     for id in gone {
         if let Some(o) = s.shown.remove(&id) {
-            if handle_of(o.record) == o.handle {
-                teleport(o.record, AWAY);
+            let (how, still) = take_away(image, &o, teleport);
+            s.notes.push(format!("object {id} gone ({how})"));
+            if still {
+                s.leaving.push(Leaving {
+                    id,
+                    moved: !going(o.record),
+                    object: o,
+                    since: now,
+                });
             }
-            s.notes.push(format!("object {id} gone"));
         }
         s.tries.remove(&id);
     }
@@ -245,32 +459,24 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
     }
     let here = crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
         .map(|r| r.pos);
-    let now = std::time::Instant::now();
     for (id, model, state) in wanted {
         let rot = state.rot;
         if let Some(o) = s.shown.get(&id)
-            && handle_of(o.record) != o.handle
+            && !ours(image, o)
         {
             s.shown.remove(&id);
             s.notes
                 .push(format!("object {id}: the game deleted it; made again"));
         }
         if let Some(o) = s.shown.get_mut(&id) {
-            if !o.checked && now.duration_since(o.made) >= DRAWN_WITHIN {
-                o.checked = true;
-                if !drawn(o.record) {
-                    teleport(o.record, AWAY);
-                    s.shown.remove(&id);
-                    s.notes
-                        .push(format!("object {id} was not drawn; made again"));
-                    continue;
-                }
-                s.notes.push(format!("object {id} drawn"));
+            if going(o.record) {
+                // The title is deleting it: made again once it is gone.
+                continue;
             }
             let at = position(o.record);
             let moved = at.is_none_or(|a| dist(a, state.pos) > DRIFT);
             if moved || o.rot != rot {
-                // SAFETY: an object we made, still ours (handle checked).
+                // SAFETY: an object we made, still ours (checked above).
                 unsafe { face(o.record, rot) };
                 o.rot = rot;
             }
@@ -288,25 +494,69 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
         if !near || *tries >= MAX_TRIES {
             continue;
         }
-        let index = *s
-            .models
-            .entry(model)
-            .or_insert_with(|| model_index(image, model));
-        let Some(index) = index else {
-            *tries = MAX_TRIES;
-            s.notes.push(format!(
-                "object {id}: no object model {model:#010x} in this game"
-            ));
-            continue;
+        let index = if let Some(&i) = s.models.get(&model) {
+            i
+        } else {
+            let seen = s.missing.get(&model).copied();
+            if seen.is_some_and(|(_, last)| now.duration_since(last) < LOOK_AGAIN) {
+                continue;
+            }
+            match model_index(image, model) {
+                Some(i) => {
+                    s.missing.remove(&model);
+                    s.models.insert(model, i);
+                    i
+                }
+                None => {
+                    let first = seen.map_or(now, |(f, _)| f);
+                    if now.duration_since(first) >= LOOK_FOR {
+                        *tries = MAX_TRIES;
+                        s.missing.remove(&model);
+                        s.notes.push(format!(
+                            "object {id}: no object model {model:#010x} in this game"
+                        ));
+                    } else {
+                        s.missing.insert(model, (first, now));
+                    }
+                    continue;
+                }
+            }
         };
         if !loaded(image, index) {
-            // Made once the title streams the model in for its own use.
-            if s.unloaded.insert(id) {
-                s.notes.push(format!(
-                    "object {id}: model {model:#010x} not loaded here yet"
-                ));
+            let can_ask = *s.can_ask.get_or_insert_with(|| {
+                crate::natives::hash_at(REQUEST_MODEL) == Some(REQUEST_MODEL_HASH)
+            });
+            let name = crate::remote::model_info(image, index)
+                .and_then(|info| read::<u64>(info + MODEL_NAME));
+            match (can_ask, name) {
+                (true, Some(name)) => match s.asks.due(model, now) {
+                    Ask::First => {
+                        ask(name);
+                        s.notes.push(format!(
+                            "object {id}: model {model:#010x} not loaded; asked the game for it"
+                        ));
+                    }
+                    Ask::Again => ask(name),
+                    Ask::GiveUp => s.notes.push(format!(
+                        "model {model:#010x} did not load after {MAX_ASKS} requests; not asked for again"
+                    )),
+                    Ask::Wait => {}
+                },
+                _ => {
+                    if s.asks.due(model, now) == Ask::First {
+                        s.notes.push(format!(
+                            "object {id}: model {model:#010x} not loaded, and the game's model request is not as expected"
+                        ));
+                    }
+                }
             }
             continue;
+        }
+        if let Some(took) = s.asks.loaded(model, now) {
+            s.notes.push(format!(
+                "model {model:#010x} loaded {:.1} s after we asked",
+                took.as_secs_f32()
+            ));
         }
         *tries += 1;
         // SAFETY: on the main thread with the world running and settled.
@@ -335,8 +585,6 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
             Shown {
                 record,
                 handle: handle_of(record),
-                made: now,
-                checked: false,
                 rot,
             },
         );
@@ -346,6 +594,54 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_are_asked_for_every_two_seconds_until_loaded() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut asks = Asks::default();
+        assert_eq!(asks.due(7, t0), Ask::First);
+        // Not again right away, nor for another model's sake.
+        assert_eq!(asks.due(7, t0 + s(1)), Ask::Wait);
+        assert_eq!(asks.due(8, t0 + s(1)), Ask::First);
+        assert_eq!(asks.due(7, t0 + s(2)), Ask::Again);
+        assert_eq!(asks.due(7, t0 + s(3)), Ask::Wait);
+        // Loaded: how long it took from the first ask, once.
+        assert_eq!(asks.loaded(7, t0 + s(5)), Some(s(5)));
+        assert_eq!(asks.loaded(7, t0 + s(6)), None);
+        // Gone from memory later: asked for afresh.
+        assert_eq!(asks.due(7, t0 + s(7)), Ask::First);
+        // A model that was loaded all along was never asked for.
+        assert_eq!(asks.loaded(9, t0), None);
+    }
+
+    #[test]
+    fn a_model_that_never_loads_is_given_up_once() {
+        let t0 = std::time::Instant::now();
+        let mut asks = Asks::default();
+        let got: Vec<Ask> = (0..MAX_ASKS + 20)
+            .map(|i| asks.due(7, t0 + ASK_EVERY * i))
+            .collect();
+        let count = |a: Ask| got.iter().filter(|g| **g == a).count();
+        assert_eq!(count(Ask::First), 1);
+        assert_eq!(count(Ask::Again), MAX_ASKS as usize - 1);
+        assert_eq!(count(Ask::GiveUp), 1);
+        assert_eq!(got.last(), Some(&Ask::Wait));
+        // The game loaded it for itself after all.
+        assert!(asks.loaded(7, t0 + ASK_EVERY * 100).is_some());
+    }
+
+    #[test]
+    fn a_handle_is_good_until_its_slot_is_freed_or_used_again() {
+        // A mannequin's handle in a game test: slot 0x14c8, type 4,
+        // generation 9.
+        let handle = 0x0248_14c8;
+        let used = 0x8000_0000;
+        let word = used | 9 << 17;
+        assert!(handle_good(handle, word, used));
+        assert!(!handle_good(handle, word & !used, used));
+        assert!(!handle_good(handle, used | 10 << 17, used));
+    }
 
     fn near(a: [f32; 4], b: [f32; 3]) -> bool {
         (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6)

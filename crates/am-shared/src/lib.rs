@@ -113,9 +113,10 @@ pub enum LayerChoice {
     #[default]
     Auto,
     Amd,
+    /// Also what a configuration saved with VODKA (no longer supported:
+    /// larp is the stable one) reads as.
+    #[serde(alias = "vodka")]
     Nvidia,
-    /// skuza's VODKA, a faster fork of larp for NVIDIA RTX cards.
-    Vodka,
 }
 
 /// Which upstream releases may be installed without the user asking for a
@@ -210,6 +211,14 @@ mod tests {
         cfg.game_dir = Some(PathBuf::from(r"D:\Games\XboxGame"));
         cfg.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), cfg);
+    }
+
+    #[test]
+    fn a_vodka_config_now_means_larp_for_nvidia() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("americanm.toml");
+        std::fs::write(&path, "layer = \"vodka\"\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().layer, LayerChoice::Nvidia);
     }
 
     #[test]
