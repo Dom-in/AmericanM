@@ -391,9 +391,9 @@ async fn entities_owners_scope_and_buckets() {
         "resources/cars/s.lua",
         r#"
         RegisterCommand("car", function(src)
-            CAR = CreateVehicle("adder", 10.0, 0.0, 10.0, 90.0)
+            CAR = CreateVehicle("sultan", 10.0, 0.0, 10.0, 90.0)
             Entity(CAR).state.fuel = 50
-            SendChatMessage(src, "car " .. CAR .. " " .. GetEntityType(CAR) .. " " .. string.format("%08x", GetEntityModel(CAR) & 0xffffffff) .. " " .. tostring(GetEntityModel(CAR) == GetHashKey("adder")))
+            SendChatMessage(src, "car " .. CAR .. " " .. GetEntityType(CAR) .. " " .. string.format("%08x", GetEntityModel(CAR) & 0xffffffff) .. " " .. tostring(GetEntityModel(CAR) == GetModelKey("sultan")))
         end)
         RegisterCommand("where", function(src)
             local x, y, z = table.unpack(GetEntityCoords(CAR))
@@ -439,7 +439,7 @@ async fn entities_owners_scope_and_buckets() {
     let said = text(wait_for(&mut a, chat).await);
     assert_eq!(
         said,
-        format!("car 1 2 {:08x} true", am_protocol::joaat("adder")),
+        format!("car 1 2 {:08x} true", am_protocol::model_key("sultan")),
         "{said}"
     );
     wait_for(
@@ -1027,8 +1027,8 @@ async fn entity_owners_migrate_orphan_modes_and_culling_radius() {
         "resources/cars/s.lua",
         r#"
         RegisterCommand("spawn", function(src)
-            KEEP = CreateVehicle("adder", 0.0, 0.0, 10.0)
-            GONE = CreateVehicle("adder", 5.0, 0.0, 10.0)
+            KEEP = CreateVehicle("sultan", 0.0, 0.0, 10.0)
+            GONE = CreateVehicle("sultan", 5.0, 0.0, 10.0)
             SetEntityOrphanMode(GONE, 1)
             SendChatMessage(src, "modes " .. GetEntityOrphanMode(KEEP) .. " " .. GetEntityOrphanMode(GONE)
                 .. " " .. tostring(pcall(SetEntityOrphanMode, KEEP, 7)) .. " " .. tostring(SetEntityOrphanMode(999, 0)))
@@ -1414,7 +1414,7 @@ async fn players_register_drive_and_delete_their_cars() {
     let create = |token, kind| ClientMsg::CreateEntity {
         token,
         kind,
-        model: am_protocol::joaat("adder"),
+        model: am_protocol::model_key("sultan"),
         state: state(0, 1.0),
     };
     // Only vehicles.
@@ -1439,7 +1439,7 @@ async fn players_register_drive_and_delete_their_cars() {
         unreachable!()
     };
     assert_eq!((info.id, info.owner), (id, Some(alice)));
-    assert_eq!(info.model, am_protocol::joaat("adder"));
+    assert_eq!(info.model, am_protocol::model_key("sultan"));
     let conn = b.conn.clone();
     let seen = tokio::spawn(async move {
         loop {

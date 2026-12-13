@@ -205,7 +205,8 @@ when it stops.
 |---|---|
 | `json.encode(value, { indent = true }?)` | A table with keys 1..n becomes an array, an empty table `[]`, other tables objects (number keys become strings). Functions, NaN and infinities raise an error |
 | `json.decode(text)` | Arrays become lists from 1, `null` nil. Bad JSON raises an error |
-| `GetHashKey(name)` | The name's hash (case-insensitive), signed 32-bit as in FiveM |
+| `GetHashKey(name)` | The name's joaat hash (case-insensitive), signed 32-bit as in FiveM. The game names weather types and more with it, but not models: see "Model names" |
+| `GetModelKey(name)` | The model key the game uses for a model name (case-insensitive), signed 32-bit, as `GetEntityModel` gives it |
 | `IsDuplicityVersion()` | true on the server, false on a client |
 | `Citizen.CreateThread`, `Citizen.Wait`, `Citizen.SetTimeout`, `Citizen.Trace` | The same as `CreateThread`, `Wait`, `SetTimeout` and `print` |
 | `promise.new()`, `p:resolve(v)`, `p:reject(e)`, `p:next(onOk, onErr)` | A value that arrives later. `next` returns a new promise for what its callback returns (or the error it raises); resolving with a promise follows it. `promise.resolve(v)`, `promise.reject(e)` and `promise.all(list)` make settled or combined ones |
@@ -419,7 +420,7 @@ the players that can see it.
 
 | Function | Notes |
 |---|---|
-| `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
+| `CreateVehicle(model, x, y, z, heading?)` | `model` is a name, a model key or a `GetHashKey` hash (see "Model names" below). Returns the entity id |
 | `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`, held at the position the server has for it (`SetEntityCoords` moves it). It does not walk or react yet |
 | `CreateObject(model, x, y, z)` | Players within 150 m see it there, made by the game from `model` once their game has that model loaded (it does when the same prop is near), and put back when it is knocked away |
 | `DeleteEntity(id)` | true if it existed |
@@ -429,7 +430,7 @@ the players that can see it.
 | `GetEntityRotation(id)` | A `vector3` (pitch, roll, yaw); (0, 0, 0) without such an entity |
 | `DoesEntityExist(id)` | |
 | `GetEntityCoords(id)` | A `vector3`; (0, 0, 0) without such an entity, as in FiveM |
-| `GetEntityHeading(id)`, `GetEntityModel(id)` | The model is a signed 32-bit hash, as FiveM's: `GetEntityModel(car) == GetHashKey("adder")` |
+| `GetEntityHeading(id)`, `GetEntityModel(id)` | The model is its signed 32-bit model key: `GetEntityModel(car) == GetModelKey("sultan")` |
 | `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
 | `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
@@ -449,8 +450,27 @@ times a second; server scripts see it with `entityCreated`,
 `GetAllVehicles` and the functions above, and client scripts through
 their entity copy. Other players' games show the car, model and all, and
 move it along; a model their game doesn't have is shown as a common car.
-`americanm bot <server> --around x,y,z --car adder` emulates a second
+`americanm bot <server> --around x,y,z --car sultan` emulates a second
 player driving a car.
+
+**Model names.** This game does not key its models by joaat, the hash
+`GetHashKey` gives. On build b99f876b a model's key is the low 64 bits of
+MurmurHash3_x64_128 (seed 0) of its lower-case name; we use the low 32
+bits. So:
+
+- `CreateVehicle("sultan", ...)` (and `CreatePed`, `CreateObject`) hash
+  the name with the model key. `GetModelKey("sultan")` gives the same
+  number, and so does `GetEntityModel` for that car.
+- `CreateVehicle(GetHashKey("sultan"), ...)` works too, as FiveM scripts
+  write it: each script remembers the names it gave `GetHashKey`, and the
+  model functions turn such a hash into that name's model key. A hash
+  made elsewhere (another resource, a client, a literal) is taken as a
+  model key.
+- `GetHashKey` itself stays joaat, because weather types and other game
+  names need it (`GetNextWeatherTypeHashName() == GetHashKey("RAIN")`).
+  So `GetEntityModel(car) == GetHashKey("sultan")` is false; compare
+  with `GetModelKey("sultan")`.
+- FiveM model names (`adder`) mostly don't exist in this game.
 
 ## Client functions
 

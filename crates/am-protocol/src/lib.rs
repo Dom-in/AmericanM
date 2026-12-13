@@ -55,7 +55,8 @@ pub mod limits {
 }
 
 /// The game's name hash (Jenkins one-at-a-time over the lower-cased name):
-/// models, weather types and more are named by it.
+/// weather types, UI apps, language codes and text keys are named by it.
+/// Models are not: see [`model_key`].
 pub fn joaat(name: &str) -> u32 {
     let mut h: u32 = 0;
     for b in name.bytes() {
@@ -66,6 +67,68 @@ pub fn joaat(name: &str) -> u32 {
     h = h.wrapping_add(h << 3);
     h ^= h >> 11;
     h.wrapping_add(h << 15)
+}
+
+/// A model's key as the game knows it, cut to the 32 bits we compare.
+///
+/// On build b99f876b a model info keeps a 64-bit key at +0x60: the low
+/// 64 bits of MurmurHash3_x64_128 (seed 0) over the lower-cased name. This
+/// was found by hashing known vehicle and ped names and finding each key in
+/// the live model pool. A model given by name is hashed with this, never
+/// with [`joaat`].
+pub fn model_key(name: &str) -> u32 {
+    model_key_64(name) as u32
+}
+
+/// The full 64-bit model key (see [`model_key`]).
+pub fn model_key_64(name: &str) -> u64 {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    fn fmix(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ (k >> 33)
+    }
+    // One 8-byte half of a block or of the tail, little-endian.
+    fn word(b: &[u8]) -> u64 {
+        b.iter()
+            .rev()
+            .fold(0, |w, &c| (w << 8) | u64::from(c.to_ascii_lowercase()))
+    }
+    let mix1 = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    let mix2 = |k: u64| k.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+
+    let bytes = name.as_bytes();
+    let (mut h1, mut h2) = (0u64, 0u64);
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    for b in blocks {
+        h1 ^= mix1(word(&b[..8]));
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+        h2 ^= mix2(word(&b[8..]));
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+    }
+    if tail.len() > 8 {
+        h2 ^= mix2(word(&tail[8..]));
+    }
+    if !tail.is_empty() {
+        h1 ^= mix1(word(&tail[..tail.len().min(8)]));
+    }
+    let len = bytes.len() as u64;
+    h1 ^= len;
+    h2 ^= len;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    fmix(h1).wrapping_add(fmix(h2))
 }
 
 pub type PlayerId = u32;
@@ -301,7 +364,8 @@ pub enum EntityKind {
 pub struct EntityInfo {
     pub id: EntityId,
     pub kind: EntityKind,
-    /// The model's name hash (joaat).
+    /// The model's key ([`model_key`]): the low 32 bits of what the game
+    /// keeps at +0x60 of the model info.
     pub model: u32,
     pub state: EntityState,
     pub owner: Option<PlayerId>,
@@ -777,6 +841,33 @@ impl PlayerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_keys_match_the_game() {
+        // Keys found in the live model pool on build b99f876b: vehicles,
+        // peds and others, with names of 3 to 39 bytes, so every tail length
+        // class of the hash is met.
+        for (name, key) in [
+            ("sultan", 0x17e4_7fd6_41c9_4862u64),
+            ("apc", 0x3e44_c05a_19e2_ebbd),
+            ("airgator", 0x1088_0fec_5b24_5c35),
+            ("ambulance2", 0x4987_c27a_fc04_1e6d),
+            ("cs_ricky_billysgang_12", 0x9cf4_e3bc_7bd4_1840),
+            ("bulldozer_batchlod", 0xef24_db63_5d63_c5d7),
+            (
+                "a_m_y_aa_basketball_casual_mixed_mid_00",
+                0xb46a_7a51_2aec_747b,
+            ),
+        ] {
+            assert_eq!(model_key_64(name), key, "{name}");
+            assert_eq!(model_key(name), key as u32, "{name}");
+        }
+        // Case does not matter.
+        assert_eq!(model_key("SULTAN"), 0x41c9_4862);
+        // MurmurHash3 of nothing with seed 0.
+        assert_eq!(model_key_64(""), 0);
+        assert_ne!(model_key("sultan"), joaat("sultan"));
+    }
 
     #[test]
     fn dates_round_trip() {

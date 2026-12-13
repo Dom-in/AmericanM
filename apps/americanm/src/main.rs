@@ -178,7 +178,7 @@ enum ConfigCmd {
     GameDir {
         dir: PathBuf,
     },
-    /// auto (follow the GPU: VODKA on NVIDIA, larp on AMD), amd, nvidia (larp) or vodka.
+    /// auto (follow the GPU), amd or nvidia.
     Layer {
         choice: String,
     },
@@ -289,8 +289,7 @@ impl Ctx {
         rec: Option<&am_gpu::Recommendation>,
     ) -> Result<LayerId> {
         if let Some(s) = explicit {
-            return LayerId::parse(s)
-                .with_context(|| format!("unknown layer {s}: amd, nvidia or vodka"));
+            return LayerId::parse(s).with_context(|| format!("unknown layer {s}: amd or nvidia"));
         }
         am_translation::resolve(self.cfg.layer, rec)
             .context("no layer selected and none recommended for this GPU: `americanm config layer amd|nvidia`")
@@ -557,8 +556,7 @@ fn config(ctx: &mut Ctx, what: ConfigCmd) -> Result<()> {
                 s => match LayerId::parse(s) {
                     Some(LayerId::Amd) => LayerChoice::Amd,
                     Some(LayerId::Nvidia) => LayerChoice::Nvidia,
-                    Some(LayerId::Vodka) => LayerChoice::Vodka,
-                    None => bail!("auto, amd, nvidia or vodka"),
+                    None => bail!("auto, amd or nvidia"),
                 },
             }
         }
@@ -1112,11 +1110,11 @@ fn connect(ctx: &mut Ctx, address: &str) -> Result<()> {
     })
 }
 
-/// A model: its name, or its hash as `0x` hex.
+/// A model: its name, or its model key as `0x` hex.
 fn parse_model(s: &str) -> std::result::Result<u32, String> {
     match s.strip_prefix("0x") {
         Some(h) => u32::from_str_radix(h, 16).map_err(|e| e.to_string()),
-        None if !s.is_empty() => Ok(am_protocol::joaat(s)),
+        None if !s.is_empty() => Ok(am_protocol::model_key(s)),
         None => Err("empty model".into()),
     }
 }
