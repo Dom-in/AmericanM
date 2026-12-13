@@ -24,7 +24,7 @@
 //! was.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualAlloc,
@@ -158,9 +158,10 @@ const TEXT_STRING: usize = 0x160;
 const CHILD_COUNT: usize = 0x16c;
 const CHILDREN: usize = 0x170;
 
-/// Per place of [`crate::pause_entries`]: the text name of its label
-/// (see [`set_label`]); empty until a resource sets one.
-static LABEL_NAMES: Mutex<[String; 4]> = Mutex::new([const { String::new() }; 4]);
+/// Per place of [`crate::pause_entries`]: the text name of its label and
+/// the label (see [`set_label`]); empty until a resource sets one.
+static LABEL_NAMES: Mutex<[(String, String); 4]> =
+    Mutex::new([const { (String::new(), String::new()) }; 4]);
 /// Per place: the text object last relabelled (the menu makes new ones
 /// each time it opens).
 static RELABELLED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -203,34 +204,72 @@ pub fn set_label(place: usize, label: &str) {
         return;
     }
     let name = crate::text::set_game_style(image, &format!("ampm{place}"), label);
-    LABEL_NAMES.lock().unwrap_or_else(|e| e.into_inner())[place] = name;
+    LABEL_NAMES.lock().unwrap_or_else(|e| e.into_inner())[place] = (name, label.to_owned());
 }
 
-/// The first text object under `panel`, walking the menu's panel and row
-/// classes (an entry holds a row, the row its text): the object and what
-/// was walked (vtable rvas), for the log when there is none.
+/// Classes known to hold children: the menu's panel and row, and the
+/// game's plain container with two of its subclasses (0x178 and 0x180
+/// bytes; their constructors call the plain container's, which clears the
+/// children at +0x168). Seen under a pause menu entry on build b99f876b.
+const CONTAINERS: [usize; 5] = [PANEL_VT.0, ROW_VT.0, 0x61a_2120, 0x61a_0f90, 0x61a_7660];
+/// Classes known to hold none: the icons and the image under them.
+const LEAVES: [usize; 3] = [ICON_VT.0, 0x61a_2c90, TEXT_VT];
+/// The game's "this object as a container, or null" (it asks the object's
+/// own type check): for the classes not known above. Its first bytes,
+/// checked before it is used.
+const AS_CONTAINER: usize = 0x0232_8ed0;
+const AS_CONTAINER_BYTES: [u8; 11] = [
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x28,
+];
+/// [`AS_CONTAINER`] was found as expected.
+static AS_CONTAINER_OK: AtomicBool = AtomicBool::new(false);
+
+/// Whether the object `p` (its vtable `vt`, an rva) holds children.
+///
+/// # Safety
+/// `p` is a live object of the game's UI, on its UI thread.
+unsafe fn is_container(image: usize, p: usize, vt: usize) -> bool {
+    if CONTAINERS.contains(&vt) {
+        return true;
+    }
+    if LEAVES.contains(&vt) || !AS_CONTAINER_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: the game's own check, on its UI thread, for its object.
+    unsafe {
+        let f: extern "win64" fn(usize) -> usize = std::mem::transmute(image + AS_CONTAINER);
+        f(p) == p
+    }
+}
+
+/// The first text object under `panel` (depth first, in the children's
+/// order): the object and what was walked (vtable rvas), for the log when
+/// there is none. `container(p, vt)` says whether `p` holds children.
 ///
 /// # Safety
 /// `panel` is a live panel the game is calling, on its UI thread.
-unsafe fn text_under(image: usize, panel: usize) -> (Option<usize>, Vec<usize>) {
-    let containers = [image + PANEL_VT.0, image + ROW_VT.0];
+unsafe fn text_under(
+    image: usize,
+    panel: usize,
+    container: impl Fn(usize, usize) -> bool,
+) -> (Option<usize>, Vec<usize>) {
     let mut seen = Vec::new();
     let mut todo = vec![(panel, 0)];
     while let Some((p, depth)) = todo.pop() {
-        if seen.len() >= 64 {
+        if seen.len() >= 96 {
             break;
         }
         // SAFETY: `p` is the panel or a child the game lists; checked to be
         // a heap address.
-        let vt = unsafe { (p as *const usize).read() };
-        seen.push(vt.wrapping_sub(image));
-        if vt == image + TEXT_VT {
+        let vt = unsafe { (p as *const usize).read() }.wrapping_sub(image);
+        seen.push(vt);
+        if vt == TEXT_VT {
             return (Some(p), seen);
         }
-        if !containers.contains(&vt) || depth >= 4 {
+        if depth >= 8 || !container(p, vt) {
             continue;
         }
-        // SAFETY: a panel or row: both hold their children here.
+        // SAFETY: a container: it holds its children here.
         let (n, kids) = unsafe {
             (
                 ((p + CHILD_COUNT) as *const u32).read().min(32) as usize,
@@ -251,37 +290,82 @@ unsafe fn text_under(image: usize, panel: usize) -> (Option<usize>, Vec<usize>) 
     (None, seen)
 }
 
-/// Shows the resource's label on the entry `panel` in `place`: its text
-/// object names a text by its name (its key is the joaat hash of the
-/// name); that name is written over with the name of ours, in place.
+/// The game's heap: `alloc(size, align)` and `free(p)` (what its objects
+/// are made with, and what frees a text object's string when the object
+/// goes). Both use the calling thread's heap: called on the UI thread only.
+const ALLOC: usize = 0x04d9_c160;
+const FREE: usize = 0x04fb_0750;
+/// A text object's copy of its string, made from it when the object is
+/// drawn (if there is none yet).
+const TEXT_COPY: usize = 0x220;
+/// Calls on one entry panel spent looking for its text before giving up
+/// (the menu adds an entry's text after the entry).
+const TEXT_TRIES: u32 = 240;
+/// Per place: the tries spent on the panel in [`LAST_PANEL`].
+static TRIES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// What to do with a text object's string `was` for a label of ours: the
+/// game's text name (a key in its text table, `is_key`) is renamed in place
+/// to `ours_name`, which names our label; anything else is replaced by the
+/// label itself.
+#[derive(Debug, PartialEq)]
+enum Relabel {
+    /// Already ours.
+    Done,
+    /// Write `ours_name` over the game's name.
+    Rename,
+    /// Put a new string with the label in place of the game's.
+    Replace,
+}
+
+fn relabel_how(was: &[u8], ours_name: &str, label: &str, is_key: bool) -> Relabel {
+    if was == ours_name.as_bytes() || was == label.as_bytes() {
+        Relabel::Done
+    } else if is_key && ours_name.len() <= was.len() {
+        Relabel::Rename
+    } else {
+        Relabel::Replace
+    }
+}
+
+/// Shows the resource's label on the entry `panel` in `place`. The entry's
+/// text object holds a string of its own; when it is the name of one of
+/// the game's texts, it is renamed in place to the name of ours (so the
+/// game looks up our label); otherwise the string itself is replaced by the
+/// label, made on the game's heap as the game makes it.
 fn relabel(place: usize, panel: usize) {
     let image = IMAGE.load(Ordering::Relaxed);
     if image == 0 {
         return;
     }
-    if LAST_PANEL[place].load(Ordering::Relaxed) == panel
-        && RELABELLED[place].load(Ordering::Relaxed) != 0
+    if LAST_PANEL[place].swap(panel, Ordering::Relaxed) != panel {
+        TRIES[place].store(0, Ordering::Relaxed);
+        RELABELLED[place].store(0, Ordering::Relaxed);
+    }
+    if RELABELLED[place].load(Ordering::Relaxed) != 0
+        || TRIES[place].fetch_add(1, Ordering::Relaxed) >= TEXT_TRIES
     {
         return;
     }
-    // SAFETY: on the UI thread, inside the game's call on the panel.
-    let (text, walked) = unsafe { text_under(image, panel) };
-    let Some(text) = text else {
-        note_once(
-            format!("notext{place}"),
-            format!("pause entry {place}: no text found under it (walked {walked:x?})"),
-        );
-        return;
-    };
-    if RELABELLED[place].load(Ordering::Relaxed) == text {
-        return;
-    }
-    let Some(ours) = LABEL_NAMES
+    let Some((ours, label)) = LABEL_NAMES
         .try_lock()
         .ok()
         .map(|n| n[place].clone())
-        .filter(|n| !n.is_empty())
+        .filter(|n| !n.0.is_empty())
     else {
+        return;
+    };
+    // SAFETY: a child the game lists, on its UI thread.
+    let container = |p, vt| unsafe { is_container(image, p, vt) };
+    // SAFETY: on the UI thread, inside the game's call on the panel.
+    let (text, walked) = unsafe { text_under(image, panel, container) };
+    let Some(text) = text else {
+        if TRIES[place].load(Ordering::Relaxed) >= TEXT_TRIES {
+            note_once(
+                format!("notext{place}:{walked:x?}"),
+                format!("pause entry {place}: no text found under it (walked {walked:x?})"),
+            );
+        }
         return;
     };
     // SAFETY: the text object's own string, read up to its end.
@@ -296,32 +380,48 @@ fn relabel(place: usize, panel: usize) {
         .collect();
     let was_text = String::from_utf8_lossy(&was).into_owned();
     RELABELLED[place].store(text, Ordering::Relaxed);
-    LAST_PANEL[place].store(panel, Ordering::Relaxed);
-    if was == ours.as_bytes() {
-        return;
-    }
-    if !crate::text::has_key(am_protocol::joaat(&was_text)) {
-        note_once(
-            format!("nokey{place}:{was_text}"),
-            format!("pause entry {place}: its text {was_text:?} names no text; label not set"),
-        );
-        return;
-    }
-    if ours.len() > was.len() {
-        note_once(
-            format!("short{place}:{was_text}"),
-            format!("pause entry {place}: its text name {was_text:?} is shorter than {ours:?}"),
-        );
-        return;
-    }
-    // SAFETY: the game's string, `was.len()` bytes and its NUL; ours fits.
-    unsafe {
-        std::ptr::copy_nonoverlapping(ours.as_ptr(), s as *mut u8, ours.len());
-        ((s + ours.len()) as *mut u8).write(0);
+    let is_key = crate::text::has_key(am_protocol::joaat(&was_text));
+    match relabel_how(&was, &ours, &label, is_key) {
+        Relabel::Done => return,
+        Relabel::Rename => {
+            // SAFETY: the game's string, `was.len()` bytes and its NUL;
+            // ours fits.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ours.as_ptr(), s as *mut u8, ours.len());
+                ((s + ours.len()) as *mut u8).write(0);
+            }
+        }
+        Relabel::Replace => {
+            // SAFETY: the game's heap, on its UI thread; the old string was
+            // made there and is the object's alone. Its copy (if made) is
+            // let go so that the next draw makes it from the new string.
+            unsafe {
+                let alloc: extern "win64" fn(usize, usize) -> usize =
+                    std::mem::transmute(image + ALLOC);
+                let free: extern "win64" fn(usize) = std::mem::transmute(image + FREE);
+                let new = alloc(label.len() + 1, 8);
+                if !heap(new) {
+                    return;
+                }
+                std::ptr::copy_nonoverlapping(label.as_ptr(), new as *mut u8, label.len());
+                ((new + label.len()) as *mut u8).write(0);
+                ((text + TEXT_STRING) as *mut usize).write(new);
+                ((text + TEXT_COPY) as *mut usize).write(0);
+                free(s);
+            }
+        }
     }
     note_once(
-        format!("label{place}:{was_text}"),
-        format!("pause entry {place}: text {was_text:?} now {ours:?}"),
+        format!("label{place}:{was_text}:{is_key}"),
+        format!(
+            "pause entry {place}: text {was_text:?} ({}) now {}",
+            if is_key {
+                "a text name"
+            } else {
+                "not a text name"
+            },
+            if is_key { &ours } else { &label }
+        ),
     );
 }
 
@@ -336,22 +436,47 @@ const PAUSE_SCREEN: u32 = 0x770f_1a11;
 const DISPATCH: usize = 0x01b1_5010;
 const DISPATCH_BYTES: [u8; 8] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28];
 const REQUEST_APP: usize = 8;
-/// The apps Map and Settings go to, and the menu's own: never a pick of a
-/// resource's entry (the map's and the menu's are their names' joaat
-/// hashes; the settings' is not seen on this build yet: the selected row
-/// keeps Settings out as well).
-const KEPT_APPS: [u32; 3] = [0x8646_b488, 0x7241_7e17, 0x01c4_6ad2];
+/// The apps Map and Settings go to: never a pick of a resource's entry
+/// (the map's is its name's joaat hash; the settings' was seen when
+/// Settings was picked on build b99f876b). Not the menu's own app
+/// (0x01c46ad2, joaat of "pause_menu"): the entry in place 0 (Game) asks
+/// for it when picked.
+const KEPT_APPS: [u32; 2] = [0x8646_b488, 0x7241_7e17];
 /// A pick follows the accept press by at most this much (ms).
 const PICK_WITHIN_MS: u64 = 500;
+/// The accept press (its count, [`crate::input::accepts`]) last taken as
+/// a pick: each press is one pick at most, whether the request or
+/// [`poll_accept`] saw it first.
+static PICKED_ACCEPT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The accept count [`poll_accept`] last saw.
+static POLLED_ACCEPT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Requests noted while the menu was up (the first ones only).
+static REQUESTS_NOTED: AtomicU32 = AtomicU32::new(0);
 
 /// Which place of [`crate::pause_entries`] a request for `app` picks: the
 /// pause menu is up, accept was just pressed, the app is not Map's or
-/// Settings', and the row selected (`row`, of `rows`) is a resource's.
+/// Settings', and the row selected (`row`) is a resource's.
 fn pick_place(app: u32, menu_up: bool, just_accepted: bool, row: Option<usize>) -> Option<usize> {
     if !menu_up || !just_accepted || app == 0 || KEPT_APPS.contains(&app) {
         return None;
     }
     crate::pause_entries::place_at_row(row?)
+}
+
+/// The row selected now: the icons tell, else the row the pointer last
+/// picked or went over.
+fn selected_now() -> Option<usize> {
+    menu_selected().or_else(|| Some(crate::pausemouse::hovered()))
+}
+
+/// Takes accept press `accept` as the pick of `place`; false if that press
+/// was taken already.
+fn take_pick(accept: u32, place: usize) -> bool {
+    if PICKED_ACCEPT.swap(accept, Ordering::Relaxed) == accept {
+        return false;
+    }
+    crate::pause_entries::picked(place);
+    true
 }
 
 /// Before each request for a UI app (`req` the request).
@@ -368,18 +493,46 @@ extern "win64" fn on_dispatch(req: usize) {
     }
     // SAFETY: the request the game passes, its app hash read as it reads it.
     let app = unsafe { ((req + REQUEST_APP) as *const u32).read() };
-    let now = crate::screens::now_ms();
-    let just = now.saturating_sub(crate::input::last_accept_ms()) <= PICK_WITHIN_MS;
-    let row = menu_selected().or_else(|| Some(crate::pausemouse::hovered()));
+    let since = crate::screens::now_ms().saturating_sub(crate::input::last_accept_ms());
+    let just = since <= PICK_WITHIN_MS;
+    let row = selected_now();
     let place = pick_place(app, menu_up, just, row);
-    note_once(
-        format!("app{app:08x}:{place:?}"),
-        format!("pause menu: app {app:08x} asked for (row {row:?}): resource entry {place:?}"),
-    );
-    if let Some(p) = place {
+    let taken = place.is_some_and(|p| take_pick(crate::input::accepts(), p));
+    if REQUESTS_NOTED.fetch_add(1, Ordering::Relaxed) < 60
+        && let Ok(mut n) = NOTES.try_lock()
+    {
+        n.push(format!(
+            "app {app:08x} asked for, {since} ms after accept, row {row:?}: resource entry {place:?}{}",
+            if place.is_some() && !taken { " (pick already taken)" } else { "" }
+        ));
+    }
+    if place.is_some() {
         // SAFETY: as read above; the game finds no app for 0.
         unsafe { ((req + REQUEST_APP) as *mut u32).write(0) };
-        crate::pause_entries::picked(p);
+    }
+}
+
+/// Picks the game made no request for: an accept press on a resource's
+/// row while the menu's list is up. Called often (by the scripts' thread);
+/// the game's own action is not stopped then, so the log says so.
+pub fn poll_accept() {
+    let accept = crate::input::accepts();
+    let was = POLLED_ACCEPT.swap(accept, Ordering::Relaxed);
+    if was == accept || was == u32::MAX || crate::pause_entries::count() == 0 {
+        return;
+    }
+    if !crate::screens::open().contains(&PAUSE_SCREEN) {
+        return;
+    }
+    let row = selected_now();
+    let Some(place) = row.and_then(crate::pause_entries::place_at_row) else {
+        return;
+    };
+    if take_pick(accept, place) {
+        note_once(
+            format!("polled{place}:{accept}"),
+            format!("resource entry {place} (row {row:?}) picked with no request for an app"),
+        );
     }
 }
 
@@ -533,6 +686,9 @@ pub fn install_entries(image: usize) -> Result<(), String> {
     if !trimmed() {
         return Err("the pause menu is the game's".into());
     }
+    // SAFETY: this build's code, read only.
+    let found = unsafe { std::slice::from_raw_parts((image + AS_CONTAINER) as *const u8, 11) };
+    AS_CONTAINER_OK.store(found == AS_CONTAINER_BYTES, Ordering::Relaxed);
     // SAFETY: this build's code, checked before it is changed; called
     // while the title is mapped, before any menu is up.
     unsafe { hook_dispatch(image) }
@@ -700,32 +856,71 @@ mod tests {
     #[test]
     fn the_label_text_is_found_under_the_entry() {
         let image = 0x1_4000_0000usize;
-        // An entry panel holding a row and an icon; the row holds the text.
-        let mut text = vec![0u64; 0x260 / 8];
-        let mut row = vec![0u64; 0x1d0 / 8];
-        let mut icon = vec![0u64; 0x1d0 / 8];
-        let mut panel = vec![0u64; 0x1d0 / 8];
-        text[0] = (image + TEXT_VT) as u64;
-        icon[0] = (image + ICON_VT.0) as u64;
-        row[0] = (image + ROW_VT.0) as u64;
-        panel[0] = (image + PANEL_VT.0) as u64;
-        let row_kids = vec![text.as_ptr() as u64];
-        let kids = vec![icon.as_ptr() as u64, row.as_ptr() as u64];
-        let link = |p: &mut Vec<u64>, k: &Vec<u64>| {
-            p[CHILD_COUNT / 8] = (k.len() as u64) << 32;
-            p[CHILDREN / 8] = k.as_ptr() as u64;
+        let obj = |vt: usize| {
+            let mut o = vec![0u64; 0x260 / 8];
+            o[0] = (image + vt) as u64;
+            o
         };
-        link(&mut row, &row_kids);
-        link(&mut panel, &kids);
+        // As seen under the Game entry: the entry, a container holding the
+        // row, the row holding icons and a container, the text deepest.
+        let text = obj(TEXT_VT);
+        let (icon, image_part) = (obj(ICON_VT.0), obj(0x61a_2c90));
+        let (mut row, mut inner, mut outer, mut panel) = (
+            obj(ROW_VT.0),
+            obj(0x61a_7660),
+            obj(0x61a_0f90),
+            obj(PANEL_VT.0),
+        );
+        let link = |p: &mut Vec<u64>, k: &[&Vec<u64>]| {
+            let kids: Vec<u64> = k.iter().map(|c| c.as_ptr() as u64).collect();
+            p[CHILD_COUNT / 8] = (kids.len() as u64) << 32;
+            p[CHILDREN / 8] = kids.as_ptr() as u64;
+            kids
+        };
+        let _a = link(&mut inner, &[&image_part, &text]);
+        let _b = link(&mut row, &[&icon, &inner]);
+        let _c = link(&mut outer, &[&row]);
+        let _d = link(&mut panel, &[&outer]);
+        let known = |_: usize, vt: usize| CONTAINERS.contains(&vt);
         // SAFETY: our own objects, laid out as the game's.
-        let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize) };
+        let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize, known) };
         assert_eq!(found, Some(text.as_ptr() as usize));
-        assert_eq!(walked, [PANEL_VT.0, ICON_VT.0, ROW_VT.0, TEXT_VT]);
-        // No text: none, and what was walked.
-        link(&mut row, &Vec::new());
+        assert_eq!(
+            walked,
+            [
+                PANEL_VT.0, 0x61a_0f90, ROW_VT.0, ICON_VT.0, 0x61a_7660, 0x61a_2c90, TEXT_VT
+            ]
+        );
+        // With the inner container not known as one: no text, and what was
+        // walked.
+        let rows_only = |_: usize, vt: usize| vt != 0x61a_7660 && CONTAINERS.contains(&vt);
         // SAFETY: as above.
-        let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize) };
-        assert_eq!((found, walked.len()), (None, 3));
+        let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize, rows_only) };
+        assert_eq!((found, walked.len()), (None, 5));
+    }
+
+    #[test]
+    fn a_text_name_is_renamed_and_a_word_replaced() {
+        assert_eq!(
+            relabel_how(b"PM_GAME", "ampm0", "AM Garage", true),
+            Relabel::Rename
+        );
+        assert_eq!(
+            relabel_how(b"GAME", "ampm0", "AM Garage", true),
+            Relabel::Replace
+        );
+        assert_eq!(
+            relabel_how(b"Game", "ampm0", "AM Garage", false),
+            Relabel::Replace
+        );
+        assert_eq!(
+            relabel_how(b"ampm0", "ampm0", "AM Garage", true),
+            Relabel::Done
+        );
+        assert_eq!(
+            relabel_how(b"AM Garage", "ampm0", "AM Garage", false),
+            Relabel::Done
+        );
     }
 
     #[test]
@@ -756,16 +951,22 @@ mod tests {
                 },
             );
         }
-        let shop = 0x4ce0_2008;
-        assert_eq!(pick_place(shop, true, true, Some(1)), Some(0));
-        assert_eq!(pick_place(shop, true, true, Some(2)), Some(1));
+        // What the Game entry asked for when picked.
+        let menu_app = 0x01c4_6ad2;
+        assert_eq!(pick_place(menu_app, true, true, Some(1)), Some(0));
+        assert_eq!(pick_place(menu_app, true, true, Some(2)), Some(1));
         // Map, Settings, their apps, no accept, no menu.
-        assert_eq!(pick_place(shop, true, true, Some(0)), None);
-        assert_eq!(pick_place(shop, true, true, Some(3)), None);
+        assert_eq!(pick_place(menu_app, true, true, Some(0)), None);
+        assert_eq!(pick_place(menu_app, true, true, Some(3)), None);
         assert_eq!(pick_place(KEPT_APPS[0], true, true, Some(1)), None);
-        assert_eq!(pick_place(shop, true, false, Some(1)), None);
-        assert_eq!(pick_place(shop, false, true, Some(1)), None);
-        assert_eq!(pick_place(shop, true, true, None), None);
+        assert_eq!(pick_place(KEPT_APPS[1], true, true, Some(1)), None);
+        // One pick a press, whichever path sees it first.
+        crate::pause_entries::take_picks();
+        assert!(take_pick(7, 0) && !take_pick(7, 0) && take_pick(8, 1));
+        assert_eq!(crate::pause_entries::take_picks().len(), 2);
+        assert_eq!(pick_place(menu_app, true, false, Some(1)), None);
+        assert_eq!(pick_place(menu_app, false, true, Some(1)), None);
+        assert_eq!(pick_place(menu_app, true, true, None), None);
         crate::pause_entries::resource_stopped("pk");
     }
 

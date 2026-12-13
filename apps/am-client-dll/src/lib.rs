@@ -1762,6 +1762,7 @@ fn script_loop(
             }
             // Resources' pause menu entries the player picked: the menu
             // closes (B, while it is still up), then the resource hears it.
+            pmhook::poll_accept();
             let picks = pause_entries::take_picks();
             if !picks.is_empty() && pausemouse::open() {
                 input::tap(input::B);

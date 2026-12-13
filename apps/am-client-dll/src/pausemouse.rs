@@ -100,12 +100,16 @@ pub fn parse(text: &str) -> Option<Click> {
 /// The game's pause menu (its first screen) is up.
 static OPEN: AtomicBool = AtomicBool::new(false);
 
-/// The entry last selected by the pointer (the menu opens on the first).
+/// The entry last selected by the pointer. The menu opens on the entry it
+/// was on when it closed (seen on build b99f876b), so this is kept.
 static HOVER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_open(on: bool) {
-    if !OPEN.swap(on, Ordering::Relaxed) && on {
-        HOVER.store(0, Ordering::Relaxed);
+    OPEN.store(on, Ordering::Relaxed);
+    // Fewer rows than before (an entry went): the last one at most.
+    let rows = rows();
+    if HOVER.load(Ordering::Relaxed) >= rows {
+        HOVER.store(rows - 1, Ordering::Relaxed);
     }
 }
 
@@ -113,7 +117,7 @@ pub fn open() -> bool {
     OPEN.load(Ordering::Relaxed)
 }
 
-/// The entry last selected by the pointer (0 when the menu opens).
+/// The entry last selected by the pointer.
 pub fn hovered() -> usize {
     HOVER.load(Ordering::Relaxed)
 }
