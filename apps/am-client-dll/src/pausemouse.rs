@@ -100,12 +100,16 @@ pub fn parse(text: &str) -> Option<Click> {
 /// The game's pause menu (its first screen) is up.
 static OPEN: AtomicBool = AtomicBool::new(false);
 
-/// The entry last selected by the pointer (the menu opens on the first).
+/// The entry last selected by the pointer. The menu opens on the entry it
+/// was on when it closed (seen on build b99f876b), so this is kept.
 static HOVER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_open(on: bool) {
-    if !OPEN.swap(on, Ordering::Relaxed) && on {
-        HOVER.store(0, Ordering::Relaxed);
+    OPEN.store(on, Ordering::Relaxed);
+    // Fewer rows than before (an entry went): the last one at most.
+    let rows = rows();
+    if HOVER.load(Ordering::Relaxed) >= rows {
+        HOVER.store(rows - 1, Ordering::Relaxed);
     }
 }
 
@@ -113,9 +117,24 @@ pub fn open() -> bool {
     OPEN.load(Ordering::Relaxed)
 }
 
-/// How many entries the menu shows now.
-fn rows() -> usize {
-    if crate::pmhook::trimmed() { 2 } else { 6 }
+/// The entry last selected by the pointer.
+pub fn hovered() -> usize {
+    HOVER.load(Ordering::Relaxed)
+}
+
+/// How many entries the menu shows now: Map, the resources' entries and
+/// Settings when trimmed.
+pub fn rows() -> usize {
+    if crate::pmhook::trimmed() {
+        2 + crate::pause_entries::count()
+    } else {
+        6
+    }
+}
+
+/// What the page is told: how many entry rows it has.
+pub fn page_message(rows: usize) -> String {
+    format!(r#"{{"type":"americanm:pausemouse","rows":{rows}}}"#)
 }
 
 /// A message from the page.
@@ -132,14 +151,16 @@ pub fn from_page(text: &str) {
             };
             let was = HOVER.swap(i, Ordering::Relaxed);
             // Where the selection really is, when the menu's icons tell.
-            let taps = match crate::pmhook::menu_selected().filter(|_| n == 2) {
+            let taps = match crate::pmhook::menu_selected() {
                 Some(at) => moves(at, i, n, !hover),
                 None => match hover {
                     // The selection may have been moved with the keys since;
                     // with two entries one press settles it either way.
-                    true if i == was || n != 2 => return,
-                    true => vec![[crate::input::UP, crate::input::DOWN][i]],
-                    false => presses(i, n),
+                    true if i == was => return,
+                    true if n == 2 => vec![[crate::input::UP, crate::input::DOWN][i]],
+                    false if n == 2 => presses(i, n),
+                    // More entries: from where the pointer last put it.
+                    _ => moves(was, i, n, !hover),
                 },
             };
             for b in taps {

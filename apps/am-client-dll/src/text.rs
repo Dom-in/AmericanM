@@ -162,12 +162,51 @@ pub fn our_key(name: &str) -> u32 {
 /// place in the table has room, as the table's places hold 16 keys each and
 /// many are full.
 pub fn set(image: usize, name: &str, text: &str) -> u32 {
+    put(image, name, text, |n| {
+        if n == 0 {
+            our_key(name)
+        } else {
+            our_key(&format!("{name}#{n}"))
+        }
+    })
+}
+
+/// The `n`th of the names [`set_game_style`] tries for `name`.
+pub fn game_style_name(name: &str, n: usize) -> String {
+    if n == 0 {
+        name.to_owned()
+    } else {
+        format!("{name}_{n}")
+    }
+}
+
+/// As [`set`], but keyed as the game keys its own texts: the joaat hash of
+/// the name. Returns the name used ([`game_style_name`] of `name`), for
+/// game data that names a text instead of giving its key.
+pub fn set_game_style(image: usize, name: &str, text: &str) -> String {
+    let key = put(image, name, text, |n| {
+        am_protocol::joaat(&game_style_name(name, n))
+    });
+    (0..64)
+        .map(|n| game_style_name(name, n))
+        .find(|g| am_protocol::joaat(g) == key)
+        .unwrap_or_else(|| name.to_owned())
+}
+
+/// Whether the game's main text table (once found) has a text under `key`.
+pub fn has_key(key: u32) -> bool {
+    let table = TABLE.load(Ordering::Acquire);
+    table != 0 && entry(&am_memscan::SelfProcess, table, key).is_some()
+}
+
+/// [`set`] with the keys `candidate(0)`, `candidate(1)`, ... to pick from.
+fn put(image: usize, name: &str, text: &str, candidate: impl Fn(usize) -> u32) -> u32 {
     let mut added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(text) = CString::new(text.replace('\0', "")) else {
         return added
             .iter()
             .find(|a| a.0 == name)
-            .map_or_else(|| our_key(name), |a| a.1);
+            .map_or_else(|| candidate(0), |a| a.1);
     };
     let table = TABLE.load(Ordering::Acquire);
     let (key, entry) = match added.iter_mut().find(|a| a.0 == name) {
@@ -183,20 +222,14 @@ pub fn set(image: usize, name: &str, text: &str) -> u32 {
         None => {
             let mem = am_memscan::SelfProcess;
             let key = (0..64)
-                .map(|n| {
-                    if n == 0 {
-                        our_key(name)
-                    } else {
-                        our_key(&format!("{name}#{n}"))
-                    }
-                })
+                .map(&candidate)
                 .find(|&k| {
                     !added.iter().any(|a| a.1 == k)
                         && (table == 0
                             // SAFETY: the table `keep` found and checks.
                             || (entry(&mem, table, k).is_none() && unsafe { room(table, k) }))
                 })
-                .unwrap_or_else(|| our_key(name));
+                .unwrap_or_else(|| candidate(0));
             let e: &'static Entry = Box::leak(Box::new(Entry {
                 vt: image + ENTRY_VT,
                 text: AtomicUsize::new(text.as_ptr() as usize),

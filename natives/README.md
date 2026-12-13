@@ -105,6 +105,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 
 - [ADD_BLIP_FOR_COORD](HUD/ADD_BLIP_FOR_COORD.md) (client)
 - [ADD_BLIP_FOR_ENTITY](HUD/ADD_BLIP_FOR_ENTITY.md) (client)
+- [ADD_PAUSE_MENU_ENTRY](HUD/ADD_PAUSE_MENU_ENTRY.md) (client)
 - [DISPLAY_HUD](HUD/DISPLAY_HUD.md) (client)
 - [DISPLAY_RADAR](HUD/DISPLAY_RADAR.md) (client)
 - [DOES_BLIP_EXIST](HUD/DOES_BLIP_EXIST.md) (client)
@@ -114,6 +115,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 - [GET_BLIP_INFO_ID_COORD](HUD/GET_BLIP_INFO_ID_COORD.md) (client)
 - [GET_BLIP_INFO_ID_ENTITY_INDEX](HUD/GET_BLIP_INFO_ID_ENTITY_INDEX.md) (client)
 - [REMOVE_BLIP](HUD/REMOVE_BLIP.md) (client)
+- [REMOVE_PAUSE_MENU_ENTRY](HUD/REMOVE_PAUSE_MENU_ENTRY.md) (client)
 - [SET_BLIP_ALPHA](HUD/SET_BLIP_ALPHA.md) (client)
 - [SET_BLIP_AS_SHORT_RANGE](HUD/SET_BLIP_AS_SHORT_RANGE.md) (client)
 - [SET_BLIP_COLOUR](HUD/SET_BLIP_COLOUR.md) (client)

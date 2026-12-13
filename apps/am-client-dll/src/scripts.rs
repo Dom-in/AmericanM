@@ -115,6 +115,11 @@ pub enum Effect {
         resource: String,
         op: am_client_script::tabs::TabOp,
     },
+    /// A resource's pause menu entry.
+    PauseEntry {
+        resource: String,
+        op: am_client_script::pause::EntryOp,
+    },
 }
 
 /// `(resource, path)` → the file's hash, for every running resource; shared
@@ -210,6 +215,14 @@ impl Host {
     ) -> Vec<Effect> {
         match self.running.iter_mut().find(|(r, _)| r == resource) {
             Some((res, s)) => map(res, s.settings_changed(tab, row, value)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The player picked `resource`'s pause menu entry `id`.
+    pub fn pause_entry_picked(&mut self, resource: &str, id: &str) -> Vec<Effect> {
+        match self.running.iter_mut().find(|(r, _)| r == resource) {
+            Some((res, s)) => map(res, s.pause_entry_picked(id)).collect(),
             None => Vec::new(),
         }
     }
@@ -480,6 +493,10 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             on,
         },
         Output::Tab(op) => Effect::Tab {
+            resource: resource.to_owned(),
+            op,
+        },
+        Output::PauseEntry(op) => Effect::PauseEntry {
             resource: resource.to_owned(),
             op,
         },

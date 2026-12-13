@@ -19,7 +19,9 @@
 //! ([`crate::map_mouse`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
@@ -793,6 +795,7 @@ extern "system" fn on_pad(reading: usize, state: *mut PadState, real: usize) -> 
     let a = state.buttons & A != 0;
     if a && !ACCEPT_DOWN.swap(a, Ordering::Relaxed) {
         ACCEPTS.fetch_add(1, Ordering::Relaxed);
+        ACCEPT_AT_MS.store(crate::screens::now_ms(), Ordering::Relaxed);
     } else if !a {
         ACCEPT_DOWN.store(false, Ordering::Relaxed);
     }
@@ -1166,6 +1169,8 @@ struct Capture {
 static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
 /// Times the pad's A (the menus' accept, Enter on the keyboard) went down.
 static ACCEPTS: AtomicU32 = AtomicU32::new(0);
+/// When accept was last pressed ([`crate::screens::now_ms`]).
+static ACCEPT_AT_MS: AtomicU64 = AtomicU64::new(0);
 static ACCEPT_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// The keys a capture can take: those `keybinds.txt` can name, but the
@@ -1247,6 +1252,11 @@ fn capture_step(down: &dyn Fn(u8) -> bool) -> bool {
 /// How many times the menus' accept has been pressed (pad A or its keys).
 pub fn accepts() -> u32 {
     ACCEPTS.load(Ordering::Relaxed)
+}
+
+/// When accept was last pressed, in [`crate::screens::now_ms`] time.
+pub fn last_accept_ms() -> u64 {
+    ACCEPT_AT_MS.load(Ordering::Relaxed)
 }
 
 /// `text` (a `keybinds.txt`) with `action` bound to `keys`: its line

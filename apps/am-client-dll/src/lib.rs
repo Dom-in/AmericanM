@@ -74,6 +74,7 @@ mod natives;
 mod npc;
 #[cfg(windows)]
 mod objects;
+mod pause_entries;
 #[cfg(windows)]
 mod pausemouse;
 #[cfg(windows)]
@@ -588,6 +589,13 @@ fn install_input(log: &mut Log, base: usize) {
         )),
         Err(e) => log.line(&format!("game screens as they are: {e}")),
     }
+    // Resources' entries in the pause menu: picking one is seen.
+    if menu {
+        match pmhook::install_entries(base) {
+            Ok(()) => log.line("pause menu: resources' entries can be picked"),
+            Err(e) => log.line(&format!("pause menu: no resources' entries: {e}")),
+        }
+    }
     // The settings without the account tab.
     match settings::install(base) {
         Ok(()) => {
@@ -756,6 +764,9 @@ pub fn run() {
                                     }
                                     for n in input::take_notes() {
                                         notes_log.line(&format!("map mouse: {n}"));
+                                    }
+                                    for n in pmhook::take_notes() {
+                                        notes_log.line(&format!("pause menu: {n}"));
                                     }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
@@ -1754,6 +1765,16 @@ fn script_loop(
             for (res, tab, row, value) in settings::server_tabs::poll() {
                 fx.extend(host.settings_changed(&res, &tab, &row, value));
             }
+            // Resources' pause menu entries the player picked: the menu
+            // closes (B, while it is still up), then the resource hears it.
+            pmhook::poll_accept();
+            let picks = pause_entries::take_picks();
+            if !picks.is_empty() && pausemouse::open() {
+                input::tap(input::B);
+            }
+            for (res, id) in picks {
+                fx.extend(host.pause_entry_picked(&res, &id));
+            }
             let text = saved
                 .1
                 .lock()
@@ -1908,10 +1929,27 @@ impl Overlay {
                     k.remove_resource(resource);
                 }
                 settings::server_tabs::resource_stopped(resource);
+                pause_entries::resource_stopped(resource);
                 return;
             }
             Effect::Tab { resource, op } => {
                 settings::server_tabs::apply(resource, op);
+                return;
+            }
+            Effect::PauseEntry { resource, op } => {
+                match pause_entries::apply(resource, op) {
+                    pause_entries::Change::Label { place, label } => {
+                        pmhook::set_label(place, &label);
+                        log.line(&format!(
+                            "{resource}: pause menu entry {label:?} in place {place}"
+                        ));
+                    }
+                    pause_entries::Change::Full => log.line(&format!(
+                        "{resource}: the pause menu has no room for another entry (at most {})",
+                        pause_entries::PLACES
+                    )),
+                    pause_entries::Change::None => {}
+                }
                 return;
             }
             Effect::Command(line) => {

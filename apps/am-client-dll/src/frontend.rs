@@ -636,6 +636,8 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
     let (mut voice_page, mut voice_last) = (false, String::new());
     let mut last_menu = Instant::now();
     let mut pause_page = false;
+    let mut pause_rows = 0;
+    let mut pause_told = Instant::now();
     loop {
         let t = Instant::now();
         // F8 (only while the game is in front: it is read for the whole desktop).
@@ -721,6 +723,17 @@ pub fn ui_loop(data_dir: PathBuf, version: &'static str) {
                     resource: crate::pausemouse::RESOURCE.into(),
                 });
             }
+        }
+        // The page's rows: how many entries the menu has now, told again
+        // each second (the page may still be loading the first time).
+        let rows = crate::pausemouse::rows();
+        if pause && (rows != pause_rows || pause_told.elapsed() > Duration::from_secs(1)) {
+            pause_rows = rows;
+            pause_told = Instant::now();
+            crate::ui::send(C::Message {
+                resource: crate::pausemouse::RESOURCE.into(),
+                json: crate::pausemouse::page_message(rows),
+            });
         }
         let want = if console_open {
             Some(crate::console::RESOURCE.to_owned())

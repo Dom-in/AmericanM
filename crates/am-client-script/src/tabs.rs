@@ -215,7 +215,7 @@ pub fn check_id(id: &str) -> Result<(), String> {
 }
 
 /// `s` on one line, cut to `max` characters.
-fn one_line(s: &str, max: usize) -> String {
+pub(crate) fn one_line(s: &str, max: usize) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(max)

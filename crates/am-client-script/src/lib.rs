@@ -21,6 +21,7 @@ use am_protocol::Value;
 pub use am_script_lua::store::SharedStore;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, VmState};
 
+pub mod pause;
 pub mod tabs;
 
 pub const MEMORY_LIMIT: usize = 32 << 20;
@@ -247,6 +248,9 @@ pub enum Output {
     DisplayRadar(bool),
     /// A settings tab of this resource (`AddSettingsTab` and the rest).
     Tab(tabs::TabOp),
+    /// A pause menu entry of this resource (`AddPauseMenuEntry`,
+    /// `RemovePauseMenuEntry`).
+    PauseEntry(pause::EntryOp),
 }
 
 /// What a script does with a map icon. Ids are unique on this client.
@@ -319,6 +323,8 @@ struct Shared {
     tabs: Mutex<HashMap<String, tabs::Tab>>,
     /// The player's saved picks on this server's tabs.
     saved: Mutex<tabs::SavedTabs>,
+    /// This resource's pause menu entries, by id, in the order added.
+    pause_entries: Mutex<Vec<String>>,
 }
 
 impl Shared {
@@ -362,6 +368,7 @@ impl ClientScript {
             blip_text: Mutex::new(None),
             tabs: Mutex::new(HashMap::new()),
             saved: Mutex::new(tabs::SavedTabs::default()),
+            pause_entries: Mutex::new(Vec::new()),
         });
         {
             let s = shared.clone();
@@ -908,6 +915,7 @@ impl ClientScript {
             })?,
         )?;
         self.install_tabs()?;
+        self.install_pause_entries()?;
         let s = self.shared.clone();
         g.set(
             "RegisterKeyMapping",
@@ -1235,6 +1243,65 @@ impl ClientScript {
             })?,
         )?;
         Ok(())
+    }
+
+    /// The pause menu functions (`pause`): `AddPauseMenuEntry`,
+    /// `RemovePauseMenuEntry`.
+    fn install_pause_entries(&self) -> Result<()> {
+        let lua = &self.lua;
+        let g = lua.globals();
+        let s = self.shared.clone();
+        g.set(
+            "AddPauseMenuEntry",
+            lua.create_function(move |_, (id, label): (String, String)| {
+                tabs::check_id(&id).map_err(mlua::Error::runtime)?;
+                let label = pause::label(&label).map_err(mlua::Error::runtime)?;
+                let mut all = s.pause_entries.lock().unwrap();
+                if !all.contains(&id) {
+                    if all.len() >= pause::ENTRIES_MAX {
+                        return Err(mlua::Error::runtime(format!(
+                            "a resource has at most {} pause menu entries",
+                            pause::ENTRIES_MAX
+                        )));
+                    }
+                    all.push(id.clone());
+                }
+                drop(all);
+                s.push(Output::PauseEntry(pause::EntryOp::Set { id, label }));
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "RemovePauseMenuEntry",
+            lua.create_function(move |_, id: String| {
+                let mut all = s.pause_entries.lock().unwrap();
+                if let Some(i) = all.iter().position(|e| *e == id) {
+                    all.remove(i);
+                    drop(all);
+                    s.push(Output::PauseEntry(pause::EntryOp::Remove { id }));
+                }
+                Ok(())
+            })?,
+        )?;
+        Ok(())
+    }
+
+    /// The player picked this resource's pause menu entry `id`: the
+    /// resource hears `americanm:pauseMenuEntry(id)`. Nothing for an id it
+    /// no longer has.
+    pub fn pause_entry_picked(&mut self, id: &str) -> Vec<Output> {
+        if !self
+            .shared
+            .pause_entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == id)
+        {
+            return Vec::new();
+        }
+        self.local_event(pause::PICKED_EVENT, &[Value::Str(id.to_owned())])
     }
 
     /// Where the player's picks on settings tabs are kept (one store for
@@ -2829,6 +2896,61 @@ mod tests {
             print("changed", tab, row, value)
         end)
     "#;
+
+    #[test]
+    fn a_resource_adds_pause_menu_entries_and_hears_picks() {
+        use pause::EntryOp;
+        let mut s = ClientScript::new("garage").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                r#"AddPauseMenuEntry("garage", " Garage\n")
+                   AddPauseMenuEntry("garage", "My garage")
+                   AddEventHandler("americanm:pauseMenuEntry", function(id) print("picked", id) end)"#,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Output::PauseEntry(EntryOp::Set {
+                    id: "garage".into(),
+                    label: "Garage".into()
+                }),
+                Output::PauseEntry(EntryOp::Set {
+                    id: "garage".into(),
+                    label: "My garage".into()
+                }),
+            ]
+        );
+        assert_eq!(
+            s.pause_entry_picked("garage"),
+            vec![Output::Log("[garage] picked\tgarage".into())]
+        );
+        assert!(s.pause_entry_picked("other").is_empty());
+        // Bad ids and labels, and a fifth entry.
+        for bad in [
+            r#"AddPauseMenuEntry("a b", "X")"#,
+            r#"AddPauseMenuEntry("x", "  ")"#,
+            r#"for i = 1, 4 do AddPauseMenuEntry("e" .. i, "E") end"#,
+        ] {
+            assert!(s.exec("b.lua", bad).is_err(), "{bad}");
+        }
+        // The three that fit before the error.
+        assert_eq!(s.take().len(), 3);
+        let out = s
+            .exec(
+                "c.lua",
+                r#"RemovePauseMenuEntry("garage") RemovePauseMenuEntry("garage")"#,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![Output::PauseEntry(EntryOp::Remove {
+                id: "garage".into()
+            })]
+        );
+        assert!(s.pause_entry_picked("garage").is_empty());
+    }
 
     fn tab_of(out: &[Output]) -> &tabs::Tab {
         out.iter()
