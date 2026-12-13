@@ -105,6 +105,7 @@ pub fn revive(pos: [f32; 3], heading: f32) {
         && let Ok(mut r) = REVIVE.lock()
     {
         *r = Some((pos, heading));
+        crate::action::settle();
     }
 }
 

@@ -291,6 +291,7 @@ fn tick() {
                     if ped != 0 {
                         let pos = Pos([x, y, z, 0.0]);
                         f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                        crate::action::settle();
                     }
                 }
             });
@@ -318,8 +319,21 @@ fn tick() {
                 if ped != 0 {
                     let pos = Pos([x, y, z, 0.0]);
                     f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                    crate::action::settle();
                     SCRIPT_MOVES.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+        }
+        // The local character's jumps, climbs and falls, to send.
+        {
+            let image = IMAGE.load(Ordering::Acquire);
+            if let Some(r) =
+                crate::player::read(&am_memscan::SelfProcess, image, &crate::player::B99F876B)
+            {
+                // SAFETY: this build's global, on the main thread.
+                let ped = unsafe { ((image + LOCAL_PLAYER) as *const usize).read_volatile() };
+                // SAFETY: the local character record (or 0), main thread.
+                unsafe { crate::action::watch(ped, r.pos) };
             }
         }
         crate::remote::tick(settled(), |ped, [x, y, z]| {
@@ -402,6 +416,8 @@ pub fn game_respawns() -> usize {
 }
 
 fn respawn_seen(sign: crate::death::Sign) {
+    // The drop onto the ground after it is no jump.
+    crate::action::settle();
     GAME_RESPAWNS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
