@@ -12,7 +12,7 @@ SetGameDeathScreenEnabled(enabled)
 
 Turns the game's own death screen on or off for this resource: the big word in the middle of the screen when the player dies. It is off by default, because sessions are a sandbox and a server decides how death looks. It shows while any running resource has turned it on, and goes off again when that resource stops.
 
-The game's own effect at death goes with it: while no resource has the death screen on, AmericanM stops that effect when the player dies, and again when the player comes back. With the death screen on, the game keeps its effect until the player is back.
+The red filter the game puts over the picture at death is a separate effect and is not changed by this.
 
 ## Parameters
 

@@ -71,11 +71,6 @@ pub fn want_death_screen(resource: &str, on: bool) {
     DEATH_SHOWN.store(!w.is_empty(), Ordering::Relaxed);
 }
 
-/// Whether a resource wants the game's death screen now.
-pub fn death_screen_wanted() -> bool {
-    DEATH_SHOWN.load(Ordering::Relaxed)
-}
-
 /// The icon class: each pause menu entry has two icons, one shown while
 /// the entry is selected.
 const ICON_VT: (usize, usize) = (0x619_dba0, 107);

@@ -277,8 +277,7 @@ fn tick() {
             unsafe { crate::world::tick(IMAGE.load(Ordering::Acquire)) };
             // SAFETY: as above.
             unsafe { crate::health::tick(IMAGE.load(Ordering::Acquire)) };
-            // SAFETY: as above.
-            unsafe { crate::deathfx::tick(IMAGE.load(Ordering::Acquire)) };
+            crate::postfx::tick(IMAGE.load(Ordering::Acquire));
             // SAFETY: as above.
             unsafe { crate::blips::tick(IMAGE.load(Ordering::Acquire)) };
             let image = IMAGE.load(Ordering::Acquire);
