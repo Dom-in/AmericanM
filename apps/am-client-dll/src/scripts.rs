@@ -40,6 +40,16 @@ pub enum Effect {
         resource: String,
         on: bool,
     },
+    /// `DisplayHud`: a resource turns the HUD off (false) or back on.
+    DisplayHud {
+        resource: String,
+        on: bool,
+    },
+    /// `DisplayRadar`: a resource turns the minimap off (false) or back on.
+    DisplayRadar {
+        resource: String,
+        on: bool,
+    },
     OpenUi {
         resource: String,
         path: String,
@@ -471,6 +481,14 @@ fn map(resource: &str, out: Vec<Output>) -> impl Iterator<Item = Effect> + '_ {
             on,
         },
         Output::DeathScreen(on) => Effect::DeathScreen {
+            resource: resource.to_owned(),
+            on,
+        },
+        Output::DisplayHud(on) => Effect::DisplayHud {
+            resource: resource.to_owned(),
+            on,
+        },
+        Output::DisplayRadar(on) => Effect::DisplayRadar {
             resource: resource.to_owned(),
             on,
         },

@@ -1148,12 +1148,13 @@ pub fn install_resource_api(lua: &Lua, host: Arc<dyn ResourceHost>) -> mlua::Res
     Ok(())
 }
 
-/// A model given by name (hashed) or by hash.
-fn model_of(v: mlua::Value) -> mlua::Result<u32> {
+/// A model given by name (its model key), by model key, or by a hash
+/// `GetHashKey` gave for its name (see [`compat::model_hash`]).
+fn model_of(lua: &Lua, v: mlua::Value) -> mlua::Result<u32> {
     match v {
-        mlua::Value::String(s) => Ok(am_protocol::joaat(&s.to_str()?)),
-        mlua::Value::Integer(i) => Ok(i as u32),
-        mlua::Value::Number(n) if n.fract() == 0.0 => Ok(n as i64 as u32),
+        mlua::Value::String(s) => Ok(am_protocol::model_key(&s.to_str()?)),
+        mlua::Value::Integer(i) => Ok(compat::model_hash(lua, i as u32)),
+        mlua::Value::Number(n) if n.fract() == 0.0 => Ok(compat::model_hash(lua, n as i64 as u32)),
         other => Err(mlua::Error::RuntimeError(format!(
             "bad model {} (a name or a hash)",
             other.type_name()
@@ -1302,10 +1303,10 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
         g.set(
             "CreateVehicle",
             lua.create_function(
-                move |_, (model, x, y, z, heading): (mlua::Value, f32, f32, f32, Option<f32>)| {
+                move |lua, (model, x, y, z, heading): (mlua::Value, f32, f32, f32, Option<f32>)| {
                     h.create(
                         EntityKind::Vehicle,
-                        model_of(model)?,
+                        model_of(lua, model)?,
                         [x, y, z],
                         heading.unwrap_or(0.0),
                     )
@@ -1317,7 +1318,7 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
         g.set(
             "CreatePed",
             lua.create_function(
-                move |_,
+                move |lua,
                       (_ty, model, x, y, z, heading): (
                     mlua::Value,
                     mlua::Value,
@@ -1328,7 +1329,7 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
                 )| {
                     h.create(
                         EntityKind::Ped,
-                        model_of(model)?,
+                        model_of(lua, model)?,
                         [x, y, z],
                         heading.unwrap_or(0.0),
                     )
@@ -1339,8 +1340,8 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
         let h = host.clone();
         g.set(
             "CreateObject",
-            lua.create_function(move |_, (model, x, y, z): (mlua::Value, f32, f32, f32)| {
-                h.create(EntityKind::Object, model_of(model)?, [x, y, z], 0.0)
+            lua.create_function(move |lua, (model, x, y, z): (mlua::Value, f32, f32, f32)| {
+                h.create(EntityKind::Object, model_of(lua, model)?, [x, y, z], 0.0)
                     .ok_or_else(full)
             })?,
         )?;
@@ -1378,7 +1379,7 @@ pub fn install_entity_api(lua: &Lua, host: Arc<dyn EntityHost>) -> mlua::Result<
         let h = host.clone();
         g.set(
             "GetEntityModel",
-            // A signed hash, as FiveM's (and `GetHashKey`) give it.
+            // The signed model key, as `GetModelKey` gives it.
             lua.create_function(move |_, id: i64| {
                 Ok(entity_id(id)
                     .and_then(|i| h.get(i))
@@ -1849,6 +1850,87 @@ mod tests {
             self.0.lock().unwrap().push((id, rot));
             id == 4
         }
+    }
+
+    /// A server's host recording the models scripts create.
+    #[derive(Default)]
+    struct Maker(Mutex<Vec<(EntityKind, u32)>>);
+    impl EntityHost for Maker {
+        fn create(&self, kind: EntityKind, model: u32, _: [f32; 3], _: f32) -> Option<EntityId> {
+            self.0.lock().unwrap().push((kind, model));
+            Some(1)
+        }
+        fn delete(&self, _: EntityId) -> bool {
+            false
+        }
+        fn get(&self, _: EntityId) -> Option<(EntityKind, u32, EntityState, Option<PlayerId>)> {
+            None
+        }
+        fn all(&self, _: Option<EntityKind>) -> Vec<EntityId> {
+            Vec::new()
+        }
+        fn entity_bucket(&self, _: EntityId) -> Option<u32> {
+            None
+        }
+        fn set_entity_bucket(&self, _: EntityId, _: u32) -> bool {
+            false
+        }
+        fn player_bucket(&self, _: PlayerId) -> Option<u32> {
+            None
+        }
+        fn set_player_bucket(&self, _: PlayerId, _: u32) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn models_by_name_use_the_model_key() {
+        let r = LuaResource::new("make").unwrap();
+        let host = Arc::new(Maker::default());
+        r.install_entities(host.clone()).unwrap();
+        let actions = r
+            .exec(
+                "make.lua",
+                r#"CreateVehicle("Sultan", 0, 0, 0)
+                CreateVehicle(GetHashKey("sultan"), 0, 0, 0)
+                CreateVehicle(GetModelKey("sultan"), 0, 0, 0)
+                CreateVehicle(0x41c94862, 0, 0, 0)
+                CreatePed(4, "a_m_y_aa_genpop_casual_mixed_mid_00", 0, 0, 0)
+                CreateObject(GetHashKey("crane_batchlod") * 1.0, 0, 0, 0)
+                CreateVehicle(GetHashKey("RAIN") ~ 1, 0, 0, 0)
+                print(GetModelKey("sultan"), GetHashKey("sultan"))"#,
+            )
+            .unwrap();
+        let sultan = am_protocol::model_key("sultan");
+        assert_eq!(sultan, 0x41c9_4862);
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            [
+                (EntityKind::Vehicle, sultan),
+                (EntityKind::Vehicle, sultan),
+                (EntityKind::Vehicle, sultan),
+                (EntityKind::Vehicle, sultan),
+                (EntityKind::Ped, 0x1689_9f6d),
+                (EntityKind::Object, 0x065b_4d13),
+                // A hash GetHashKey never gave is taken as it is.
+                (EntityKind::Vehicle, am_protocol::joaat("rain") ^ 1),
+            ]
+        );
+        let printed: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Log { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            printed,
+            [format!(
+                "{}\t{}",
+                sultan as i32,
+                am_protocol::joaat("sultan") as i32
+            )]
+        );
     }
 
     #[test]

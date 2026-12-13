@@ -15,7 +15,7 @@ Adds a ped to the server's entity registry. Players within 120 m of it see a cha
 ## Parameters
 
 * **pedType**: Ignored.
-* **model**: A model name or hash.
+* **model**: A model name, its model key ([GET_MODEL_KEY](../ANM/GET_MODEL_KEY.md)) or a `GetHashKey` hash of its name.
 * **x**: East.
 * **y**: North.
 * **z**: Height.

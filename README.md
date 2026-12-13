@@ -1,21 +1,9 @@
 # AmericanM
 
 A multiplayer and modding platform for the Xbox Series build of the game,
-running on Windows through a translation layer: **VODKA**
-([skuza-oss/vodka](https://github.com/skuza-oss/vodka)), a faster fork of larp,
-on NVIDIA RTX cards, and LarpCity's **larp**
-([larpcity/larp](https://github.com/larpcity/larp)) AMD build on Radeon cards
-(its NVIDIA build is still offered). Written in Rust. GPL-3.0-or-later.
-
-About VODKA:
-
-- `americanm layer install --layer vodka` also fetches the D3D12 Agility
-  runtime it needs, with VODKA's own `scripts\get-runtimes.ps1`.
-- The first start builds the shader cache, which can take a long time. When
-  Windows is short of commit memory (a small pagefile), VODKA slows its
-  compiling right down ("low Windows memory headroom" in its log). Make the
-  pagefile bigger, or start with `LARP_LAZY_PIPELINES=1`, which builds only
-  the pipelines in use.
+running on Windows through LarpCity's **larp** translation layer
+([larpcity/larp](https://github.com/larpcity/larp)), its AMD build on Radeon
+cards and its NVIDIA build on GeForce cards. Written in Rust. GPL-3.0-or-later.
 
 AmericanM contains no game files, code or assets and never decrypts or downloads
 them. Sessions run the game as a **sandbox** (map and players); gameplay comes
@@ -48,7 +36,7 @@ and `americanm_client.dll`. Under some cargo versions the DLL is in
 ```powershell
 americanm detect                                  # game, GPU, suggested layer
 americanm config game-dir D:\Games\XboxGame
-americanm config layer auto                       # VODKA on NVIDIA, larp on AMD; or amd / nvidia / vodka
+americanm config layer auto                       # or amd / nvidia
 americanm layer status                            # installed, newest, validated, upstream heads
 americanm layer install --tag v1.3.0              # verified download; keeps the old version
 americanm config custom-larp D:\larp\target\release\larp.exe   # or use your own build
@@ -65,7 +53,7 @@ $env:AMERICANM_RCON_PASSWORD = "..." ; americanm rcon 127.0.0.1 status   # remot
 americanm servers add 127.0.0.1:30120 ; americanm servers list
 americanm connect 127.0.0.1:30120                 # join without the game: chat, /hello
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12   # emulated 2nd player: walks round you, prints your position
-americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --car adder   # the same, driving a networked car at 8 m/s
+americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --car sultan  # the same, driving a networked car at 8 m/s
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --jump-every 3   # walks and jumps every 3 s, sending jump and landing actions
 americanm bot 127.0.0.1:30120 --around -2755,-2916,12 --delay 150 --jitter 50 --loss 5 --reorder 2 --seed 7   # the same over a bad network
 americanm load 127.0.0.1:30120 --bots 64 --around 0,0,10 --metrics 127.0.0.1:30122   # load test on your own server (docs/benchmarks.md)
@@ -100,3 +88,8 @@ The game's story popups (phone messages, "map updated", hints) are off
 The minimap is always on: the game's own setting for it starts at dynamic, which
 hides it most of the time, so AmericanM sets it to on. Turned off in the game's
 settings it stays off (`AMERICANM_MINIMAP_AS_GAME=1` leaves the setting alone).
+
+The health and stamina bars stay on screen; the game would fade them after
+about 10 seconds (`AMERICANM_HUD_KEEP=none` lets it). They go while the
+map or a menu is open. Resources can turn the HUD and the minimap off with
+`DisplayHud` and `DisplayRadar`.
