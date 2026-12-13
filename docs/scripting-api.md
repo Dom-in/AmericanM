@@ -205,7 +205,8 @@ when it stops.
 |---|---|
 | `json.encode(value, { indent = true }?)` | A table with keys 1..n becomes an array, an empty table `[]`, other tables objects (number keys become strings). Functions, NaN and infinities raise an error |
 | `json.decode(text)` | Arrays become lists from 1, `null` nil. Bad JSON raises an error |
-| `GetHashKey(name)` | The name's hash (case-insensitive), signed 32-bit as in FiveM |
+| `GetHashKey(name)` | The name's joaat hash (case-insensitive), signed 32-bit as in FiveM. The game names weather types and more with it, but not models: see "Model names" |
+| `GetModelKey(name)` | The model key the game uses for a model name (case-insensitive), signed 32-bit, as `GetEntityModel` gives it |
 | `IsDuplicityVersion()` | true on the server, false on a client |
 | `Citizen.CreateThread`, `Citizen.Wait`, `Citizen.SetTimeout`, `Citizen.Trace` | The same as `CreateThread`, `Wait`, `SetTimeout` and `print` |
 | `promise.new()`, `p:resolve(v)`, `p:reject(e)`, `p:next(onOk, onErr)` | A value that arrives later. `next` returns a new promise for what its callback returns (or the error it raises); resolving with a promise follows it. `promise.resolve(v)`, `promise.reject(e)` and `promise.all(list)` make settled or combined ones |
@@ -419,7 +420,7 @@ the players that can see it.
 
 | Function | Notes |
 |---|---|
-| `CreateVehicle(model, x, y, z, heading?)` | `model` is a name (hashed) or a hash. Returns the entity id |
+| `CreateVehicle(model, x, y, z, heading?)` | `model` is a name, a model key or a `GetHashKey` hash (see "Model names" below). Returns the entity id |
 | `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`, held at the position the server has for it (`SetEntityCoords` moves it). It does not walk or react yet |
 | `CreateObject(model, x, y, z)` | Players within 150 m see it there, made by the game from `model` (their game is asked to load the model first if it hasn't), and put back when it is knocked away |
 | `DeleteEntity(id)` | true if it existed. Players' games delete their copy of an object |
@@ -429,7 +430,7 @@ the players that can see it.
 | `GetEntityRotation(id)` | A `vector3` (pitch, roll, yaw); (0, 0, 0) without such an entity |
 | `DoesEntityExist(id)` | |
 | `GetEntityCoords(id)` | A `vector3`; (0, 0, 0) without such an entity, as in FiveM |
-| `GetEntityHeading(id)`, `GetEntityModel(id)` | The model is a signed 32-bit hash, as FiveM's: `GetEntityModel(car) == GetHashKey("adder")` |
+| `GetEntityHeading(id)`, `GetEntityModel(id)` | The model is its signed 32-bit model key: `GetEntityModel(car) == GetModelKey("sultan")` |
 | `GetEntityType(id)` | 0 none, 1 ped, 2 vehicle, 3 object |
 | `NetworkGetEntityOwner(id)` | The owning player's id, or nil |
 | `GetAllVehicles()`, `GetAllPeds()`, `GetAllObjects()` | Lists of ids |
@@ -449,8 +450,27 @@ times a second; server scripts see it with `entityCreated`,
 `GetAllVehicles` and the functions above, and client scripts through
 their entity copy. Other players' games show the car, model and all, and
 move it along; a model their game doesn't have is shown as a common car.
-`americanm bot <server> --around x,y,z --car adder` emulates a second
+`americanm bot <server> --around x,y,z --car sultan` emulates a second
 player driving a car.
+
+**Model names.** This game does not key its models by joaat, the hash
+`GetHashKey` gives. On build b99f876b a model's key is the low 64 bits of
+MurmurHash3_x64_128 (seed 0) of its lower-case name; we use the low 32
+bits. So:
+
+- `CreateVehicle("sultan", ...)` (and `CreatePed`, `CreateObject`) hash
+  the name with the model key. `GetModelKey("sultan")` gives the same
+  number, and so does `GetEntityModel` for that car.
+- `CreateVehicle(GetHashKey("sultan"), ...)` works too, as FiveM scripts
+  write it: each script remembers the names it gave `GetHashKey`, and the
+  model functions turn such a hash into that name's model key. A hash
+  made elsewhere (another resource, a client, a literal) is taken as a
+  model key.
+- `GetHashKey` itself stays joaat, because weather types and other game
+  names need it (`GetNextWeatherTypeHashName() == GetHashKey("RAIN")`).
+  So `GetEntityModel(car) == GetHashKey("sultan")` is false; compare
+  with `GetModelKey("sultan")`.
+- FiveM model names (`adder`) mostly don't exist in this game.
 
 ## Client functions
 
@@ -493,7 +513,8 @@ after the call.
 | `SetGamePhoneEnabled(enabled)` | The game's own phone on or off for this resource. Off by default (sandbox); back off when the resource stops. See [controls](controls.md#the-phone) |
 | `SetAutoRespawnEnabled(enabled)` | Sessions keep no game saves, so the game never brings a dead player back by itself: AmericanM does, at the spawn point five seconds after death. `false` turns that off for this resource (it handles death itself, with `NetworkResurrectLocalPlayer`); back on when the resource stops |
 | `NetworkResurrectLocalPlayer(x, y, z, heading)` | Brings this player back at a place, dead or alive: the character is restored and stands there, facing `heading` (degrees). FiveM's further arguments are accepted and ignored |
-| `AddBlipForCoord(x, y, z)`, `AddBlipForEntity(entity)`, `SetBlipCoords(blip, x, y, z)`, `GetBlipCoords(blip)`, `GetBlipFromEntity(entity)`, `GetBlipInfoIdEntityIndex(blip)`, `SetBlipSprite(blip, style)`, `SetBlipColour(blip, colour)`, `SetBlipScale(blip, scale)`, `RemoveBlip(blip)`, `DoesBlipExist(blip)`, `BeginTextCommandSetBlipName`/`AddTextComponentString`/`EndTextCommandSetBlipName(blip)`, `SetBlipAsShortRange(blip, toggle)`, `SetBlipAlpha(blip, alpha)` | Map icons on the pause map and the minimap, drawn by the game. A blip starts as a dot; a style (hash or name) changes the icon, see [SET_BLIP_SPRITE](../natives/HUD/SET_BLIP_SPRITE.md). Colours are numbered as FiveM's common ones ([SET_BLIP_COLOUR](../natives/HUD/SET_BLIP_COLOUR.md)). A blip made for an entity follows it and goes when the entity leaves this client ([ADD_BLIP_FOR_ENTITY](../natives/HUD/ADD_BLIP_FOR_ENTITY.md)). A resource's blips go when it stops. Names ([END_TEXT_COMMAND_SET_BLIP_NAME](../natives/HUD/END_TEXT_COMMAND_SET_BLIP_NAME.md)), short range and alpha are kept but not shown in the game yet. `SetBlipDisplay`, `SetBlipCategory`, `SetBlipHighDetail`, `SetBlipPriority`, `SetBlipFlashes`, `SetBlipRotation`, `SetBlipRoute`, `SetBlipRouteColour` and `ShowHeadingIndicatorOnBlip` are taken and do nothing yet, so ported resources run |
+| `AddBlipForCoord(x, y, z)`, `AddBlipForEntity(entity)`, `SetBlipCoords(blip, x, y, z)`, `GetBlipCoords(blip)`, `GetBlipFromEntity(entity)`, `GetBlipInfoIdEntityIndex(blip)`, `SetBlipSprite(blip, style)`, `SetBlipColour(blip, colour)`, `SetBlipScale(blip, scale)`, `RemoveBlip(blip)`, `DoesBlipExist(blip)`, `BeginTextCommandSetBlipName`/`AddTextComponentString`/`EndTextCommandSetBlipName(blip)`, `SetBlipAsShortRange(blip, toggle)`, `SetBlipAlpha(blip, alpha)` | Map icons on the pause map and the minimap, drawn by the game. A blip starts as a dot; a style (hash or name) changes the icon, see [SET_BLIP_SPRITE](../natives/HUD/SET_BLIP_SPRITE.md). Colours are numbered as FiveM's common ones ([SET_BLIP_COLOUR](../natives/HUD/SET_BLIP_COLOUR.md)). A blip made for an entity follows it and goes when the entity leaves this client ([ADD_BLIP_FOR_ENTITY](../natives/HUD/ADD_BLIP_FOR_ENTITY.md)). A resource's blips go when it stops. Names ([END_TEXT_COMMAND_SET_BLIP_NAME](../natives/HUD/END_TEXT_COMMAND_SET_BLIP_NAME.md)) are given to the game's blip, as its own natives give them; short range and alpha are kept but not shown in the game yet. `SetBlipDisplay`, `SetBlipCategory`, `SetBlipHighDetail`, `SetBlipPriority`, `SetBlipFlashes`, `SetBlipRotation`, `SetBlipRoute`, `SetBlipRouteColour` and `ShowHeadingIndicatorOnBlip` are taken and do nothing yet, so ported resources run |
+| `DisplayHud(toggle)`, `DisplayRadar(toggle)` | The game's HUD (the health and stamina bars and its other parts, not the minimap) and the minimap off (`false`) or back on for this resource. Off while any resource has it off; back on when the resource stops. By default the health and stamina bars stay on screen instead of fading after 10 s, except over the map and menus. See [DISPLAY_HUD](../natives/HUD/DISPLAY_HUD.md), [DISPLAY_RADAR](../natives/HUD/DISPLAY_RADAR.md) |
 | `SetGameDeathScreenEnabled(enabled)` | The game's own death screen (its big word in the middle) on for this resource. Off by default (sandbox); back off when the resource stops. The red filter at death is not part of it |
 | `IsControlPressed(name)` | Whether a control's keys were held at the last pad reading |
 | `GetGameplayCamCoord()`, `GetGameplayCamRot()`, `GetGameplayCamFov()` (and their `GetFinalRenderedCam…` names) | The camera the game drew its last frame with: a `vector3` position, a `vector3` rotation in degrees (pitch, roll, yaw), and the vertical field of view in degrees |

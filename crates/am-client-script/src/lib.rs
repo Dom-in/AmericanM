@@ -240,6 +240,11 @@ pub enum Output {
     /// `SetAutoRespawnEnabled`: whether a dead player comes back at the
     /// spawn point by itself; off for this resource (false) or back on.
     AutoRespawn(bool),
+    /// `DisplayHud`: the game's HUD off for this resource (false) or back
+    /// on. The minimap is not part of it.
+    DisplayHud(bool),
+    /// `DisplayRadar`: the minimap off for this resource (false) or back on.
+    DisplayRadar(bool),
     /// A settings tab of this resource (`AddSettingsTab` and the rest).
     Tab(tabs::TabOp),
 }
@@ -883,6 +888,22 @@ impl ClientScript {
             "SetGameDeathScreenEnabled",
             lua.create_function(move |_, enabled: bool| {
                 s.push(Output::DeathScreen(enabled));
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "DisplayHud",
+            lua.create_function(move |_, on: bool| {
+                s.push(Output::DisplayHud(on));
+                Ok(())
+            })?,
+        )?;
+        let s = self.shared.clone();
+        g.set(
+            "DisplayRadar",
+            lua.create_function(move |_, on: bool| {
+                s.push(Output::DisplayRadar(on));
                 Ok(())
             })?,
         )?;
@@ -3130,6 +3151,25 @@ mod tests {
         let mut s = ClientScript::new("wasted").unwrap();
         let out = s.exec("a.lua", "SetGameDeathScreenEnabled(true)").unwrap();
         assert_eq!(out, [Output::DeathScreen(true)]);
+    }
+
+    #[test]
+    fn the_hud_and_radar_are_switched() {
+        let mut s = ClientScript::new("hud").unwrap();
+        let out = s
+            .exec(
+                "a.lua",
+                "DisplayHud(false) DisplayRadar(false) DisplayHud(true)",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            [
+                Output::DisplayHud(false),
+                Output::DisplayRadar(false),
+                Output::DisplayHud(true)
+            ]
+        );
     }
 
     #[test]
