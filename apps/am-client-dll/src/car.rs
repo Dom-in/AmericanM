@@ -180,6 +180,123 @@ pub const GAIN: f32 = 4.0;
 /// A remote car farther than this (m) from where it should be is moved
 /// there at once.
 pub const SNAP: f32 = 6.0;
+/// A remote car turned more than this (radians) from how it should be is
+/// turned there at once.
+pub const SNAP_TURN: f32 = 0.8;
+
+/// The world rotation (axis times angle, radians) that turns `from` into
+/// `to`: positive z turns counter-clockwise, as the heading does.
+pub fn rotvec(from: &Rows, to: &Rows) -> [f32; 3] {
+    // The rows are the car's axes in the world, so the turn is
+    // to * from^T as matrices with those axes as columns.
+    let q = |i: usize, j: usize| (0..3).map(|k| to[k][i] * from[k][j]).sum::<f32>();
+    let v = [q(2, 1) - q(1, 2), q(0, 2) - q(2, 0), q(1, 0) - q(0, 1)];
+    let s = 0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let c = 0.5 * (q(0, 0) + q(1, 1) + q(2, 2) - 1.0);
+    if s > 1e-4 {
+        let angle = s.atan2(c);
+        return v.map(|x| x / (2.0 * s) * angle);
+    }
+    if c > 0.0 {
+        return v.map(|x| x * 0.5);
+    }
+    // Half a turn: the axis from the largest diagonal entry.
+    let i = (0..3)
+        .max_by(|a, b| q(*a, *a).total_cmp(&q(*b, *b)))
+        .unwrap_or(0);
+    let ai = ((q(i, i) + 1.0) * 0.5).max(0.0).sqrt().max(1e-6);
+    let axis: [f32; 3] = std::array::from_fn(|j| if j == i { ai } else { q(i, j) / (2.0 * ai) });
+    axis.map(|x| x * std::f32::consts::PI)
+}
+
+/// How far (radians) two rotations are apart.
+pub fn angle(a: &Rows, b: &Rows) -> f32 {
+    dist(rotvec(a, b), [0.0; 3])
+}
+
+/// The fastest a remote car is told to turn (rad/s).
+pub const MAX_TURN: f32 = 6.0;
+
+/// How fast (rad/s, world) a remote car turned between two network states
+/// `dt` seconds apart; none when they came too close together or too far
+/// apart to tell.
+pub fn turn_rate(prev: &Rows, now: &Rows, dt: f32) -> [f32; 3] {
+    if !(0.02..=1.0).contains(&dt) {
+        return [0.0; 3];
+    }
+    let w = rotvec(prev, now).map(|x| x / dt);
+    let n = dist(w, [0.0; 3]);
+    if n > MAX_TURN {
+        w.map(|x| x * MAX_TURN / n)
+    } else {
+        w
+    }
+}
+
+/// Per second of the rotation gap, as [`GAIN`] for the position.
+pub const TURN_GAIN: f32 = 4.0;
+
+/// The angular velocity to give a remote car: its owner's turn, plus a
+/// pull towards how it should be turned.
+pub fn spin(here: &Rows, want: &Rows, turn: [f32; 3]) -> [f32; 3] {
+    let gap = rotvec(here, want);
+    std::array::from_fn(|i| turn[i] + gap[i] * TURN_GAIN)
+}
+
+/// How a remote car is moved this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drive {
+    /// Put where it should be first: it was too far off.
+    pub snap: bool,
+    pub vel: [f32; 3],
+    pub spin: [f32; 3],
+}
+
+/// The move that keeps a car at `here` on its network state. A car put in
+/// place has no gap left to close, so it gets its owner's motion alone (the
+/// pull over the old gap would throw it).
+pub fn drive(
+    here: ([f32; 3], &Rows),
+    want: ([f32; 3], &Rows),
+    vel: [f32; 3],
+    turn: [f32; 3],
+) -> Drive {
+    if dist(here.0, want.0) > SNAP || angle(here.1, want.1) > SNAP_TURN {
+        return Drive {
+            snap: true,
+            vel,
+            spin: turn,
+        };
+    }
+    Drive {
+        snap: false,
+        vel: follow(want.0, here.0, vel),
+        spin: spin(here.1, want.1, turn),
+    }
+}
+
+/// Front axle to back axle (m) of a common road car: the wheel angle is
+/// worked out from it, since remote cars send none.
+pub const WHEELBASE: f32 = 2.7;
+/// Full lock of road cars (radians).
+pub const MAX_STEER: f32 = 0.6;
+
+/// The front-wheel angle (radians, positive turns left) that makes a car
+/// moving at `vel` along `rows` turn at `turn`, as a bicycle model; none
+/// below walking speed, where the wheels are left as they are.
+pub fn steer(vel: [f32; 3], rows: &Rows, turn: [f32; 3]) -> Option<f32> {
+    let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
+    let ahead = dot(vel, rows[1]);
+    if ahead.abs() < 1.0 {
+        return None;
+    }
+    let yaw = dot(turn, rows[2]);
+    Some(
+        (WHEELBASE * yaw / ahead)
+            .atan()
+            .clamp(-MAX_STEER, MAX_STEER),
+    )
+}
 
 pub fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
@@ -390,6 +507,74 @@ mod tests {
         assert_eq!(reckon(&s, -1.0), [0.0; 3]);
         let v = follow([1.0, 0.0, 0.0], [0.0; 3], [10.0, 0.0, 0.0]);
         assert_eq!(v, [10.0 + GAIN, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn rotation_gaps_have_the_heading_sign_and_size() {
+        let a = rows([0.0, 0.0, 30.0]);
+        let w = rotvec(&a, &rows([0.0, 0.0, 40.0]));
+        assert!(close(w, [0.0, 0.0, 10f32.to_radians()]), "{w:?}");
+        let w = rotvec(&a, &rows([0.0, 0.0, 20.0]));
+        assert!(close(w, [0.0, 0.0, -10f32.to_radians()]), "{w:?}");
+        assert!(close(rotvec(&a, &a), [0.0; 3]));
+        // Nose up at heading 0: about the car's right axis (+x).
+        let w = rotvec(&rows([0.0; 3]), &rows([15.0, 0.0, 0.0]));
+        assert!(close(w, [15f32.to_radians(), 0.0, 0.0]), "{w:?}");
+        // Half a turn and past it.
+        assert!(
+            (angle(&rows([0.0; 3]), &rows([0.0, 0.0, 180.0])) - std::f32::consts::PI).abs() < 1e-3
+        );
+        assert!((angle(&a, &rows([0.0, 0.0, -150.0])) - std::f32::consts::PI).abs() < 1e-3);
+        assert!((angle(&a, &rows([0.0, 0.0, 100.0])) - 70f32.to_radians()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn turn_rate_and_spin_pull_towards_the_state() {
+        let a = rows([0.0, 0.0, 0.0]);
+        let b = rows([0.0, 0.0, 5.0]);
+        let w = turn_rate(&a, &b, 0.05);
+        assert!(close(w, [0.0, 0.0, 5f32.to_radians() / 0.05]), "{w:?}");
+        // Too close together or apart to tell.
+        assert_eq!(turn_rate(&a, &b, 0.001), [0.0; 3]);
+        assert_eq!(turn_rate(&a, &b, 3.0), [0.0; 3]);
+        // Capped.
+        let w = turn_rate(&a, &rows([0.0, 0.0, 90.0]), 0.05);
+        assert!((dist(w, [0.0; 3]) - MAX_TURN).abs() < 1e-3);
+        // Behind the state: turned on towards it, on top of the owner's turn.
+        let s = spin(&a, &b, [0.0, 0.0, 1.0]);
+        assert!(close(s, [0.0, 0.0, 1.0 + 5f32.to_radians() * TURN_GAIN]));
+    }
+
+    #[test]
+    fn a_car_put_in_place_is_not_thrown() {
+        let (a, b) = (rows([0.0; 3]), rows([0.0, 0.0, 90.0]));
+        let (vel, turn) = ([8.0, 0.0, 0.0], [0.0, 0.0, 0.5]);
+        // Far off, or turned far off: placed, with its owner's motion only.
+        for (pos, r) in [([100.0, 0.0, 0.0], &a), ([0.0; 3], &b)] {
+            let d = drive(([0.0; 3], &a), (pos, r), vel, turn);
+            assert!(d.snap);
+            assert_eq!((d.vel, d.spin), (vel, turn));
+        }
+        // Near: the gap is closed by its motion.
+        let d = drive(([0.0; 3], &a), ([1.0, 0.0, 0.0], &a), vel, turn);
+        assert!(!d.snap);
+        assert_eq!(d.vel, [8.0 + GAIN, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn wheels_turn_with_the_bend_and_the_way_it_goes() {
+        let r = rows([0.0, 0.0, 0.0]);
+        // Forward along +y, turning left: wheels left.
+        let left = steer([0.0, 10.0, 0.0], &r, [0.0, 0.0, 0.5]).unwrap();
+        assert!((left - (WHEELBASE * 0.5 / 10.0).atan()).abs() < 1e-4);
+        // The same turn backing up: wheels the other way.
+        assert!(steer([0.0, -10.0, 0.0], &r, [0.0, 0.0, 0.5]).unwrap() < 0.0);
+        // Straight on: straight wheels; a tight turn: full lock.
+        assert_eq!(steer([0.0, 10.0, 0.0], &r, [0.0; 3]), Some(0.0));
+        assert_eq!(steer([0.0, 2.0, 0.0], &r, [0.0, 0.0, 3.0]), Some(MAX_STEER));
+        // Standing or sliding sideways: left alone.
+        assert_eq!(steer([0.2, 0.3, 0.0], &r, [0.0, 0.0, 1.0]), None);
+        assert_eq!(steer([8.0, 0.0, 0.0], &r, [0.0, 0.0, 1.0]), None);
     }
 
     struct Fake(std::collections::HashMap<usize, u8>);
