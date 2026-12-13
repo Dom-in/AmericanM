@@ -1009,20 +1009,29 @@ fn hook_wheel() {
 /// enough for the title to see a press and a release between two taps.
 const TAP_HOLD: u64 = 70;
 const TAP_GAP: u64 = 90;
+/// The longest hold a test may ask for (ms).
+const TAP_HOLD_MAX: u64 = 5000;
 
 /// Buttons tapped for us (mouse clicks in the pause menu, tests), one at a
-/// time: pressed for [`TAP_HOLD`], then released for [`TAP_GAP`].
+/// time: pressed for [`TAP_HOLD`] (or as long as asked), then released for
+/// [`TAP_GAP`].
 #[derive(Debug, Default)]
 pub struct TapQueue {
-    queue: std::collections::VecDeque<u32>,
-    /// The tap in progress and when it started.
-    current: Option<(u32, u64)>,
+    /// Buttons and how long to hold them (ms).
+    queue: std::collections::VecDeque<(u32, u64)>,
+    /// The tap in progress: buttons, hold, and when it started.
+    current: Option<(u32, u64, u64)>,
 }
 
 impl TapQueue {
     pub fn push(&mut self, buttons: u32) {
+        self.push_held(buttons, TAP_HOLD);
+    }
+
+    /// Queues `buttons`, held for `hold_ms` (at most [`TAP_HOLD_MAX`]).
+    pub fn push_held(&mut self, buttons: u32, hold_ms: u64) {
         if self.queue.len() < 64 {
-            self.queue.push_back(buttons);
+            self.queue.push_back((buttons, hold_ms.min(TAP_HOLD_MAX)));
         }
     }
 
@@ -1032,19 +1041,19 @@ impl TapQueue {
 
     /// The buttons to add to the reading taken at `now_ms`.
     pub fn step(&mut self, now_ms: u64) -> u32 {
-        if let Some((b, t)) = self.current {
+        if let Some((b, hold, t)) = self.current {
             let age = now_ms.saturating_sub(t);
-            if age < TAP_HOLD {
+            if age < hold {
                 return b;
             }
-            if age < TAP_HOLD + TAP_GAP {
+            if age < hold + TAP_GAP {
                 return 0;
             }
             self.current = None;
         }
         match self.queue.pop_front() {
-            Some(b) => {
-                self.current = Some((b, now_ms));
+            Some((b, hold)) => {
+                self.current = Some((b, hold, now_ms));
                 b
             }
             None => 0,
@@ -1088,10 +1097,21 @@ pub fn button(name: &str) -> Option<u32> {
     })
 }
 
+/// A `pad-taps.txt` token: a button name, held for the default time, or
+/// `NAME*MS` to hold it for MS milliseconds (`A*400`: a slow game, about
+/// 8 frames a second while loading or under the layer, misses a 70 ms tap).
+fn tap_token(token: &str) -> Option<(u32, u64)> {
+    match token.split_once('*') {
+        Some((name, ms)) => Some((button(name)?, ms.trim().parse().ok()?)),
+        None => Some((button(token)?, TAP_HOLD)),
+    }
+}
+
 /// Test aid (`AMERICANM_PAD_TAPS=1`): taps the buttons named in
-/// `pad-taps.txt` in `AMERICANM_HOME` (whitespace-separated), then deletes
-/// the file. A `{..}` line goes to the pause menu's mouse as if its page had
-/// sent it. Lets a test drive the game's menus while it runs.
+/// `pad-taps.txt` in `AMERICANM_HOME` (whitespace-separated; `A*400`
+/// holds A for 400 ms), then deletes the file. A `{..}` line goes to the
+/// pause menu's mouse as if its page had sent it. Lets a test drive the
+/// game's menus while it runs.
 pub fn tap_file_loop(home: std::path::PathBuf) {
     let file = home.join("pad-taps.txt");
     loop {
@@ -1105,8 +1125,10 @@ pub fn tap_file_loop(home: std::path::PathBuf) {
                 crate::pausemouse::from_page(l);
                 continue;
             }
-            for b in l.split_whitespace().filter_map(button) {
-                tap(b);
+            for (b, hold) in l.split_whitespace().filter_map(tap_token) {
+                if let Ok(mut q) = TAPS.lock() {
+                    q.push_held(b, hold);
+                }
             }
         }
     }
@@ -1511,5 +1533,31 @@ mod tests {
     fn action_names_are_unique() {
         let mut seen = HashSet::new();
         assert!(ACTIONS.iter().all(|a| seen.insert(a.name)));
+    }
+
+    #[test]
+    fn taps_hold_as_long_as_asked() {
+        assert_eq!(tap_token("a"), Some((A, TAP_HOLD)));
+        assert_eq!(tap_token("X*400"), Some((X, 400)));
+        assert_eq!(tap_token("X*"), None);
+        assert_eq!(tap_token("Q*400"), None);
+        let mut q = TapQueue::default();
+        q.push_held(A, 400);
+        q.push(X);
+        assert_eq!(q.step(1000), A);
+        // Still held at 8 frames a second.
+        assert_eq!(q.step(1127), A);
+        assert_eq!(q.step(1381), A);
+        // Released, then the next one for the default time.
+        assert_eq!(q.step(1400), 0);
+        assert_eq!(q.step(1490), X);
+        assert_eq!(q.step(1559), X);
+        assert_eq!(q.step(1560), 0);
+        assert_eq!(q.step(1650), 0);
+        assert!(q.is_idle());
+        // Long holds are capped.
+        q.push_held(B, 60_000);
+        assert_eq!(q.step(0), B);
+        assert_eq!(q.step(TAP_HOLD_MAX), 0);
     }
 }

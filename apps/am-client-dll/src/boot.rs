@@ -287,6 +287,7 @@ fn tick() {
                     if ped != 0 {
                         let pos = Pos([x, y, z, 0.0]);
                         f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                        crate::action::settle();
                     }
                 }
             });
@@ -314,6 +315,7 @@ fn tick() {
                 if ped != 0 {
                     let pos = Pos([x, y, z, 0.0]);
                     f::<extern "C" fn(usize, *const Pos)>(TELEPORT)(ped, &pos);
+                    crate::action::settle();
                     SCRIPT_MOVES.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -410,6 +412,8 @@ pub fn game_respawns() -> usize {
 }
 
 fn respawn_seen(sign: crate::death::Sign) {
+    // The drop onto the ground after it is no jump.
+    crate::action::settle();
     GAME_RESPAWNS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
