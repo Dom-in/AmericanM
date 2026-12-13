@@ -26,6 +26,8 @@ use am_protocol::{ClientMsg, ServerMsg};
 use scripts::Effect;
 
 #[cfg(windows)]
+mod action;
+#[cfg(windows)]
 mod anim;
 #[cfg(windows)]
 mod blips;
@@ -725,6 +727,9 @@ pub fn run() {
                                     for n in vehicles::take_notes() {
                                         notes_log.line(&format!("vehicles: {n}"));
                                     }
+                                    for n in action::take_notes() {
+                                        notes_log.line(&format!("action: {n}"));
+                                    }
                                     for n in objects::take_notes() {
                                         notes_log.line(&format!("objects: {n}"));
                                     }
@@ -1260,6 +1265,12 @@ fn session(
                             },
                         )
                     }));
+                    remote::moves(
+                        players
+                            .iter()
+                            .filter(|(id, _)| *id != me)
+                            .map(|(id, st)| (*id, st)),
+                    );
                 }
                 if last_log.elapsed() >= Duration::from_secs(2) {
                     last_log = Instant::now();
@@ -2117,7 +2128,19 @@ fn sync(
         // Health, death and killer for the server: when they change, at
         // most four times a second while health runs down (a death at once).
         if reading.is_some() {
-            sender.set_pose(if dead { am_protocol::pose::DEAD } else { 0 });
+            // Jumps, climbs and falls on foot (a car's bumps are none).
+            let (started, moving) = action::take();
+            let on_foot = seat.is_none() && !dead;
+            for a in started.into_iter().filter(|_| on_foot) {
+                sender.act(a);
+            }
+            sender.set_pose(if dead {
+                am_protocol::pose::DEAD
+            } else if on_foot {
+                moving
+            } else {
+                0
+            });
             let vitals = am_protocol::Vitals {
                 health: health.map_or(0, |h| {
                     h.round().clamp(0.0, f32::from(am_protocol::Vitals::MAX)) as u16

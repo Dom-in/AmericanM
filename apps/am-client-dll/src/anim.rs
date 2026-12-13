@@ -87,7 +87,7 @@ pub unsafe fn walk(ped: usize, speed: f32) -> bool {
     // SAFETY: the caller's promise; this build's lookups.
     unsafe {
         let handle = ((ped + 0x9c) as *const u32).read_volatile();
-        let obj = crate::boot::call::<extern "C" fn(u32) -> usize>(OBJECT_OF)(handle);
+        let obj = object(ped);
         if obj == 0 {
             return false;
         }
@@ -115,6 +115,18 @@ pub unsafe fn walk(ped: usize, speed: f32) -> bool {
             }
         }
         found == LOCOMOTION_KEYS.len()
+    }
+}
+
+/// The object of the character with record `ped` (0: none yet).
+///
+/// # Safety
+/// `ped` is a live character record, on the game's main thread.
+pub unsafe fn object(ped: usize) -> usize {
+    // SAFETY: the caller's promise; this build's lookup.
+    unsafe {
+        let handle = ((ped + 0x9c) as *const u32).read_volatile();
+        crate::boot::call::<extern "C" fn(u32) -> usize>(OBJECT_OF)(handle)
     }
 }
 

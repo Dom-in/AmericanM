@@ -120,7 +120,29 @@ struct State {
     lead: Option<Sample>,
     /// Players whose game says they are dead.
     dead: std::collections::HashSet<u32>,
+    /// Each player's movement: the last action number seen, the pose now,
+    /// and an action still to start on their character.
+    moves: HashMap<u32, Moves>,
     notes: Vec<String>,
+}
+
+/// A player's jumps, climbs and falls as their states bring them.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Moves {
+    seq: Option<u8>,
+    pose: u8,
+    pending: Option<u8>,
+}
+
+impl Moves {
+    /// A state came: a new action in it is to be shown, once.
+    fn hear(&mut self, s: &am_protocol::PlayerState) {
+        if let Some(a) = s.new_action(self.seq) {
+            self.pending = Some(a);
+        }
+        self.seq = Some(s.action_seq);
+        self.pose = s.pose;
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -148,9 +170,19 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         circle: None,
         lead: None,
         dead: std::collections::HashSet::new(),
+        moves: HashMap::new(),
         notes: Vec::new(),
     });
     f(s)
+}
+
+/// The poses and actions in states that just came (after [`states`]).
+pub fn moves<'a>(players: impl IntoIterator<Item = (u32, &'a am_protocol::PlayerState)>) {
+    with(|s| {
+        for (id, st) in players {
+            s.moves.entry(id).or_default().hear(st);
+        }
+    });
 }
 
 /// States that just came: each player with the moment it was true on their
@@ -214,6 +246,8 @@ impl State {
         self.wanted.remove(&id);
         self.heard.remove(&id);
         self.tracks.remove(&id);
+        // Back in scope, only a fresh action plays.
+        self.moves.remove(&id);
     }
 
     /// Forgets players not heard of for [`GONE`]. Stand-ins stay until the
@@ -562,6 +596,18 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         );
                         let gap =
                             real.map_or(f32::MAX, |r| (r.pos[0] - to[0]).hypot(r.pos[1] - to[1]));
+                        // A jump, climb or fall the player started. Not
+                        // found yet how the game starts a jump or climb
+                        // on a character (#16): until then the action is
+                        // logged and the character keeps the state's height
+                        // (a rise and fall without the jump's pose).
+                        if let Some(a) = s.moves.get_mut(&id).and_then(|m| m.pending.take()) {
+                            s.notes.push(format!(
+                                "player {id} {} (pose {:#04x}): not shown on the character yet",
+                                crate::action::name(a),
+                                s.moves.get(&id).map_or(0, |m| m.pose)
+                            ));
+                        }
                         if gap > LOST {
                             teleport(ped, to);
                             // SAFETY: a character we made, on the main thread.
@@ -1059,6 +1105,47 @@ mod tests {
         );
         assert!((turn(3.1, -3.1) - 0.083).abs() < 0.01);
         assert!((turn(0.5, 0.2) + 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn each_action_is_shown_once() {
+        use am_protocol::{PlayerState, action, pose};
+        let jump = PlayerState {
+            time_ms: 5_100,
+            pose: pose::IN_AIR,
+            action: action::JUMP,
+            action_seq: 3,
+            action_ms: 5_000,
+            ..Default::default()
+        };
+        let mut m = Moves::default();
+        m.hear(&jump);
+        assert_eq!(m.pending.take(), Some(action::JUMP));
+        assert_eq!(m.pose, pose::IN_AIR);
+        // The same action repeated in the next states.
+        m.hear(&PlayerState {
+            time_ms: 5_150,
+            ..jump
+        });
+        assert_eq!(m.pending, None);
+        // The landing.
+        m.hear(&PlayerState {
+            time_ms: 5_900,
+            pose: 0,
+            action: action::LAND,
+            action_seq: 4,
+            action_ms: 5_880,
+            ..jump
+        });
+        assert_eq!(m.pending, Some(action::LAND));
+        assert_eq!(m.pose, 0);
+        // Come into scope long after its last action: nothing to show.
+        let mut late = Moves::default();
+        late.hear(&PlayerState {
+            time_ms: 60_000,
+            ..jump
+        });
+        assert_eq!(late.pending, None);
     }
 
     #[test]

@@ -559,6 +559,10 @@ pub mod action {
     pub const JUMP: u8 = 1;
     pub const CLIMB: u8 = 2;
     pub const LAND: u8 = 3;
+    /// Leaving the ground without a jump (off a ledge or a roof).
+    pub const FALL: u8 = 4;
+    /// Over a low obstacle (a fence); `CLIMB` is onto a higher one.
+    pub const VAULT: u8 = 5;
     /// How old an action may be, against the state's `time_ms`, to still be
     /// played: a player who just came into scope does not replay an old
     /// one.
