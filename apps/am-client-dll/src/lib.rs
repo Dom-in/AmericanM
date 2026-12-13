@@ -2036,6 +2036,8 @@ fn sync(
     let mut dead_flag = death::Debounce::default();
     // What killed the player, while dead.
     let mut killer: Option<am_client_script::Killer> = None;
+    // The cause of death (a weapon hash), while dead, when known.
+    let mut cause: Option<u32> = None;
     let mut sent = 0u64;
     let mut health_seen: Option<f32> = None;
     let mut dead_since: Option<Instant> = None;
@@ -2073,6 +2075,7 @@ fn sync(
         if let Some(now_dead) = dead_flag.update(flag, now) {
             dead = now_dead;
             killer = None;
+            cause = None;
             match reading.filter(|_| dead) {
                 Some(r) => {
                     let source = death::damage_source(mem, image);
@@ -2083,9 +2086,16 @@ fn sync(
                         &vehicles::shown_handles(),
                     );
                     killer = Some(k);
+                    cause = death::cause_at().and_then(|at| death::cause(mem, image, at));
                     log.line(&format!(
-                        "the player died at ({:.1}, {:.1}, {:.1}); killed by {k:?} (handle {source:x?})",
+                        "the player died at ({:.1}, {:.1}, {:.1}); killed by {k:?} (handle {source:x?}), cause {cause:x?}",
                         r.pos[0], r.pos[1], r.pos[2]
+                    ));
+                    // What the game keeps around the source of death, to
+                    // find the cause (weapon) in a game test.
+                    log.line(&format!(
+                        "death record: {}",
+                        death::damage_dump(mem, image).unwrap_or_else(|| "unreadable".into())
                     ));
                 }
                 None => {
@@ -2213,6 +2223,7 @@ fn sync(
             v.paused = paused;
             v.dead = dead;
             v.killer = killer;
+            v.cause = cause;
             v.clock = world::clock(mem, image);
             v.weather = world::weather();
             v.health = health;

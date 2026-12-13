@@ -153,6 +153,7 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 ## PED
 
 - [GET_ENTITY_SPEED](PED/GET_ENTITY_SPEED.md) (client)
+- [GET_PED_CAUSE_OF_DEATH](PED/GET_PED_CAUSE_OF_DEATH.md) (client)
 - [GET_PED_SOURCE_OF_DEATH](PED/GET_PED_SOURCE_OF_DEATH.md) (client)
 - [IS_ENTITY_DEAD](PED/IS_ENTITY_DEAD.md) (client)
 - [IS_PED_A_PLAYER](PED/IS_PED_A_PLAYER.md) (client)

@@ -126,6 +126,9 @@ pub struct GameView {
     pub dead: bool,
     /// What killed it, while [`Self::dead`].
     pub killer: Option<Killer>,
+    /// What it died of (a weapon hash), while [`Self::dead`], when the game
+    /// says.
+    pub cause: Option<u32>,
     /// The local player's health as the game keeps it (130 for a player at
     /// full health, 0 dead), once there is a player.
     pub health: Option<f32>,
@@ -1487,14 +1490,18 @@ impl ClientScript {
     /// entity functions answer for it from the game view.
     fn install_local_ped(&self) -> Result<()> {
         // What killed this player while it is dead: "self", or "player" with
-        // the server id and whether their car hit; else nothing.
+        // the server id and whether their car hit; else nothing. Then the
+        // cause (a weapon hash), 0 when not known.
         let s = self.shared.clone();
         let killer = self.lua.create_function(move |_, ()| {
             let v = s.view.lock().unwrap().clone();
+            let cause = v.cause.filter(|_| v.dead).unwrap_or(0);
             Ok(match v.killer.filter(|_| v.dead) {
-                Some(Killer::Itself) => (Some("self"), None, false),
-                Some(Killer::Player { id, in_vehicle }) => (Some("player"), Some(id), in_vehicle),
-                _ => (None, None, false),
+                Some(Killer::Itself) => (Some("self"), None, false, cause),
+                Some(Killer::Player { id, in_vehicle }) => {
+                    (Some("player"), Some(id), in_vehicle, cause)
+                }
+                _ => (None, None, false, cause),
             })
         })?;
         // Where another player in scope is: x, y, z, heading, or nothing.
@@ -1685,6 +1692,13 @@ function GetPedSourceOfDeath(ped)
     if kind == "self" then return PED end
     if kind == "player" then return OTHERS + id end
     return 0
+end
+-- What the local player died of: the weapon hash the game keeps, 0 when
+-- not known.
+function GetPedCauseOfDeath(ped)
+    if ped ~= PED then return 0 end
+    local _, _, _, cause = killer()
+    return cause
 end
 over("DoesEntityExist", function() return (coords()) ~= nil end, false)
 over("GetEntityCoords", coords)
@@ -1949,6 +1963,7 @@ mod tests {
             seat: Some(Seat::Driver),
             dead: false,
             killer: None,
+            cause: None,
             health: Some(130.0),
             paused: false,
             menus: Vec::new(),
@@ -2218,12 +2233,12 @@ mod tests {
             (
                 false,
                 "baseevents:onPlayerDied".to_owned(),
-                vec![Value::Int(-1), at.clone()],
+                vec![Value::Int(-1), at.clone(), Value::Int(0)],
             ),
             (
                 true,
                 "baseevents:onPlayerDied".to_owned(),
-                vec![Value::Int(-1), at.clone()],
+                vec![Value::Int(-1), at.clone(), Value::Int(0)],
             ),
             (
                 false,
@@ -2248,20 +2263,46 @@ mod tests {
             ..dead.clone()
         };
         assert_eq!(step(&fell), died);
-        // Run over by player 7's car.
+        // A fall the game gave a cause for: the hash comes along.
+        assert!(step(&alive).is_empty());
+        let fell = GameView {
+            cause: Some(0xa2c1_1f2b),
+            ..fell
+        };
+        let with_cause = step(&fell);
+        assert_eq!(
+            with_cause[1],
+            (
+                true,
+                "baseevents:onPlayerDied".to_owned(),
+                vec![Value::Int(-1), at.clone(), Value::Int(0xa2c1_1f2b)],
+            )
+        );
+        // Run over by player 7's car, in scope.
         assert!(step(&alive).is_empty());
         let run_over = GameView {
             server_id: 3,
             players: vec![(3, "Me".into()), (7, "Ann".into())],
+            places: vec![(7, [4.0, 5.0, 6.0], 0.0)],
             killer: Some(Killer::Player {
                 id: 7,
                 in_vehicle: true,
             }),
+            cause: Some(0x1234),
             ..dead.clone()
         };
         let data = Value::Map(vec![
             (Value::Str("deathCoords".into()), at.clone()),
             (Value::Str("killerinveh".into()), Value::Bool(true)),
+            (
+                Value::Str("killerpos".into()),
+                Value::List(vec![
+                    Value::Float(4.0),
+                    Value::Float(5.0),
+                    Value::Float(6.0),
+                ]),
+            ),
+            (Value::Str("weaponhash".into()), Value::Int(0x1234)),
         ]);
         let killed = step(&run_over);
         let names: Vec<&str> = killed.iter().map(|(_, n, _)| n.as_str()).collect();
@@ -2330,7 +2371,7 @@ mod tests {
                       NetworkGetPlayerIndexFromPed(ann), NetworkGetPlayerIndexFromPed(5),
                       IsPedAPlayer(ann), IsPedAPlayer(5),
                       GetPedSourceOfDeath(me) == ann, GetPedSourceOfDeath(ann),
-                      IsPedInAnyVehicle(ann, false))
+                      IsPedInAnyVehicle(ann, false), GetPedCauseOfDeath(me), GetPedCauseOfDeath(ann))
             end)
             "#,
         )
@@ -2343,13 +2384,14 @@ mod tests {
                 id: 7,
                 in_vehicle: false,
             }),
+            cause: Some(0x1234),
             ..Default::default()
         };
         let out = s.tick(Instant::now(), &view);
         assert_eq!(
             out,
             [Output::Log(
-                "[k] 0\t7\t0\t7\t-1\ttrue\tfalse\ttrue\t0\tfalse".into()
+                "[k] 0\t7\t0\t7\t-1\ttrue\tfalse\ttrue\t0\tfalse\t4660\t0".into()
             )]
         );
     }

@@ -70,6 +70,63 @@ pub fn damage_source(mem: &dyn Memory, image: usize) -> Option<u32> {
     u32_at(mem, comp + SOURCE_HANDLE)
 }
 
+/// What the game keeps about the cause of death (in GTA V, the weapon hash
+/// next to the source of death): the u32 at `at` in the same component as
+/// [`damage_source`]; `None` for nothing (0) or when it can't be read.
+///
+/// Not yet found on build b99f876b: the getter of component 26 (0x4fdf400)
+/// has 562 callers and none of the ped natives' wrappers reads near +0x470
+/// in the 14 instructions after it, so they probably get there another way. The
+/// offset is taken from `AMERICANM_DEATH_CAUSE_AT` (hex) until a game test
+/// finds it with [`damage_dump`].
+pub fn cause(mem: &dyn Memory, image: usize, at: usize) -> Option<u32> {
+    let comp = component(mem, image, COMP_SOURCE, at + 4)?;
+    u32_at(mem, comp + at).filter(|c| *c != 0 && *c != u32::MAX)
+}
+
+/// Where the cause of death is, from `AMERICANM_DEATH_CAUSE_AT` (hex, e.g.
+/// `0x474`); `None` when unset.
+pub fn cause_at() -> Option<usize> {
+    static AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| parse_offset(&std::env::var("AMERICANM_DEATH_CAUSE_AT").ok()?))
+}
+
+/// A component offset as hex (`0x474` or `474`), below 64 KiB and aligned.
+fn parse_offset(s: &str) -> Option<usize> {
+    let s = s.trim();
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    usize::from_str_radix(s, 16)
+        .ok()
+        .filter(|v| *v < 0x1_0000 && v % 4 == 0)
+}
+
+/// The bytes around the source of death, for finding the cause in a game
+/// test: from [`DUMP_FROM`] up to [`DUMP_TO`] or the end of the component.
+pub const DUMP_FROM: usize = 0x400;
+pub const DUMP_TO: usize = 0x500;
+
+/// The words of component 26 from [`DUMP_FROM`], as `offset=value` pairs in
+/// hex, skipping zeros (for the log at each death).
+pub fn damage_dump(mem: &dyn Memory, image: usize) -> Option<String> {
+    let (comp, size) = component_sized(mem, image, COMP_SOURCE, SOURCE_HANDLE + 4)?;
+    let mut out = String::new();
+    for at in (DUMP_FROM..DUMP_TO.min(size)).step_by(4) {
+        let Some(v) = u32_at(mem, comp + at) else {
+            break;
+        };
+        if v != 0 {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&format!("{at:x}={v:08x}"));
+        }
+    }
+    Some(out)
+}
+
 /// The local player's character's own handle.
 pub fn own_handle(mem: &dyn Memory, image: usize) -> Option<u32> {
     let record = ptr_at(mem, image + LOCAL_PLAYER)?;
@@ -82,6 +139,16 @@ pub fn own_handle(mem: &dyn Memory, image: usize) -> Option<u32> {
 /// Where component `which` of the local player's character is, if its
 /// elements are at least `min` bytes.
 fn component(mem: &dyn Memory, image: usize, which: usize, min: usize) -> Option<usize> {
+    component_sized(mem, image, which, min).map(|(at, _)| at)
+}
+
+/// [`component`], with the size of its elements.
+fn component_sized(
+    mem: &dyn Memory,
+    image: usize,
+    which: usize,
+    min: usize,
+) -> Option<(usize, usize)> {
     let index = (own_handle(mem, image)? & HANDLE_INDEX) as usize;
     if index == HANDLE_INDEX as usize {
         return None;
@@ -101,7 +168,10 @@ fn component(mem: &dyn Memory, image: usize, which: usize, min: usize) -> Option
     if !(min..=0x4_0000).contains(&size) {
         return None;
     }
-    pool.checked_add(usize::from(slot).checked_mul(size)?)
+    Some((
+        pool.checked_add(usize::from(slot).checked_mul(size)?)?,
+        size,
+    ))
 }
 
 /// How long the flag must stay set to count as a death: while the title
@@ -353,6 +423,51 @@ mod tests {
         assert_eq!(k(0x46_0123), Killer::Unknown);
         assert_eq!(k(0), Killer::Unknown);
         assert_eq!(killer(None, own, &players, &cars), Killer::Unknown);
+    }
+
+    /// [`world`] with component 26 too: what last hurt the character at
+    /// +0x470, and `word` at +0x474.
+    fn hurt(source: u32, word: u32, size: usize) -> Fake {
+        const POOL26: usize = 0x3_3000_0000;
+        let mut m = world(1);
+        m.put(
+            MAP + (INDEX * STRIDE + COMP_SOURCE) * 2,
+            &SLOT.to_le_bytes(),
+        );
+        m.put(POOLS + COMP_SOURCE * 16, &(POOL26 as u64).to_le_bytes());
+        m.put(POOLS + COMP_SOURCE * 16 + 8, &(size as u64).to_le_bytes());
+        let comp = POOL26 + usize::from(SLOT) * size;
+        m.put(comp, &vec![0; size]);
+        m.put(comp + SOURCE_HANDLE, &source.to_le_bytes());
+        m.put(comp + SOURCE_HANDLE + 4, &word.to_le_bytes());
+        m
+    }
+
+    #[test]
+    fn reads_the_source_the_cause_and_the_words_around() {
+        let m = hurt(0x46_0001, 0xa2c1_1f2b, 0x4c0);
+        assert_eq!(damage_source(&m, IMAGE), Some(0x46_0001));
+        assert_eq!(cause(&m, IMAGE, 0x474), Some(0xa2c1_1f2b));
+        // Nothing there, or past the component.
+        assert_eq!(cause(&m, IMAGE, 0x478), None);
+        assert_eq!(cause(&m, IMAGE, 0x4c0), None);
+        // The dump stops at the component's end and skips zeros.
+        assert_eq!(
+            damage_dump(&m, IMAGE).as_deref(),
+            Some("470=00460001 474=a2c11f2b")
+        );
+        let m = hurt(0x46_0001, 0, 0x480);
+        assert_eq!(cause(&m, IMAGE, 0x474), None);
+        assert_eq!(damage_dump(&m, IMAGE).as_deref(), Some("470=00460001"));
+    }
+
+    #[test]
+    fn the_cause_offset_is_hex() {
+        assert_eq!(parse_offset("0x474"), Some(0x474));
+        assert_eq!(parse_offset(" 46C "), Some(0x46c));
+        assert_eq!(parse_offset("0x475"), None);
+        assert_eq!(parse_offset("0x10000"), None);
+        assert_eq!(parse_offset("x"), None);
     }
 
     #[test]
