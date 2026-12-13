@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "次のタブ",
   "binds.action.menu_option": "オプション",
   "tabs.off": "オフ",
-  "tabs.on": "オン"
+  "tabs.on": "オン",
+  "tabs.gone": "このタブはサーバーにより削除されました"
 }

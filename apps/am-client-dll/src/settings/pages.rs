@@ -56,6 +56,18 @@ pub struct Page {
     pub sections: Vec<Section>,
 }
 
+impl Row {
+    /// The values the row can hold (first, last).
+    fn range(&self) -> (u32, u32) {
+        match &self.kind {
+            Kind::Slider { min, max } => (*min, *max),
+            Kind::List(o) => (0, o.len().saturating_sub(1) as u32),
+            Kind::Switch { .. } | Kind::Text(_) => (0, 1),
+            Kind::Button => (0, 0),
+        }
+    }
+}
+
 struct Cell {
     value: &'static AtomicU32,
     /// The value last told to the owner (or set by it).
@@ -76,40 +88,57 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(g.get_or_insert_with(State::default))
 }
 
-/// Shows `page` (a new one, or in place of the page with its id). Rows new
-/// to the page start at their `value`; rows seen before keep theirs.
-pub fn set_page(page: Page) {
-    with(|s| {
-        for sec in &page.sections {
-            for row in &sec.rows {
-                let max = match &row.kind {
-                    Kind::Slider { max, .. } => *max,
-                    Kind::List(o) => o.len().saturating_sub(1) as u32,
-                    Kind::Switch { .. } => 1,
-                    Kind::Text(_) => 1,
-                    Kind::Button => 0,
-                };
-                s.cells
-                    .entry((page.id.clone(), row.id.clone()))
-                    .or_insert_with(|| {
-                        let v = row.value.min(max);
-                        Cell {
-                            value: Box::leak(Box::new(AtomicU32::new(v))),
-                            seen: v,
-                        }
-                    });
+impl State {
+    fn add_cells(&mut self, page: &Page) {
+        for row in page.sections.iter().flat_map(|s| &s.rows) {
+            let (lo, hi) = row.range();
+            let v = row.value.clamp(lo, hi);
+            let c = self
+                .cells
+                .entry((page.id.clone(), row.id.clone()))
+                .or_insert_with(|| Cell {
+                    value: Box::leak(Box::new(AtomicU32::new(v))),
+                    seen: v,
+                });
+            if !(lo..=hi).contains(&c.value.load(Ordering::Relaxed)) {
+                c.value.store(v, Ordering::Relaxed);
+                c.seen = v;
             }
         }
+    }
+}
+
+/// Makes the values of `page`'s rows, without showing it (see
+/// [`set_page`]).
+pub fn add_cells(page: &Page) {
+    with(|s| s.add_cells(page));
+}
+
+/// How many rows have a value on the pages `mine` picks, shown or not,
+/// once `page` is among them: values are kept for the process.
+pub fn cells_with(page: &Page, mine: impl Fn(&str) -> bool) -> usize {
+    with(|s| {
+        let new = page
+            .sections
+            .iter()
+            .flat_map(|sec| &sec.rows)
+            .filter(|r| !s.cells.contains_key(&(page.id.clone(), r.id.clone())))
+            .count();
+        new + s.cells.keys().filter(|(p, _)| mine(p)).count()
+    })
+}
+
+/// Shows `page` (a new one, or in place of the page with its id). Rows new
+/// to the page start at their `value`; rows seen before keep theirs, if
+/// they can still hold it.
+pub fn set_page(page: Page) {
+    with(|s| {
+        s.add_cells(&page);
         match s.pages.iter_mut().find(|p| p.id == page.id) {
             Some(p) => *p = page,
             None => s.pages.push(page),
         }
     });
-}
-
-/// Takes the page `id` away.
-pub fn remove_page(id: &str) {
-    with(|s| s.pages.retain(|p| p.id != id));
 }
 
 /// Takes away every page `gone` picks; their ids.
@@ -244,6 +273,12 @@ mod tests {
         // Shown again: the value stays.
         set_page(page("t1", &[("a", slider, 5)]));
         assert_eq!(value("t1", "a"), Some(2));
-        remove_page("t1");
+        // A value the row cannot hold any more does not stay, and is not
+        // the player's change.
+        let narrow = Kind::Slider { min: 4, max: 6 };
+        set_page(page("t1", &[("a", narrow, 5)]));
+        assert_eq!(value("t1", "a"), Some(5));
+        assert!(changes(|p| p == "t1").is_empty());
+        assert_eq!(remove_pages(|p| p == "t1"), ["t1"]);
     }
 }

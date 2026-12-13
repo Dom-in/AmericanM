@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "Onglet suivant",
   "binds.action.menu_option": "Option",
   "tabs.off": "Désactivé",
-  "tabs.on": "Activé"
+  "tabs.on": "Activé",
+  "tabs.gone": "Cet onglet n'existe plus : le serveur l'a retiré"
 }

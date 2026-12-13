@@ -6,8 +6,18 @@
 //! the player changed or picked ([`poll`]). The player's picks are saved
 //! per server by the session (`server-settings\<server>.txt`).
 //!
-//! The screen makes its tab bar when it opens: a tab added while it is up
-//! shows the next time it opens.
+//! The title makes its tab bar each time the screen opens and keeps it
+//! until it closes. So while the screen is up:
+//!
+//! - a tab added shows the next time it opens;
+//! - a tab taken away stays on the bar, its rows gone and one line in
+//!   their place that says so; if the resource adds it again its rows are
+//!   back;
+//! - a tab changed shows its new rows at once (the page is built again if
+//!   it is up), its new label the next time.
+//!
+//! What a server sends is bounded: each tab by the script API
+//! ([`am_client_script::tabs`]), all of them together here.
 
 use am_client_script::tabs::{RowKind, Tab, TabOp};
 
@@ -16,6 +26,46 @@ use super::words::{self, Words};
 
 /// The start of every resource page's id.
 const PREFIX: &str = "res:";
+
+/// Tabs of all resources together: each takes its place on the tab bar.
+const TABS_ALL: usize = 12;
+/// Rows of all resources' tabs together.
+const ROWS_ALL: usize = 512;
+/// Different rows resources may show while the game runs: the game keeps
+/// looking at a row's value and texts, so they are never let go.
+const ROWS_EVER: usize = 4096;
+
+/// Whether the page `id` is a resource's.
+pub fn is_resource_page(id: &str) -> bool {
+    id.starts_with(PREFIX)
+}
+
+fn rows(p: &Page) -> usize {
+    p.sections.iter().map(|s| s.rows.len()).sum()
+}
+
+/// Whether `new` (in place of the page with its id, if any) fits beside
+/// the other resource pages of `shown`; `ever`: the different rows there
+/// have been, with its own.
+fn fits(shown: &[Page], new: &Page, ever: usize) -> Result<(), String> {
+    let others = || {
+        shown
+            .iter()
+            .filter(|p| is_resource_page(&p.id) && p.id != new.id)
+    };
+    if others().count() >= TABS_ALL {
+        return Err(format!("resources have {TABS_ALL} tabs already"));
+    }
+    if others().map(rows).sum::<usize>() + rows(new) > ROWS_ALL {
+        return Err(format!("resources' tabs have more than {ROWS_ALL} rows"));
+    }
+    if ever > ROWS_EVER {
+        return Err(format!(
+            "resources have shown more than {ROWS_EVER} different rows"
+        ));
+    }
+    Ok(())
+}
 
 fn page_id(resource: &str, tab: &str) -> String {
     format!("{PREFIX}{resource}:{tab}")
@@ -78,11 +128,17 @@ fn shape(p: &Page) -> Page {
     p
 }
 
-/// Carries out a resource's request for its tabs.
-pub fn apply(resource: &str, op: &TabOp) {
+/// Carries out a resource's request for its tabs; why not, when a tab is
+/// not shown.
+pub fn apply(resource: &str, op: &TabOp) -> Result<(), String> {
     match op {
         TabOp::Set(tab) => {
             let p = page(resource, tab, &words::for_language(super::language()));
+            let ever = pages::cells_with(&p, is_resource_page);
+            if let Err(e) = pages::with_pages(|ps| fits(ps, &p, ever)) {
+                take_away(|id| id == p.id);
+                return Err(format!("settings tab {:?} not shown: {e}", tab.id));
+            }
             let was = pages::with_pages(|ps| ps.iter().find(|q| q.id == p.id).map(shape));
             let values: Vec<(String, u32)> = p
                 .sections
@@ -92,30 +148,37 @@ pub fn apply(resource: &str, op: &TabOp) {
                 .map(|r| (r.id.clone(), r.value))
                 .collect();
             let id = p.id.clone();
-            let changed = was.is_some_and(|w| w != shape(&p));
-            if changed {
-                super::retext(&p);
-            }
+            // New, its tab may still be on the bar from before.
+            let changed = was.is_none_or(|w| w != shape(&p));
             pages::set_page(p);
             // A row seen before keeps its cell: the script's value goes in.
             for (row, value) in values {
                 super::update(&id, &row, value);
             }
             if changed {
-                super::refresh();
+                super::refresh(&id);
             }
         }
-        TabOp::Remove { tab } => pages::remove_page(&page_id(resource, tab)),
+        TabOp::Remove { tab } => {
+            let id = page_id(resource, tab);
+            take_away(|p| p == id);
+        }
         TabOp::Value { tab, row, value } => super::update(&page_id(resource, tab), row, *value),
+    }
+    Ok(())
+}
+
+/// Takes away the pages `gone` picks; one that is up is built again.
+fn take_away(gone: impl Fn(&str) -> bool) {
+    for id in pages::remove_pages(gone) {
+        super::refresh(&id);
     }
 }
 
 /// A resource stopped: its tabs go.
 pub fn resource_stopped(resource: &str) {
     let mine = format!("{PREFIX}{resource}:");
-    pages::remove_pages(|id| {
-        id.starts_with(&mine) && split(id).is_some_and(|(r, _)| r == resource)
-    });
+    take_away(|id| id.starts_with(&mine) && split(id).is_some_and(|(r, _)| r == resource));
 }
 
 /// What the player changed on resources' tabs since the last call, as
@@ -124,7 +187,7 @@ pub fn poll() -> Vec<(String, String, String, Option<u32>)> {
     use std::sync::atomic::{AtomicU32, Ordering};
     /// The picks (Enter, A) counted at the last call; `u32::MAX` before it.
     static ACCEPTS: AtomicU32 = AtomicU32::new(u32::MAX);
-    let mut out: Vec<_> = pages::changes(|p| p.starts_with(PREFIX))
+    let mut out: Vec<_> = pages::changes(is_resource_page)
         .into_iter()
         .filter_map(|(p, row, v)| {
             let (res, tab) = split(&p)?;
@@ -272,6 +335,47 @@ mod tests {
         assert_eq!(ids, ["res:stops2:main", "res:stops:x:main"]);
         resource_stopped("stops2");
         resource_stopped("stops:x");
+    }
+
+    #[test]
+    fn resources_tabs_together_are_bounded() {
+        let w = words::for_language(0);
+        let with = |res: &str, n: usize| {
+            let mut t = tab();
+            let row = t.sections[0].rows[0].clone();
+            t.sections[0].rows = (0..n)
+                .map(|i| TabRow {
+                    id: format!("r{i}"),
+                    ..row.clone()
+                })
+                .collect();
+            page(res, &t, &w)
+        };
+        let mut shown: Vec<Page> = (0..TABS_ALL - 1)
+            .map(|i| with(&format!("r{i}"), 1))
+            .collect();
+        // AmericanM's own pages do not count.
+        shown.push(Page {
+            id: "voice".into(),
+            ..with("x", 400)
+        });
+        assert!(fits(&shown, &with("new", 1), 0).is_ok());
+        shown.push(with("last", 1));
+        assert!(fits(&shown, &with("new", 1), 0).is_err());
+        // In place of one of them.
+        assert!(fits(&shown, &with("last", 2), 0).is_ok());
+        assert!(fits(&shown, &with("last", ROWS_ALL), 0).is_err());
+        assert!(fits(&[], &with("a", ROWS_ALL), ROWS_EVER).is_ok());
+        assert!(fits(&[], &with("a", 1), ROWS_EVER + 1).is_err());
+    }
+
+    #[test]
+    fn a_row_counts_once_however_often_it_is_shown() {
+        let p = page("counts", &tab(), &words::for_language(0));
+        let mine = |id: &str| id.starts_with("res:counts:");
+        assert_eq!(pages::cells_with(&p, mine), 5);
+        pages::add_cells(&p);
+        assert_eq!(pages::cells_with(&p, mine), 5);
     }
 
     #[test]

@@ -14,7 +14,9 @@ Adds a tab of the resource's own to the game's settings screen, after AmericanM'
 
 What the player picks is saved for the server they are on and comes back the next time the resource adds the tab, so [GET_SETTINGS_VALUE](GET_SETTINGS_VALUE.md) reads it straight away. The player's changes arrive as the client event `americanm:settingChanged(tab, row, value)`. The tabs go when the resource stops.
 
-The screen builds its tab bar when it opens: a tab added while it is open shows the next time it opens.
+The game builds the tab bar each time the screen opens and keeps it until the screen closes. While it is open, a tab added shows the next time it opens, and a tab added again with other rows shows them within about half a second (its new label the next time).
+
+Labels, titles and options are cut to 40 characters and descriptions to 300, on one line, without the game's `~...~` text codes. All resources together have at most 12 tabs and 512 rows; a tab over that is not shown, and the client's log says so.
 
 ## Parameters
 

@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "Nächster Tab",
   "binds.action.menu_option": "Option",
   "tabs.off": "Aus",
-  "tabs.on": "An"
+  "tabs.on": "An",
+  "tabs.gone": "Dieser Reiter ist weg: Der Server hat ihn entfernt"
 }

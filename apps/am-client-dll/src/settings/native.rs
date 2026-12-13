@@ -567,7 +567,21 @@ pub unsafe fn place(image: usize) -> Option<(u32, u32)> {
     }
 }
 
-/// Puts the player on item `at` of the page shown.
+/// The id of the tab whose page is shown, if the screen is up (the title
+/// forgets its screen when it closes).
+///
+/// # Safety
+/// On the game's UI thread, `image` this build's title.
+pub unsafe fn shown_tab(image: usize) -> Option<u32> {
+    // SAFETY: the screen's single instance and its page model.
+    unsafe {
+        let screen = *((image + SCREEN) as *const usize);
+        (screen != 0).then(|| tab(screen + MODEL))
+    }
+}
+
+/// Puts the player on item `at` of the page shown (its last, if it has
+/// fewer now).
 ///
 /// # Safety
 /// On the game's UI thread, `image` this build's title.
@@ -578,7 +592,19 @@ pub unsafe fn go_to(image: usize, at: u32) {
         if screen == 0 {
             return;
         }
-        *((screen + SCREEN_FOCUS) as *mut u32) = at;
+        let model = screen + MODEL;
+        let sections = *((model + MODEL_SECTIONS) as *const u32) as usize;
+        let array = *((model + MODEL_SECTION_ARRAY) as *const usize);
+        if array == 0 {
+            return;
+        }
+        let items: u32 = (0..sections)
+            .map(|s| (*((array + s * SECTION_SIZE) as *const Section)).count)
+            .sum();
+        if items == 0 {
+            return;
+        }
+        *((screen + SCREEN_FOCUS) as *mut u32) = at.min(items - 1);
         let f: extern "win64" fn(usize) = std::mem::transmute(image + FOCUS);
         f(screen);
     }

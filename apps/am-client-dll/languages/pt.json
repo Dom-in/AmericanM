@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "Separador seguinte",
   "binds.action.menu_option": "Opção",
   "tabs.off": "Desligado",
-  "tabs.on": "Ligado"
+  "tabs.on": "Ligado",
+  "tabs.gone": "Este separador já não existe: o servidor retirou-o"
 }

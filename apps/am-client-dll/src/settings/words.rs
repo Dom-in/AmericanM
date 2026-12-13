@@ -163,6 +163,9 @@ mod tests {
             for k in en.texts.keys().filter(|k| k.starts_with("voice.")) {
                 assert!(l.texts.contains_key(k), "{:?} lacks {k}", l.codes);
             }
+            for k in en.texts.keys().filter(|k| k.starts_with("tabs.")) {
+                assert!(l.texts.contains_key(k), "{:?} lacks {k}", l.codes);
+            }
             for k in l.texts.keys() {
                 assert!(en.texts.contains_key(k), "{:?}: unknown {k}", l.codes);
             }
