@@ -422,8 +422,8 @@ the players that can see it.
 |---|---|
 | `CreateVehicle(model, x, y, z, heading?)` | `model` is a name, a model key or a `GetHashKey` hash (see "Model names" below). Returns the entity id |
 | `CreatePed(pedType, model, x, y, z, heading?)` | `pedType` is ignored. Players within 120 m see the ped standing there, facing `heading`, made by the game from `model`, held at the position the server has for it (`SetEntityCoords` moves it). It does not walk or react yet |
-| `CreateObject(model, x, y, z)` | Players within 150 m see it there, made by the game from `model` once their game has that model loaded (it does when the same prop is near), and put back when it is knocked away |
-| `DeleteEntity(id)` | true if it existed |
+| `CreateObject(model, x, y, z)` | Players within 150 m see it there, made by the game from `model` (their game is asked to load the model first if it hasn't), and put back when it is knocked away |
+| `DeleteEntity(id)` | true if it existed. Players' games delete their copy of an object |
 | `SetEntityCoords(id, x, y, z)` | Puts it there, standing still; true if it exists. A car a player simulates is moved by their game (with anyone in it); peds, objects and cars nobody simulates move on the server at once. Also takes a `vector3`, and players' peds (see `GetPlayerPed`) |
 | `SetEntityRotation(id, pitch, roll, yaw, order?, p5?)` | Turns it (degrees, kept in -180 to 180); true if it exists. Only FiveM's default order (2) is used. Objects show the whole rotation, peds the yaw. A car a player simulates keeps the rotation its game sends |
 | `SetEntityHeading(id, heading)` | The yaw alone, keeping pitch and roll |
