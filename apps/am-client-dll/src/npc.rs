@@ -132,7 +132,7 @@ pub unsafe fn step(image: usize, model: u32, player: &crate::player::Reading) ->
             heading: player.heading,
         };
         // SAFETY: the caller's promise.
-        let ped = unsafe { crate::remote::create(image, model, &t) };
+        let ped = unsafe { crate::remote::create(image, model, None, &t) };
         note(format!("character {ped:#x} at {at:?}"));
         if ped == 0 {
             return None;

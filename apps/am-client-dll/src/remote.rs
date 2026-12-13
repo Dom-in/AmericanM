@@ -397,9 +397,17 @@ fn matrix(t: &Target) -> Matrix {
 #[repr(C, align(16))]
 struct Params([u8; 0x200]);
 
+/// Where the creation block keeps the character's look (12 bytes): with
+/// none (first 4 bytes zero), 0x3b6a750 picks one itself.
+const PED_LOOK: usize = 0x54;
+
+/// Makes a character of `model` at `t`, in `look` if given (a look the
+/// game resolved for a model request, see [`crate::peds`]), else in one
+/// the game picks.
+///
 /// # Safety
 /// On the game's main thread, with the world running.
-pub unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
+pub unsafe fn create(image: usize, model: u32, look: Option<&[u8; 12]>, t: &Target) -> usize {
     let mut p = Params([0; 0x200]);
     let at = p.0.as_mut_ptr() as usize;
     let m = matrix(t);
@@ -408,6 +416,9 @@ pub unsafe fn create(image: usize, model: u32, t: &Target) -> usize {
         let init: extern "C" fn(usize, *const u32, *const Matrix) -> usize =
             std::mem::transmute(image + PED_PARAMS_INIT);
         init(at, &model, &m);
+        if let Some(look) = look {
+            std::ptr::copy_nonoverlapping(look.as_ptr(), (at + PED_LOOK) as *mut u8, 12);
+        }
         (at as *mut u16).write(1);
         ((at + 4) as *mut u32).write(7);
         ((at + 8) as *mut u8).write(KIND_DRESSED);
@@ -705,7 +716,7 @@ pub fn tick(settled: bool, teleport: impl Fn(usize, [f32; 3])) {
                         Some(&m) if stand_in(id) => m,
                         _ => model,
                     };
-                    let ped = unsafe { create(image, model, &t) };
+                    let ped = unsafe { create(image, model, None, &t) };
                     s.notes.push(format!(
                         "player {id}: character {} at ({:.1}, {:.1}, {:.1})",
                         if ped == 0 {

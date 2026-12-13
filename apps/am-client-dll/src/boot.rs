@@ -278,6 +278,8 @@ fn tick() {
             // SAFETY: as above.
             unsafe { crate::health::tick(IMAGE.load(Ordering::Acquire)) };
             // SAFETY: as above.
+            unsafe { crate::postfx::tick(IMAGE.load(Ordering::Acquire)) };
+            // SAFETY: as above.
             unsafe { crate::blips::tick(IMAGE.load(Ordering::Acquire)) };
             // SAFETY: as above.
             unsafe { crate::hud::tick(IMAGE.load(Ordering::Acquire)) };

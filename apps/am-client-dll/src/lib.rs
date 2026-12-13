@@ -86,6 +86,8 @@ mod players;
 mod pmhook;
 #[cfg(windows)]
 mod popups;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod postfx;
 #[cfg(windows)]
 mod probe;
 #[cfg(windows)]
@@ -743,6 +745,9 @@ pub fn run() {
                                     }
                                     for n in world::take_notes() {
                                         notes_log.line(&format!("world: {n}"));
+                                    }
+                                    for n in postfx::take_notes() {
+                                        notes_log.line(&format!("screen effects: {n}"));
                                     }
                                     for n in debug::take_notes() {
                                         notes_log.line(&format!("debug menu: {n}"));
@@ -2069,6 +2074,8 @@ fn sync(
     let mut dead_flag = death::Debounce::default();
     // What killed the player, while dead.
     let mut killer: Option<am_client_script::Killer> = None;
+    // The cause of death (a weapon hash), while dead, when known.
+    let mut cause: Option<u32> = None;
     let mut sent = 0u64;
     let mut health_seen: Option<f32> = None;
     let mut dead_since: Option<Instant> = None;
@@ -2105,7 +2112,9 @@ fn sync(
         let flag = reading.is_some_and(|_| death::dead(mem, image).unwrap_or(false));
         if let Some(now_dead) = dead_flag.update(flag, now) {
             dead = now_dead;
+            postfx::player_dead(dead);
             killer = None;
+            cause = None;
             match reading.filter(|_| dead) {
                 Some(r) => {
                     let source = death::damage_source(mem, image);
@@ -2116,9 +2125,16 @@ fn sync(
                         &vehicles::shown_handles(),
                     );
                     killer = Some(k);
+                    cause = death::cause(mem, image);
                     log.line(&format!(
-                        "the player died at ({:.1}, {:.1}, {:.1}); killed by {k:?} (handle {source:x?})",
+                        "the player died at ({:.1}, {:.1}, {:.1}); killed by {k:?} (handle {source:x?}), cause {cause:x?}",
                         r.pos[0], r.pos[1], r.pos[2]
+                    ));
+                    // What else the game keeps about the death, for
+                    // tests (+0x440 and +0x4d0 change with each death).
+                    log.line(&format!(
+                        "death record: {}",
+                        death::damage_dump(mem, image).unwrap_or_else(|| "unreadable".into())
                     ));
                 }
                 None => {
@@ -2258,6 +2274,7 @@ fn sync(
             v.paused = paused;
             v.dead = dead;
             v.killer = killer;
+            v.cause = cause;
             v.clock = world::clock(mem, image);
             v.weather = world::weather();
             v.health = health;
