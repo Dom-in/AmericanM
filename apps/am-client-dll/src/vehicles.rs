@@ -20,8 +20,10 @@
 //! Another player's car is driven by velocity, not placed every frame: its
 //! body is kept awake and given the velocity and spin that follow its
 //! owner's states ([`feed`], through the game's own setters), so the game's
-//! physics moves it, it collides, and its wheels roll. The front wheels are
-//! turned from its speed and how fast it turns ([`car::steer`]).
+//! physics moves it, it collides, and its wheels roll. The front-wheel
+//! angle is worked out from its speed and how fast it turns
+//! ([`car::steer`]), but only written with `AMERICANM_CAR_STEER=1`: where
+//! the game keeps it is not known yet.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -389,16 +391,17 @@ pub unsafe fn feed(veh: usize, handle: u32, vel: [f32; 3], spin: [f32; 3]) -> Fe
 /// `fn(handle) -> part`, 0 when the handle is not a vehicle's (the type
 /// bits 0x3e0000 must be 0x40000).
 const VEHICLE_PART: usize = 0x04ec_2d10;
-/// The front wheels' angle (f32, radians, positive left) in that part.
-/// Not confirmed: nothing found in the code proves it. The status line of
-/// the player's own car shows what the game keeps there.
+/// Thought to be the front wheels' angle (f32, radians, positive left) in
+/// that part, but probably not: nothing in the code proves it, and in the
+/// game (#181's test) it jumped between -0.76 and +0.76 on parked cars with
+/// nobody in them. So nothing is written there unless asked for.
 const PART_STEER: usize = 0x148;
 
-/// Whether remote cars' front wheels are turned (`AMERICANM_CAR_STEER=0`:
-/// not, should [`PART_STEER`] be wrong).
+/// Whether remote cars' front wheels are turned through [`PART_STEER`]:
+/// off unless `AMERICANM_CAR_STEER=1`.
 fn steering() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("AMERICANM_CAR_STEER").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("AMERICANM_CAR_STEER").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Where a car's front-wheel angle is, and what it is now.
@@ -537,7 +540,7 @@ pub unsafe fn follow(
 ) -> Option<(f32, Feed)> {
     let here = car::read(&am_memscan::SelfProcess, veh)?;
     let gap = car::dist(here.pos, want);
-    let asleep = car::body(&am_memscan::SelfProcess, veh).is_none();
+    let asleep = car::physics(&am_memscan::SelfProcess, veh) == Some(car::Physics::Asleep);
     if asleep && car::resting(gap, vel, &here.rows, rows) {
         return Some((gap, Feed::Rest));
     }
@@ -974,14 +977,11 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                     // SAFETY: as above.
                     .map(|a| (a, unsafe { set_steer(s.handle, a) }));
                 if status {
+                    let at = car::read(mem, s.record).map(|c| c.pos);
+                    let (flat, height) = at.map_or((f32::NAN, f32::NAN), |p| car::gaps(p, want));
                     note(format!(
-                        "car {id} shown at {:?}, {}, {:.1} m from its state, velocity taken {}/{} frames ({:?} now), turning {:.2} rad/s, wheels {}",
-                        car::read(mem, s.record).map(|c| c.pos),
-                        if car::body(mem, s.record).is_some() {
-                            "awake"
-                        } else {
-                            "asleep"
-                        },
+                        "car {id} shown at {at:?}, physics {:?}, {:.1} m from its state ({flat:.1} m flat, {height:+.1} m in height), velocity taken {}/{} frames ({:?} now), turning {:.2} rad/s, wheels {}",
+                        car::physics(mem, s.record),
                         done.map_or(f32::NAN, |(g, _)| g),
                         s.fed,
                         s.frames,
@@ -989,7 +989,7 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                         s.turn[2],
                         match wheels {
                             Some((a, true)) => format!("at {a:+.2} rad"),
-                            Some((_, false)) => "not set".into(),
+                            Some((a, false)) => format!("would be {a:+.2} rad (not written)"),
                             None => "left".into(),
                         }
                     ));

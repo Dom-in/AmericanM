@@ -64,6 +64,45 @@ fn floats<const N: usize>(mem: &dyn Memory, at: usize) -> Option<[f32; N]> {
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
+/// The physics instance's state byte. Found on build b99f876b in the
+/// game's wake (0x53f8750, through 0x736230): it leaves an instance whose
+/// byte is 1 (active) or 3 (fixed) alone, and wakes one only when it is 2
+/// (asleep). The body at [`BODY`] is not that: a car the game wakes for a
+/// velocity change can be active without one.
+pub const STATE: usize = 0x156;
+
+/// A physics instance's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Physics {
+    Active,
+    Asleep,
+    Fixed,
+    /// Another value.
+    Other(u8),
+}
+
+impl Physics {
+    pub fn of(byte: u8) -> Self {
+        match byte {
+            1 => Physics::Active,
+            2 => Physics::Asleep,
+            3 => Physics::Fixed,
+            b => Physics::Other(b),
+        }
+    }
+}
+
+/// The state of a vehicle's physics instance, checked through its back
+/// pointer.
+pub fn physics(mem: &dyn Memory, veh: usize) -> Option<Physics> {
+    let phys = ptr_at(mem, veh + PHYSICS)?;
+    if ptr_at(mem, phys + PHYSICS_OWNER)? != veh {
+        return None;
+    }
+    let mut b = [0u8; 1];
+    mem.read(phys + STATE, &mut b).then(|| Physics::of(b[0]))
+}
+
 /// The vehicle's physics body, checked through both back pointers.
 pub fn body(mem: &dyn Memory, veh: usize) -> Option<usize> {
     let phys = ptr_at(mem, veh + PHYSICS)?;
@@ -162,8 +201,28 @@ pub const CARRY: f32 = 0.5;
 /// The velocity to give a remote car so it follows its owner: the owner's
 /// own, plus a pull towards where it should be (`GAIN` per second of the
 /// gap), capped so a large gap is a teleport instead.
+/// The height is pulled at most [`CLIMB`] m/s: where the owner's ground is
+/// not ours (or a bot sends a flat height), gravity wins and the car stays
+/// on the ground instead of hopping.
 pub fn follow(want: [f32; 3], here: [f32; 3], vel: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|i| vel[i] + (want[i] - here[i]) * GAIN)
+    std::array::from_fn(|i| {
+        let pull = (want[i] - here[i]) * GAIN;
+        vel[i]
+            + if i == 2 {
+                pull.clamp(-CLIMB, CLIMB)
+            } else {
+                pull
+            }
+    })
+}
+
+/// The most a remote car is pulled up or down (m/s) on top of its owner's
+/// own climb.
+pub const CLIMB: f32 = 1.0;
+
+/// How far apart flat, and in height.
+pub fn gaps(a: [f32; 3], b: [f32; 3]) -> (f32, f32) {
+    ((a[0] - b[0]).hypot(a[1] - b[1]), a[2] - b[2])
 }
 
 /// Whether a car that sleeps may go on sleeping: it stands, and is where
@@ -543,6 +602,39 @@ mod tests {
         // Behind the state: turned on towards it, on top of the owner's turn.
         let s = spin(&a, &b, [0.0, 0.0, 1.0]);
         assert!(close(s, [0.0, 0.0, 1.0 + 5f32.to_radians() * TURN_GAIN]));
+    }
+
+    #[test]
+    fn the_height_is_pulled_gently() {
+        // 3 m below its state: lifted at most CLIMB, on top of its climb.
+        let v = follow([0.0, 0.0, 3.0], [0.0; 3], [0.0, 0.0, 0.5]);
+        assert_eq!(v, [0.0, 0.0, 0.5 + CLIMB]);
+        let v = follow([0.0, 0.0, -3.0], [0.0; 3], [0.0; 3]);
+        assert_eq!(v, [0.0, 0.0, -CLIMB]);
+        // Flat gaps are not capped.
+        assert_eq!(follow([2.0, 0.0, 0.0], [0.0; 3], [0.0; 3])[0], 2.0 * GAIN);
+        assert_eq!(gaps([3.0, 4.0, 1.0], [0.0, 0.0, 3.0]), (5.0, -2.0));
+    }
+
+    #[test]
+    fn reads_the_physics_state_through_its_back_pointer() {
+        let (veh, phys) = (0x2_0000_0000usize, 0x4_0000_0000usize);
+        let mut m = Fake(Default::default());
+        assert_eq!(physics(&m, veh), None);
+        m.put(veh + PHYSICS, &(phys as u64).to_le_bytes());
+        m.put(phys + PHYSICS_OWNER, &(veh as u64).to_le_bytes());
+        for (b, want) in [
+            (1, Physics::Active),
+            (2, Physics::Asleep),
+            (3, Physics::Fixed),
+            (0, Physics::Other(0)),
+        ] {
+            m.put(phys + STATE, &[b]);
+            assert_eq!(physics(&m, veh), Some(want));
+        }
+        // Another car's instance: not trusted.
+        m.put(phys + PHYSICS_OWNER, &0x7_0000_0000u64.to_le_bytes());
+        assert_eq!(physics(&m, veh), None);
     }
 
     #[test]
