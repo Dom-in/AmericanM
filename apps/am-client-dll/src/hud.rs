@@ -8,22 +8,34 @@
 //! and the manager's reset at 0x27f69b0 zeroes 0x3e8 bytes from +0x20,
 //! so it holds [`PARTS`] part pointers there, one per part id.
 //!
-//! Each part has a default state (u32 at +0x8: [`SHOWN`] or [`HIDDEN`]) and
-//! a count of reveal rules (u16 at +0x18). The health, stamina, ability and
-//! money parts default to hidden, with rules that show them for about 10 s
-//! after D-pad down and while the weapon wheel is open. A part set to
-//! (shown, no rules) stays on; (hidden, no rules) stays off. The minimap is
-//! part [`RADAR`]; [`crate::minimap`] already keeps it on through the
-//! game's setting. The two fields, their values and the part ids are not
-//! read from the code here; they are still to be checked in the game.
+//! A part (the code at 0x4dda0f0, 0x8ee80 and 0x4f4e2c0) has a default
+//! state (u32 at +0x8), replaced by the state of the first of its rules that
+//! holds (list at +0x10, u16 count at +0x18), and the state it ends up with
+//! at +0x4. [`SHOWN`] and [`HIDDEN`] are two of the states. With no rules a
+//! part keeps its default: (shown, no rules) stays on, (hidden, no rules)
+//! stays off.
+//!
+//! Parts form a tree: the children are listed at +0x20 (u16 count at +0x28)
+//! and a part's own id is at +0xc. A hidden part hides everything below it.
+//! So `DisplayHud(false)` leaves the minimap (part [`RADAR`]) and also every
+//! part above and below it alone; in the game, hiding all the others took
+//! the minimap away too.
+//!
+//! The bars default to hidden, with rules that show them for about 10 s
+//! after D-pad down and while the weapon wheel is open. Seen in the game
+//! with [`KEEP_ON`] on: health, stamina, ability, cash and bank stay. Shown
+//! alone, 5 is the cash and 7 the bank balance; 1, 2, 59, 60, 62 and 63
+//! draw nothing alone, so the three bars need more than one of them.
 //!
 //! Every quarter second, on the main thread, each part we want changed gets
 //! those two fields written, and a part we no longer want changed gets its
-//! own values back.
+//! own values back. While a full-screen menu is open (the map, the pause
+//! menu, the settings, a shop) every part has its own values: the game takes
+//! the HUD away there itself, and parts kept on would cover the menu.
 //!
 //! - `AMERICANM_HUD_KEEP=ids` (comma separated) names the parts kept on in
 //!   place of [`KEEP_ON`]; `none` keeps none (the game's own fading).
-//! - `AMERICANM_HUD_DUMP=1` logs every part's two fields once.
+//! - `AMERICANM_HUD_DUMP=1` logs every part's two fields and the tree once.
 //! - `AMERICANM_HUD_CYCLE=ids` is a test aid: it shows the named parts one
 //!   at a time, [`CYCLE_EACH`] each from [`CYCLE_AFTER`] on, and logs
 //!   which, to tell what each draws.
@@ -40,15 +52,20 @@ const MANAGER: usize = 0x78a_eed0;
 const PART_ARRAY: usize = 0x20;
 /// How many part pointers the manager holds (0x3e8 bytes).
 pub const PARTS: usize = 125;
+/// Counts up each time the manager is emptied (0x27f69ec).
+const GENERATION: usize = 0x408;
+const ID: usize = 0xc;
 const DEFAULT_STATE: usize = 0x8;
 const RULE_COUNT: usize = 0x18;
+const CHILDREN: usize = 0x20;
+const CHILD_COUNT: usize = 0x28;
 const SHOWN: u32 = 4;
 const HIDDEN: u32 = 8;
 /// The minimap's part.
 pub const RADAR: usize = 34;
-/// The parts the weapon wheel reveals: health, stamina, ability and money
-/// are among them, but which id draws which is not checked in the game
-/// yet. Kept on unless `AMERICANM_HUD_KEEP` says otherwise.
+/// The parts the weapon wheel reveals: the health, stamina and ability
+/// bars, the cash (5) and the bank balance (7). Kept on unless
+/// `AMERICANM_HUD_KEEP` says otherwise.
 pub const KEEP_ON: &[usize] = &[1, 2, 5, 7, 59, 60, 62, 63];
 const EVERY: Duration = Duration::from_millis(250);
 /// How long `AMERICANM_HUD_CYCLE` shows each part.
@@ -93,6 +110,15 @@ impl Parts {
     pub fn has(self, id: usize) -> bool {
         id < PARTS && self.0 & (1u128 << id) != 0
     }
+    fn with(self, other: Self) -> Self {
+        Parts(self.0 | other.0)
+    }
+    fn meets(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+    fn ids(self) -> impl Iterator<Item = usize> {
+        (0..PARTS).filter(move |&i| self.has(i))
+    }
 }
 
 /// Reads `none`, an empty value or ids such as `1,2 59`; `None` for junk
@@ -108,19 +134,67 @@ pub fn parse_ids(text: &str) -> Option<Vec<usize>> {
         .collect()
 }
 
-/// What a part should be, given the parts kept on, whether some resource
-/// turned the HUD or the radar off, and the part a cycle test shows now.
-pub fn want(id: usize, keep: Parts, hud_off: bool, radar_off: bool, cycle: Option<usize>) -> Want {
-    if let Some(c) = cycle {
+/// `id` with every part above and below it, from each part's children.
+pub fn family(id: usize, children: &[Parts; PARTS]) -> Parts {
+    let grow = |step: &dyn Fn(Parts) -> Parts| {
+        let mut set = Parts::of(&[id]);
+        loop {
+            let next = set.with(step(set));
+            if next == set {
+                return set;
+            }
+            set = next;
+        }
+    };
+    let above = grow(&|set| {
+        (0..PARTS)
+            .filter(|&i| children[i].meets(set))
+            .fold(Parts::default(), |m, i| m.with(Parts::of(&[i])))
+    });
+    let below = grow(&|set| set.ids().fold(Parts::default(), |m, i| m.with(children[i])));
+    above.with(below)
+}
+
+/// What decides every part's [`Want`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// A full-screen menu is open.
+    pub menu: bool,
+    /// The parts kept on.
+    pub keep: Parts,
+    /// Some resource turned the HUD off.
+    pub hud_off: bool,
+    /// Some resource turned the radar off.
+    pub radar_off: bool,
+    /// The radar with the parts above and below it.
+    pub radar: Parts,
+    /// The part a cycle test shows now.
+    pub cycle: Option<usize>,
+}
+
+/// What a part should be.
+pub fn want(id: usize, r: &Rules) -> Want {
+    if r.menu {
+        return Want::Game;
+    }
+    if let Some(c) = r.cycle {
         return if id == c { Want::Shown } else { Want::Game };
     }
     if id == RADAR {
-        // As in FiveM, `DisplayHud(false)` leaves the radar alone.
-        return if radar_off { Want::Hidden } else { Want::Game };
+        return if r.radar_off {
+            Want::Hidden
+        } else {
+            Want::Game
+        };
     }
-    if hud_off {
-        Want::Hidden
-    } else if keep.has(id) {
+    if r.hud_off {
+        // As in FiveM, `DisplayHud(false)` leaves the radar alone.
+        if r.radar.has(id) {
+            Want::Game
+        } else {
+            Want::Hidden
+        }
+    } else if r.keep.has(id) {
         Want::Shown
     } else {
         Want::Game
@@ -195,6 +269,9 @@ struct State {
     dump: bool,
     started: Option<Instant>,
     last: Option<Instant>,
+    /// The generation of the parts in `original`.
+    generation: Option<u32>,
+    menu: bool,
     original: [Option<(u32, u16)>; PARTS],
     shown_in_cycle: Option<usize>,
 }
@@ -239,6 +316,8 @@ pub fn init() {
             dump,
             started: None,
             last: None,
+            generation: None,
+            menu: false,
             original: [None; PARTS],
             shown_in_cycle: None,
         });
@@ -264,6 +343,36 @@ fn read_ptr(at: usize) -> Option<usize> {
         .map(|p| p as usize)
 }
 
+/// Each part's children.
+fn read_tree(mgr: usize) -> [Parts; PARTS] {
+    let mut tree = [Parts::default(); PARTS];
+    for (id, children) in tree.iter_mut().enumerate() {
+        let Some(part) = read_ptr(mgr + PART_ARRAY + id * 8) else {
+            continue;
+        };
+        let (Some(list), Some(count)) = (
+            read_ptr(part + CHILDREN),
+            read(part + CHILD_COUNT, u16::from_le_bytes),
+        ) else {
+            continue;
+        };
+        let ids: Vec<usize> = (0..(count as usize).min(PARTS))
+            .filter_map(|i| read_ptr(list + i * 8))
+            .filter_map(|child| read(child + ID, u32::from_le_bytes))
+            .map(|id| id as usize)
+            .collect();
+        *children = Parts::of(&ids);
+    }
+    tree
+}
+
+/// The map, the pause menu, the settings, a shop or another full-screen
+/// menu is open.
+fn menu_open() -> bool {
+    use crate::{input, screens};
+    input::context() == input::Context::Menu || !screens::names(&screens::open()).is_empty()
+}
+
 /// Runs on the main thread from the boot tick once the world is settled.
 ///
 /// # Safety
@@ -275,13 +384,22 @@ pub unsafe fn tick(image: usize) {
     let Ok(mut guard) = STATE.lock() else { return };
     let Some(s) = guard.as_mut() else { return };
     let now = Instant::now();
-    if s.last.is_some_and(|t| now.duration_since(t) < EVERY) {
+    let menu = menu_open();
+    // A menu opening or closing is not waited for.
+    if menu == s.menu && s.last.is_some_and(|t| now.duration_since(t) < EVERY) {
         return;
     }
     s.last = Some(now);
+    s.menu = menu;
     let Some(mgr) = read_ptr(image + MANAGER) else {
         return;
     };
+    let generation = read(mgr + GENERATION, u32::from_le_bytes);
+    if generation != s.generation {
+        // The parts are new ones: the old ones' values are not theirs.
+        s.generation = generation;
+        s.original = [None; PARTS];
+    }
     let started = *s.started.get_or_insert(now);
     let cycle = now
         .duration_since(started)
@@ -294,7 +412,16 @@ pub unsafe fn tick(image: usize) {
         }
         s.shown_in_cycle = cycle;
     }
-    let (hud_off, radar_off) = (hud_off(), radar_off());
+    let hud_off = hud_off();
+    let tree = (hud_off || s.dump).then(|| read_tree(mgr));
+    let rules_now = Rules {
+        menu,
+        keep: s.keep,
+        hud_off,
+        radar_off: radar_off(),
+        radar: tree.as_ref().map(|t| family(RADAR, t)).unwrap_or_default(),
+        cycle,
+    };
     let mut dump = Vec::new();
     for id in 0..PARTS {
         let Some(part) = read_ptr(mgr + PART_ARRAY + id * 8) else {
@@ -309,7 +436,7 @@ pub unsafe fn tick(image: usize) {
         if s.dump {
             dump.push(format!("{id}:{def}/{rules}"));
         }
-        let w = want(id, s.keep, hud_off, radar_off, cycle);
+        let w = want(id, &rules_now);
         if let Some((d, r)) = step((def, rules), &mut s.original[id], w) {
             // SAFETY: the caller's promise; two fields of a live part, both
             // just read, on the thread that draws the HUD.
@@ -323,6 +450,22 @@ pub unsafe fn tick(image: usize) {
         note(format!(
             "parts (id:default/rules, before our changes): {}",
             dump.join(" ")
+        ));
+        let lines: Vec<String> = tree
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, c)| **c != Parts::default())
+            .map(|(id, c)| {
+                let ids: Vec<String> = c.ids().map(|i| i.to_string()).collect();
+                format!("{id}>{}", ids.join(","))
+            })
+            .collect();
+        note(format!("tree (id>children): {}", lines.join(" ")));
+        let radar: Vec<String> = rules_now.radar.ids().map(|i| i.to_string()).collect();
+        note(format!(
+            "the minimap's own parts, left alone by DisplayHud: {}",
+            radar.join(",")
         ));
         s.dump = false;
     }
@@ -352,20 +495,62 @@ mod tests {
 
     #[test]
     fn what_each_part_gets() {
-        let keep = Parts::of(&[1]);
-        assert_eq!(want(1, keep, false, false, None), Want::Shown);
-        assert_eq!(want(3, keep, false, false, None), Want::Game);
-        assert_eq!(want(RADAR, keep, false, false, None), Want::Game);
-        // DisplayHud(false): everything off but the radar.
-        assert_eq!(want(1, keep, true, false, None), Want::Hidden);
-        assert_eq!(want(3, keep, true, false, None), Want::Hidden);
-        assert_eq!(want(RADAR, keep, true, false, None), Want::Game);
+        // 10 is above the radar, 11 below it.
+        let usual = Rules {
+            keep: Parts::of(&[1, 10]),
+            radar: Parts::of(&[10, RADAR, 11]),
+            ..Rules::default()
+        };
+        assert_eq!(want(1, &usual), Want::Shown);
+        assert_eq!(want(3, &usual), Want::Game);
+        assert_eq!(want(RADAR, &usual), Want::Game);
+        // DisplayHud(false): everything off but the radar's own parts.
+        let hud_off = Rules {
+            hud_off: true,
+            ..usual
+        };
+        assert_eq!(want(1, &hud_off), Want::Hidden);
+        assert_eq!(want(3, &hud_off), Want::Hidden);
+        for id in [10, RADAR, 11] {
+            assert_eq!(want(id, &hud_off), Want::Game);
+        }
         // DisplayRadar(false): only the radar off.
-        assert_eq!(want(RADAR, keep, false, true, None), Want::Hidden);
-        assert_eq!(want(1, keep, false, true, None), Want::Shown);
+        let radar_off = Rules {
+            radar_off: true,
+            ..usual
+        };
+        assert_eq!(want(RADAR, &radar_off), Want::Hidden);
+        assert_eq!(want(1, &radar_off), Want::Shown);
         // A cycle test shows one part and leaves the rest to the game.
-        assert_eq!(want(5, keep, true, true, Some(5)), Want::Shown);
-        assert_eq!(want(1, keep, false, false, Some(5)), Want::Game);
+        let cycle = Rules {
+            hud_off: true,
+            radar_off: true,
+            cycle: Some(5),
+            ..usual
+        };
+        assert_eq!(want(5, &cycle), Want::Shown);
+        assert_eq!(want(1, &cycle), Want::Game);
+        // With a menu open the game has every part back.
+        for r in [usual, hud_off, radar_off, cycle] {
+            let r = Rules { menu: true, ..r };
+            assert!((0..PARTS).all(|id| want(id, &r) == Want::Game));
+        }
+    }
+
+    #[test]
+    fn a_parts_family_is_what_is_above_and_below_it() {
+        let mut tree = [Parts::default(); PARTS];
+        tree[0] = Parts::of(&[1, 10]);
+        tree[1] = Parts::of(&[2]);
+        tree[10] = Parts::of(&[RADAR, 12]);
+        tree[RADAR] = Parts::of(&[11]);
+        tree[11] = Parts::of(&[13]);
+        assert_eq!(family(RADAR, &tree), Parts::of(&[0, 10, RADAR, 11, 13]));
+        // A loop in what was read ends, and no tree is the part alone.
+        tree[13] = Parts::of(&[RADAR]);
+        assert!(family(RADAR, &tree).has(13));
+        let none = [Parts::default(); PARTS];
+        assert_eq!(family(RADAR, &none), Parts::of(&[RADAR]));
     }
 
     #[test]

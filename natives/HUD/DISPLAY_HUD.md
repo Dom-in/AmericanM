@@ -20,3 +20,8 @@ the resources that turned it off stop.
 ## Parameters
 
 * **toggle**: `false` hides the HUD, `true` shows it again.
+
+## Notes
+
+While the map, the pause menu or another full-screen menu is open, the game
+decides what shows.

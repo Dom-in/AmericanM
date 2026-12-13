@@ -102,5 +102,6 @@ hides it most of the time, so AmericanM sets it to on. Turned off in the game's
 settings it stays off (`AMERICANM_MINIMAP_AS_GAME=1` leaves the setting alone).
 
 The health and stamina bars stay on screen; the game would fade them after
-about 10 seconds (`AMERICANM_HUD_KEEP=none` lets it). Resources can turn the
-HUD and the minimap off with `DisplayHud` and `DisplayRadar`.
+about 10 seconds (`AMERICANM_HUD_KEEP=none` lets it). They go while the
+map or a menu is open. Resources can turn the HUD and the minimap off with
+`DisplayHud` and `DisplayRadar`.
