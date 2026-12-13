@@ -92,6 +92,10 @@ extern "system" fn on_icon(slot: u32, this: usize) {
     }
     // SAFETY: a live panel the game is calling.
     let id = unsafe { ((this + PANEL_ID) as *const u64).read() };
+    if crate::mapbar::tracing() {
+        // SAFETY: icons are panels too (0x1c8 bytes or more).
+        unsafe { crate::mapbar::trace(id, this, false, heap) };
+    }
     if let Some(i) = SELECTED_ICON.iter().position(|&s| s == id) {
         ICONS[i].store(this, Ordering::Relaxed);
     }
@@ -179,10 +183,11 @@ extern "system" fn on_panel(slot: u32, this: usize) {
         #[cfg(windows)]
         crate::settings::on_panel(id, this);
         let shown = (this + PANEL_SHOWN) as *mut u16;
-        if (DROP.contains(&id) && trimmed())
-            || (map_only() && map_hidden(id, this))
-            || HUD_DROP.contains(&id)
-        {
+        let map_hide = map_only() && map_hidden(id, this);
+        if crate::mapbar::tracing() {
+            crate::mapbar::trace(id, this, map_hide, heap);
+        }
+        if (DROP.contains(&id) && trimmed()) || map_hide || HUD_DROP.contains(&id) {
             shown.write(0);
         } else if DEATH_DROP.contains(&id) {
             // The death screen is built while the game loads, before any

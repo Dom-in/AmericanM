@@ -595,6 +595,9 @@ fn install_input(log: &mut Log, base: usize) {
     if map_only && std::env::var_os("AMERICANM_MAP_PERSONAL").is_none_or(|v| v != "0") {
         mapbar::set_on(true);
         log.line("map: category bar with the personal category only");
+        if mapbar::init_trace() {
+            log.line("map: row trace on (once, after the first selection)");
+        }
     }
     // A read-only look at the map's category bar (#98); off by default.
     if mapcat::init() {

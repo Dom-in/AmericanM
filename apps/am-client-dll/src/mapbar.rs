@@ -202,6 +202,17 @@ pub unsafe fn hide(id: u64, this: usize, now: u64, heap: impl Fn(usize) -> bool)
     };
     HIDE_UNDER.store(under, Ordering::Relaxed);
     SEEN_AT.store(now, Ordering::Relaxed);
+    if bar.state == State::Personal
+        && before.0 != State::Personal
+        && TRACE_ON.load(Ordering::Relaxed)
+        && !TRACE_DONE.swap(true, Ordering::Relaxed)
+    {
+        note(format!(
+            "row trace: list {:#x}, personal row {this:#x}, for {TRACE_MS} ms",
+            bar.list()
+        ));
+        TRACE_UNTIL.store(now + TRACE_MS, Ordering::Relaxed);
+    }
     if (bar.state, bar.opened) != before && bar.state != State::Moving {
         note(match bar.state {
             State::Personal => format!("personal category selected ({} taps)", bar.taps()),
@@ -236,6 +247,73 @@ pub unsafe fn other_row(id: u64, this: usize, now: u64) -> bool {
     }
     // SAFETY: inside the panel (the caller's promise).
     unsafe { ((this + PANEL_PARENT) as *const usize).read() == under }
+}
+
+// --- A trace of the panels after the selection (`AMERICANM_MAP_ROW_LOG=1`)
+
+/// How long, after the first selection of the run, every panel call is
+/// noted (each panel once).
+const TRACE_MS: u64 = 1000;
+const TRACE_MAX: usize = 400;
+static TRACE_ON: AtomicBool = AtomicBool::new(false);
+static TRACE_DONE: AtomicBool = AtomicBool::new(false);
+static TRACE_UNTIL: AtomicU64 = AtomicU64::new(0);
+static TRACED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Reads `AMERICANM_MAP_ROW_LOG` once, at install.
+pub fn init_trace() -> bool {
+    let on = std::env::var_os("AMERICANM_MAP_ROW_LOG").is_some_and(|v| v == "1");
+    TRACE_ON.store(on, Ordering::Relaxed);
+    on
+}
+
+/// The trace is running (cheap: for every panel call).
+pub fn tracing() -> bool {
+    TRACE_UNTIL.load(Ordering::Relaxed) != 0
+}
+
+/// Notes a panel the game calls during the trace: address, id, vtable,
+/// shown bytes, parent and grandparent (address and id), and whether the
+/// map hid it.
+///
+/// # Safety
+/// `this` is a live panel of 0x1c8 bytes or more.
+pub unsafe fn trace(id: u64, this: usize, hidden: bool, heap: impl Fn(usize) -> bool) {
+    let until = TRACE_UNTIL.load(Ordering::Relaxed);
+    if crate::screens::now_ms() > until {
+        if TRACE_UNTIL.swap(0, Ordering::Relaxed) != 0 {
+            let n = TRACED.lock().map(|t| t.len()).unwrap_or(0);
+            note(format!("row trace: done, {n} panels"));
+        }
+        return;
+    }
+    let mut seen = TRACED.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= TRACE_MAX || seen.contains(&this) {
+        return;
+    }
+    seen.push(this);
+    drop(seen);
+    // SAFETY: inside the panel; the parent and grandparent are read only
+    // when they can be heap objects.
+    let line = unsafe {
+        let at = |p: usize, o: usize| ((p + o) as *const u64).read();
+        let vt = at(this, 0);
+        let shown = ((this + 0x154) as *const u16).read();
+        let parent = at(this, PANEL_PARENT) as usize;
+        let (pid, grand) = if heap(parent) {
+            (at(parent, PANEL_ID), at(parent, PANEL_PARENT) as usize)
+        } else {
+            (0, 0)
+        };
+        let gid = if heap(grand) { at(grand, PANEL_ID) } else { 0 };
+        format!(
+            "row trace: {this:#x} id {id:#018x} vt {vt:#x} shown {shown:#06x} hidden {hidden} \
+             parent {parent:#x} ({pid:#018x}) grandparent {grand:#x} ({gid:#018x})"
+        )
+    };
+    if let Ok(mut n) = NOTES.lock() {
+        n.push(line);
+    }
 }
 
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -404,6 +482,26 @@ mod tests {
             HIDE_UNDER.store(0, Ordering::Relaxed);
             assert!(!other_row(random_id, at, 1100));
         }
+    }
+
+    #[test]
+    fn the_trace_notes_each_panel_once() {
+        let mut p = vec![0u64; 0x1d0 / 8];
+        p[PANEL_ID / 8] = 0x1111_2222_3333_4444;
+        let at = p.as_mut_ptr() as usize;
+        TRACE_UNTIL.store(u64::MAX, Ordering::Relaxed);
+        // SAFETY: our own panel-sized block; its parent is 0 (not read).
+        unsafe {
+            trace(0x1111_2222_3333_4444, at, true, |_| false);
+            trace(0x1111_2222_3333_4444, at, true, |_| false);
+        }
+        TRACE_UNTIL.store(0, Ordering::Relaxed);
+        let lines: Vec<String> = take_notes()
+            .into_iter()
+            .filter(|l| l.contains(&format!("{at:#x} id")))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("hidden true"), "{}", lines[0]);
     }
 
     #[test]
