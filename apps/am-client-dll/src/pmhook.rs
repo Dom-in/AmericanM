@@ -151,10 +151,15 @@ fn heap(p: usize) -> bool {
 /// the category bar and its rows as [`crate::mapbar`] says, or the whole
 /// bar when that is off.
 fn map_hidden(id: u64, this: usize) -> bool {
-    if id as u32 != MAP {
-        return false;
+    if !crate::mapbar::on() {
+        return MAP_DROP.contains(&id);
     }
-    if id == TABS || !crate::mapbar::on() {
+    if id as u32 != MAP {
+        // Most of the bar's rows: their ids are new in every run.
+        // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
+        return unsafe { crate::mapbar::other_row(id, this, crate::screens::now_ms()) };
+    }
+    if id == TABS {
         return MAP_DROP.contains(&id);
     }
     // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.

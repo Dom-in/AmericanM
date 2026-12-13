@@ -5,26 +5,28 @@
 //! The bar is a list (id [`LIST`]) of category rows, each a panel with the
 //! list at +0x70. The list holds the selected category's key at +0x28c and
 //! its index at +0x370. With a read-only logger ([`crate::mapcat`]) the
-//! game's own run showed three rows and their keys: index 0
-//! [`PERSONAL_KEY`] (the player's arrow), index 1 [`STORY_KEY`] (the story;
-//! selected when the map opens) and index 2 [`CARS_KEY`]. The list's key is
+//! game's own runs showed three or five rows (gyms and food too) and
+//! these keys: index 0 [`PERSONAL_KEY`] (the player's arrow, the personal
+//! category), index 1 [`STORY_KEY`] (the story; selected when the map
+//! opens) and [`CARS_KEY`]. The list's key is
 //! a copy: the game keeps the selection in four places of its own, at
 //! addresses that change from run to run, so they are not written here.
 //!
 //! Instead the game moves the selection itself: when the map opens the bar
 //! shows as the game builds it, and one Up (a pad tap) moves the selection
 //! from the story to the personal category, as a player would. Once the
-//! list shows the personal key, every other row is hidden (their "shown"
-//! bytes, as for the pause menu's entries), so the personal row is the only
-//! one and Up and Down have nowhere to go.
+//! list shows the personal key, every other row is hidden through its
+//! "shown" bytes, as the pause menu's entries are. A row is found by its
+//! parent, because most rows get new ids in every run. The personal row
+//! is then the only one, and Up and Down have nowhere to go.
 //!
 //! Every step checks what it reads: the list's id, a known key, an index
-//! below the row count. Anything else, or no personal key within
+//! below [`MAX_ROWS`]. Anything else, or no personal key within
 //! [`GIVE_UP_MS`], and the whole bar is hidden for that opening, as it was
 //! before.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The bar's list and the personal row (same ids in every run).
 pub const LIST: u64 = 0xad38_d3cb_8646_b488;
@@ -35,6 +37,9 @@ pub const PERSONAL_KEY: u32 = 0x65f0_0fcc;
 pub const STORY_KEY: u32 = 0x7862_34b0;
 pub const CARS_KEY: u32 = 0x83b5_4b56;
 const KNOWN: [u32; 3] = [PERSONAL_KEY, STORY_KEY, CARS_KEY];
+/// The bar had 3 rows in one run and 5 (with gyms and food) in another:
+/// an index past this is not trusted.
+const MAX_ROWS: u32 = 16;
 
 /// Where a panel's id and parent are; the list's key and index.
 const PANEL_ID: usize = 0x80;
@@ -132,7 +137,7 @@ impl Bar {
             self.list = list;
         }
         let age = now.saturating_sub(self.opened);
-        let known = KNOWN.contains(&key) && (index as usize) < KNOWN.len();
+        let known = KNOWN.contains(&key) && index < MAX_ROWS;
         if list != self.list
             || (known
                 && key != PERSONAL_KEY
@@ -162,6 +167,10 @@ impl Bar {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static BAR: Mutex<Bar> = Mutex::new(Bar::new());
+/// The list whose other rows are hidden (0: none), and when the map was
+/// last seen: read for every panel of every screen, so without the lock.
+static HIDE_UNDER: AtomicUsize = AtomicUsize::new(0);
+static SEEN_AT: AtomicU64 = AtomicU64::new(0);
 
 /// From now on shows the personal category (`on`) or keeps the bar hidden.
 pub fn set_on(on: bool) {
@@ -186,6 +195,13 @@ pub unsafe fn hide(id: u64, this: usize, now: u64, heap: impl Fn(usize) -> bool)
     let before = (bar.state, bar.opened);
     // SAFETY: the caller's promise.
     let hidden = unsafe { hide_locked(&mut bar, id, this, now, heap) };
+    let under = if bar.state == State::Personal {
+        bar.list()
+    } else {
+        0
+    };
+    HIDE_UNDER.store(under, Ordering::Relaxed);
+    SEEN_AT.store(now, Ordering::Relaxed);
     if (bar.state, bar.opened) != before && bar.state != State::Moving {
         note(match bar.state {
             State::Personal => format!("personal category selected ({} taps)", bar.taps()),
@@ -201,6 +217,25 @@ pub unsafe fn hide(id: u64, this: usize, now: u64, heap: impl Fn(usize) -> bool)
         });
     }
     hidden
+}
+
+/// Whether a panel of any id (most rows of the bar get new ids in every
+/// run, not of the map's screen) is another row of the list whose
+/// personal row is selected. Compares the panel's parent with the list
+/// only; nothing is read through it.
+///
+/// # Safety
+/// `this` is a live panel of 0x1c8 bytes or more.
+pub unsafe fn other_row(id: u64, this: usize, now: u64) -> bool {
+    let under = HIDE_UNDER.load(Ordering::Relaxed);
+    if under == 0
+        || id == PERSONAL
+        || now.saturating_sub(SEEN_AT.load(Ordering::Relaxed)) > CLOSED_AFTER_MS
+    {
+        return false;
+    }
+    // SAFETY: inside the panel (the caller's promise).
+    unsafe { ((this + PANEL_PARENT) as *const usize).read() == under }
 }
 
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -292,7 +327,11 @@ mod tests {
         assert_eq!(b.look(1000, L, STORY_KEY, 1), Step::Nothing);
         assert_eq!(b.state, State::Moving);
         assert_eq!(b.look(1000 + SETTLE_MS, L, STORY_KEY, 1), Step::TapUp);
-        // Waits for the tap to show.
+        // Waits for the tap to show (five rows: index 4 is fine).
+        assert_eq!(
+            b.look(1000 + SETTLE_MS + 10, L, STORY_KEY, 4),
+            Step::Nothing
+        );
         assert_eq!(
             b.look(1000 + SETTLE_MS + 50, L, STORY_KEY, 1),
             Step::Nothing
@@ -339,8 +378,32 @@ mod tests {
 
         // An index past the rows is not trusted.
         let mut b = Bar::new();
-        assert_eq!(b.look(9000, L, PERSONAL_KEY, 7), Step::Nothing);
+        assert_eq!(b.look(9000, L, PERSONAL_KEY, 40), Step::Nothing);
         assert_eq!(b.state, State::Moving);
+    }
+
+    #[test]
+    fn rows_of_any_id_under_the_list_are_hidden_while_the_map_is_up() {
+        let mut row = vec![0u64; 0x1d0 / 8];
+        row[PANEL_PARENT / 8] = L as u64;
+        let at = row.as_mut_ptr() as usize;
+        let random_id = 0x1234_5678_9abc_def0;
+        HIDE_UNDER.store(L, Ordering::Relaxed);
+        SEEN_AT.store(1000, Ordering::Relaxed);
+        // SAFETY: our own panel-sized block.
+        unsafe {
+            assert!(other_row(random_id, at, 1100));
+            assert!(!other_row(PERSONAL, at, 1100));
+            // The map closed since.
+            assert!(!other_row(random_id, at, 1000 + CLOSED_AFTER_MS + 1));
+            // Another parent.
+            row[PANEL_PARENT / 8] = (L + 8) as u64;
+            assert!(!other_row(random_id, at, 1100));
+            row[PANEL_PARENT / 8] = L as u64;
+            // Nothing selected.
+            HIDE_UNDER.store(0, Ordering::Relaxed);
+            assert!(!other_row(random_id, at, 1100));
+        }
     }
 
     #[test]
