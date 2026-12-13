@@ -1,12 +1,17 @@
 //! Jumps, climbs, vaults and falls of the local player, read so they can be
 //! sent with its state (build b99f876b).
 //!
-//! Two things are read every frame on the main thread:
+//! Three things are read every frame on the main thread:
 //!
-//! - The character's height. A jump leaves the ground faster than stairs
-//!   or slopes ever climb (over [`JUMP_UP`] m/s); a fall goes down faster
-//!   than [`FALL_DOWN`] m/s without a jump before it. Either ends when the
-//!   height stops changing.
+//! - The jump button. The position we read does not follow a jump's full
+//!   height: in game (2026-12-13, five jumps) it rose only about 0.15 m
+//!   over 0.6 s and came back, at 0.3-0.5 m/s. So a jump is the jump button
+//!   (pad A, or its keys) pressed on foot, followed within [`ARM_FOR`] s by
+//!   a rise of [`JUMP_RISE`] m. It lands when the height is back down (or
+//!   settles higher, on a ledge). A rise faster than [`JUMP_UP`] m/s
+//!   without the button is a jump too (a script's or the game's).
+//! - The height alone for falls: down faster than [`FALL_DOWN`] m/s with
+//!   no jump first; it ends when the height stops changing.
 //! - The "action request" in the character's object. Found on this build
 //!   by comparing the object frame by frame in game: when a vault or a
 //!   climb starts, the game fills flags (+0x1b10), conditions (+0x1b28), a
@@ -15,16 +20,18 @@
 //!   Between actions they are zero. A plain jump does not set them.
 //!
 //! Next to the request, +0x1b48 keeps the kind of the last action (-1
-//! before any). It is only logged, to learn the kinds. In a game test with
-//! falls and respawns but no vault or climb (2026-12-13) the kind stayed
-//! -1 and the request 0: the request belongs to vaults and climbs. Whether
-//! a real jump changes the kind (the issue's notes saw an action id of 5
-//! while jumping) is still to be seen: that test's taps were too short to
-//! jump.
+//! before any). It is only logged, to learn the kinds. In two game tests
+//! (2026-12-13: falls, respawns, five real jumps) it stayed -1 and the
+//! request 0: both belong to vaults and climbs, not jumps.
 //!
 //! A respawn puts the character a little above the ground and drops it
 //! (seen: 1.5 m up in one frame): moves faster than a jump, a teleport, a
 //! respawn or a revive make the reading settle for [`SETTLE`] first.
+//!
+//! `AMERICANM_ACTION_TRACE=1` logs, for 3 s after each jump press and
+//! while in the air, every frame's reading and the small values that change
+//! in the character's record, its object and its animation graph: the data
+//! to find the game's own jump state.
 //!
 //! Other players' actions arrive with their states and are logged by the
 //! remote module. Starting the same action on their characters is still to
@@ -45,15 +52,22 @@ const REQUEST_TARGET: usize = 0x1730;
 /// The kind of the last action (i32, -1 before any).
 const LAST_KIND: usize = 0x1b48;
 
-/// Upward speed (m/s) that is a jump: walking up stairs stays well below.
+/// After the jump button, a rise of this much (m) within this long (s) is
+/// the jump.
+pub const JUMP_RISE: f32 = 0.04;
+pub const ARM_FOR: f32 = 0.6;
+/// Upward speed (m/s) that is a jump without the button: walking up stairs
+/// stays well below.
 pub const JUMP_UP: f32 = 2.5;
 /// Downward speed (m/s) that is a fall when no jump came first.
 pub const FALL_DOWN: f32 = -4.0;
 /// In the air, back on the ground once the height changes slower than this
 /// (m/s) ...
 const LANDED: f32 = 0.5;
-/// ... after it went down faster than this (m/s), or once the jump is this
-/// old (a jump onto a ledge never goes down much).
+/// ... and it is back within this of where it left (m), or it went down
+/// faster than [`FELL`] m/s, or the jump is [`LEDGE_AFTER`] s old (a jump
+/// onto a ledge).
+const BACK_DOWN: f32 = 0.03;
 const FELL: f32 = -1.0;
 const LEDGE_AFTER: f32 = 0.8;
 /// The first frames of a jump can read a small speed: never landed sooner.
@@ -68,9 +82,9 @@ const CLIMB_FOR: f32 = 1.2;
 const VAULT_BELOW: f32 = 1.3;
 /// Farther than this in one frame (m) is a teleport, not a move.
 const TELEPORT: f32 = 4.0;
-/// Faster than this up (m/s) is a placement, not a jump: a jump leaves the
-/// ground at about 4.5 m/s. The game's respawn puts the character 1.5 m up
-/// in one frame (seen on 2026-12-13), which at 8 frames a second is 12 m/s.
+/// Faster than this up (m/s) is a placement, not a jump. The game's respawn
+/// puts the character 1.5 m up in one frame (seen on 2026-12-13), which at
+/// 8 frames a second is 12 m/s.
 const PLACED_UP: f32 = 9.0;
 /// After a teleport, a respawn or the first frame, the character settles
 /// (drops onto the ground) for this long (s): no action is read then.
@@ -82,9 +96,18 @@ const MAX_DT: f32 = 0.25;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Air {
     Ground,
-    Jump { age: f32, fell: bool },
-    Fall { age: f32 },
-    Climb { age: f32 },
+    /// `base`: the height it left from.
+    Jump {
+        age: f32,
+        fell: bool,
+        base: f32,
+    },
+    Fall {
+        age: f32,
+    },
+    Climb {
+        age: f32,
+    },
 }
 
 /// The local player's movement, frame by frame.
@@ -96,6 +119,8 @@ pub struct Detector {
     request: bool,
     /// Seconds still to settle (see [`SETTLE`]).
     quiet: f32,
+    /// The jump button was pressed: how long ago (s), and the height then.
+    armed: Option<(f32, f32)>,
 }
 
 impl Default for Detector {
@@ -106,12 +131,13 @@ impl Default for Detector {
             air: Air::Ground,
             request: false,
             quiet: 0.0,
+            armed: None,
         }
     }
 }
 
 /// One frame's reading of the local character.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Frame {
     /// Seconds since the last frame.
     pub dt: f32,
@@ -121,6 +147,8 @@ pub struct Frame {
     /// when it has no point).
     pub request: u32,
     pub aim: Option<f32>,
+    /// The jump button was pressed (on foot) since the last frame.
+    pub jump_pressed: bool,
 }
 
 impl Detector {
@@ -130,6 +158,16 @@ impl Detector {
         self.quiet = SETTLE;
         self.air = Air::Ground;
         self.vz = 0.0;
+        self.armed = None;
+    }
+
+    /// For traces: the vertical speed, the time still to settle and the
+    /// state in the air.
+    pub fn describe(&self) -> String {
+        format!(
+            "vz {:.2} quiet {:.2} {:?} armed {:?}",
+            self.vz, self.quiet, self.air, self.armed
+        )
     }
 
     /// Takes one frame; returns the action that started in it, if any.
@@ -138,6 +176,7 @@ impl Detector {
             return None;
         }
         let dt = f.dt.min(MAX_DT);
+        let z = f.pos[2];
         let request = f.request != 0;
         let placed = match self.pos {
             Some(p) => {
@@ -145,11 +184,12 @@ impl Detector {
                     .map(|i| (f.pos[i] - p[i]).powi(2))
                     .sum::<f32>()
                     .sqrt();
-                moved > TELEPORT || (f.pos[2] - p[2]) / dt > PLACED_UP
+                moved > TELEPORT || (z - p[2]) / dt > PLACED_UP
             }
             None => true,
         };
-        let vz = self.pos.map_or(0.0, |p| (f.pos[2] - p[2]) / dt);
+        let last_z = self.pos.map_or(z, |p| p[2]);
+        let vz = (z - last_z) / dt;
         self.pos = Some(f.pos);
         if placed {
             self.settle();
@@ -167,6 +207,7 @@ impl Detector {
         let new_request = request && !self.request;
         self.request = request;
         if new_request {
+            self.armed = None;
             self.air = Air::Climb { age: 0.0 };
             return Some(match f.aim {
                 Some(h) if h < VAULT_BELOW => action::VAULT,
@@ -175,25 +216,49 @@ impl Detector {
         }
         match &mut self.air {
             Air::Ground => {
-                if vz > JUMP_UP {
+                if f.jump_pressed {
+                    self.armed = Some((0.0, last_z));
+                }
+                let pressed_jump = match &mut self.armed {
+                    Some((age, base)) => {
+                        let base = *base;
+                        *age += dt;
+                        if z - base >= JUMP_RISE {
+                            Some(base)
+                        } else {
+                            if *age > ARM_FOR {
+                                self.armed = None;
+                            }
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let base = pressed_jump.or((vz > JUMP_UP).then_some(last_z));
+                if let Some(base) = base {
+                    self.armed = None;
                     self.air = Air::Jump {
                         age: 0.0,
                         fell: false,
+                        base,
                     };
                     return Some(action::JUMP);
                 }
                 if vz < FALL_DOWN {
+                    self.armed = None;
                     self.air = Air::Fall { age: 0.0 };
                     return Some(action::FALL);
                 }
                 None
             }
-            Air::Jump { age, fell } => {
+            Air::Jump { age, fell, base } => {
                 *age += dt;
                 if vz < FELL {
                     *fell = true;
                 }
-                let landed = *age >= MIN_AIR && vz.abs() < LANDED && (*fell || *age >= LEDGE_AFTER);
+                let down = z <= *base + BACK_DOWN;
+                let landed =
+                    *age >= MIN_AIR && vz.abs() < LANDED && (*fell || down || *age >= LEDGE_AFTER);
                 if landed || *age >= MAX_JUMP {
                     self.air = Air::Ground;
                     return Some(action::LAND);
@@ -216,6 +281,11 @@ impl Detector {
                 None
             }
         }
+    }
+
+    /// Whether the character is in the air or climbing now.
+    pub fn acting(&self) -> bool {
+        self.air != Air::Ground
     }
 
     /// The [`pose`] bits for now.
@@ -246,10 +316,37 @@ struct Watch {
     detector: Detector,
     last: Option<std::time::Instant>,
     kind: Option<i32>,
+    /// The jump button's press count last frame (`input::accepts`).
+    presses: Option<u32>,
     /// Actions not yet handed to the sender, and the pose now.
     started: Vec<u8>,
     pose: u8,
+    trace: Trace,
     notes: Vec<String>,
+}
+
+/// `AMERICANM_ACTION_TRACE=1`: what changed frame by frame.
+#[derive(Default)]
+struct Trace {
+    /// Seconds still to log.
+    left: f32,
+    frame: u64,
+    /// Last frame's record, object and graph values.
+    record: Vec<u32>,
+    object: Vec<u32>,
+    graph: std::collections::HashMap<u64, u32>,
+}
+
+/// How much of the character record and object the trace compares (bytes;
+/// the object is 0x6ef0 long in this build).
+const TRACE_RECORD: usize = 0x2000;
+const TRACE_OBJECT: usize = 0x6ef0;
+/// How long the trace logs after a jump press (s).
+const TRACE_FOR: f32 = 3.0;
+
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AMERICANM_ACTION_TRACE").is_some_and(|v| v == "1"))
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
@@ -277,6 +374,36 @@ pub fn settle() {
         w.detector.settle();
         w.pose = 0;
     });
+}
+
+/// `len` bytes at `at` as u32 words; empty if unreadable.
+fn words(at: usize, len: usize) -> Vec<u32> {
+    use am_memscan::Memory;
+    let mut b = vec![0u8; len];
+    if at == 0 || !am_memscan::SelfProcess.read(at, &mut b) {
+        return Vec::new();
+    }
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect()
+}
+
+/// Words that changed between two reads, both small (flags, states,
+/// counts), as `+off:old>new`; at most 40.
+fn small_changes(old: &[u32], new: &[u32]) -> Vec<String> {
+    let small = |v: u32| v < 0x100 || v == u32::MAX;
+    if old.len() != new.len() {
+        return Vec::new();
+    }
+    old.iter()
+        .zip(new)
+        .enumerate()
+        .filter(|(_, (o, n))| o != n && small(**o) && small(**n))
+        .take(40)
+        .map(|(i, (o, n))| format!("+{:x}:{}>{}", i * 4, *o as i32, *n as i32))
+        .collect()
 }
 
 /// Every frame on the main thread: reads the local character.
@@ -307,10 +434,22 @@ pub unsafe fn watch(ped: usize, pos: [f32; 3]) {
             )
         }
     };
+    // The jump button: pad A (keys included), counted by the pad hook.
+    let presses = crate::input::accepts();
+    let on_foot = crate::input::context() == crate::input::Context::OnFoot;
+    let trace = tracing();
+    // SAFETY: the caller's promise (the trace only reads).
+    let graph = if trace {
+        unsafe { crate::anim::graph_values(ped) }
+    } else {
+        Vec::new()
+    };
     let now = std::time::Instant::now();
     with(|w| {
         let dt = w.last.map_or(0.0, |l| now.duration_since(l).as_secs_f32());
         w.last = Some(now);
+        let jump_pressed = on_foot && w.presses.is_some_and(|p| p != presses);
+        w.presses = Some(presses);
         if kind != w.kind {
             if let (Some(old), Some(new)) = (w.kind, kind) {
                 w.notes.push(format!(
@@ -326,6 +465,7 @@ pub unsafe fn watch(ped: usize, pos: [f32; 3]) {
             pos,
             request,
             aim,
+            jump_pressed,
         });
         w.pose = w.detector.pose();
         if let Some(a) = started {
@@ -342,6 +482,56 @@ pub unsafe fn watch(ped: usize, pos: [f32; 3]) {
                 w.started.remove(0);
             }
         }
+        if !trace {
+            return;
+        }
+        let t = &mut w.trace;
+        t.frame += 1;
+        if jump_pressed {
+            t.left = TRACE_FOR;
+        }
+        if w.detector.acting() {
+            t.left = t.left.max(0.5);
+        }
+        let record = words(ped, TRACE_RECORD);
+        let object = words(obj, TRACE_OBJECT);
+        let graph: std::collections::HashMap<u64, u32> = graph.into_iter().collect();
+        if t.left > 0.0 {
+            t.left -= dt;
+            let frame = t.frame;
+            w.notes.push(format!(
+                "trace {frame}: dt {dt:.3} z {:.3} {} request {request:#x} kind {kind:?} pressed {jump_pressed} buttons {:#06x} on foot {on_foot}",
+                pos[2],
+                w.detector.describe(),
+                crate::input::last_buttons()
+            ));
+            for (what, old, new) in [
+                ("record", &t.record, &record),
+                ("object", &t.object, &object),
+            ] {
+                let c = small_changes(old, new);
+                if !c.is_empty() {
+                    w.notes
+                        .push(format!("trace {frame} {what}: {}", c.join(" ")));
+                }
+            }
+            let mut g: Vec<String> = graph
+                .iter()
+                .filter_map(|(k, v)| {
+                    let o = t.graph.get(k)?;
+                    (o != v).then(|| format!("{k:x}:{o:#x}>{v:#x}"))
+                })
+                .take(40)
+                .collect();
+            g.sort();
+            if !g.is_empty() {
+                w.notes
+                    .push(format!("trace {frame} graph: {}", g.join(" ")));
+            }
+        }
+        t.record = record;
+        t.object = object;
+        t.graph = graph;
     });
 }
 
@@ -368,6 +558,7 @@ mod tests {
                     pos: [0.0, 0.0, z],
                     request: 0,
                     aim: None,
+                    jump_pressed: false,
                 })
             })
             .collect()
@@ -440,6 +631,56 @@ mod tests {
         assert_eq!(run(&mut d, zs), [action::FALL, action::LAND]);
     }
 
+    /// The heights read in game during a real jump (2026-12-13, the bot's
+    /// log at 20 rows a second, about 3 rows per value), one per frame of
+    /// 127 ms, with the jump button pressed on the first.
+    const SEEN_JUMP: [f32; 11] = [
+        4.91, 4.92, 4.96, 5.01, 5.05, 5.06, 5.05, 5.02, 4.97, 4.93, 4.91,
+    ];
+
+    fn slow_pressed(d: &mut Detector, zs: &[f32], pressed_at: Option<usize>) -> Vec<u8> {
+        zs.iter()
+            .enumerate()
+            .filter_map(|(i, &z)| {
+                d.frame(Frame {
+                    dt: 0.127,
+                    pos: [0.0, 0.0, z],
+                    jump_pressed: pressed_at == Some(i),
+                    ..Default::default()
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_real_jump_is_the_button_and_a_small_rise() {
+        let mut d = Detector::default();
+        slow(&mut d, &[4.91; 20]);
+        let mut zs = SEEN_JUMP.to_vec();
+        zs.extend([4.91; 6]);
+        assert_eq!(
+            slow_pressed(&mut d, &zs, Some(0)),
+            [action::JUMP, action::LAND]
+        );
+        assert_eq!(d.pose(), 0);
+        // In the air at the top.
+        slow(&mut d, &[4.91; 4]);
+        slow_pressed(&mut d, &SEEN_JUMP[..5], Some(0));
+        assert_eq!(d.pose(), pose::IN_AIR);
+    }
+
+    #[test]
+    fn the_same_rise_without_the_button_or_the_button_alone_is_no_jump() {
+        let mut d = Detector::default();
+        slow(&mut d, &[4.91; 20]);
+        assert!(slow_pressed(&mut d, &SEEN_JUMP, None).is_empty());
+        // Pressed in place (a menu, a wall): nothing rises.
+        assert!(slow_pressed(&mut d, &[4.91; 10], Some(0)).is_empty());
+        // Walking up stairs a second after the press: no jump.
+        let stairs: Vec<f32> = (0..10).map(|i| 4.91 + 0.1 * i as f32).collect();
+        assert!(slow(&mut d, &stairs).is_empty());
+    }
+
     #[test]
     fn a_request_is_a_vault_or_a_climb_once() {
         let mut d = Detector::default();
@@ -448,6 +689,7 @@ mod tests {
             pos: [0.0, 0.0, 10.0],
             request,
             aim,
+            jump_pressed: false,
         };
         run(&mut d, [10.0; 70]);
         assert_eq!(d.frame(at(0, None)), None);
@@ -473,6 +715,7 @@ mod tests {
                     pos: [0.0, 0.0, z],
                     request: 0,
                     aim: None,
+                    jump_pressed: false,
                 })
             })
             .collect()

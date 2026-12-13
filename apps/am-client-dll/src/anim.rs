@@ -156,6 +156,43 @@ unsafe fn param(graph: usize, key: u64) -> Option<usize> {
     None
 }
 
+/// Every parameter of the graph of the character with record `ped`, as
+/// (key, value as u32); empty when it has no graph yet (for traces).
+///
+/// # Safety
+/// As [`walk`].
+pub unsafe fn graph_values(ped: usize) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    // SAFETY: the caller's promise; this build's lookup and table layout.
+    unsafe {
+        let handle = ((ped + 0x9c) as *const u32).read_volatile();
+        let anim = crate::boot::call::<extern "C" fn(u32) -> usize>(ANIMATION_OF)(handle);
+        if anim == 0 {
+            return out;
+        }
+        let graph = anim + GRAPH;
+        let groups = ((graph + PARAM_GROUP_COUNT) as *const u32).read_volatile() as usize;
+        let base = ((graph + PARAM_GROUPS) as *const usize).read_volatile();
+        if base == 0 || groups == 0 || groups > MAX_GROUPS {
+            return out;
+        }
+        for gi in 0..groups {
+            let group = base + gi * PARAM_GROUP_SIZE;
+            for s in 0..16 {
+                let used = ((group + s) as *const u8).read_volatile() & 0x80 == 0;
+                let slot = group + 0x10 + s * 16;
+                if used {
+                    out.push((
+                        (slot as *const u64).read_volatile(),
+                        ((slot + 8) as *const u32).read_volatile(),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
