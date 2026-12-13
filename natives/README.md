@@ -105,6 +105,8 @@ The overview with longer explanations is [docs/scripting-api.md](../docs/scripti
 
 - [ADD_BLIP_FOR_COORD](HUD/ADD_BLIP_FOR_COORD.md) (client)
 - [ADD_BLIP_FOR_ENTITY](HUD/ADD_BLIP_FOR_ENTITY.md) (client)
+- [DISPLAY_HUD](HUD/DISPLAY_HUD.md) (client)
+- [DISPLAY_RADAR](HUD/DISPLAY_RADAR.md) (client)
 - [DOES_BLIP_EXIST](HUD/DOES_BLIP_EXIST.md) (client)
 - [END_TEXT_COMMAND_SET_BLIP_NAME](HUD/END_TEXT_COMMAND_SET_BLIP_NAME.md) (client)
 - [GET_BLIP_COORDS](HUD/GET_BLIP_COORDS.md) (client)
