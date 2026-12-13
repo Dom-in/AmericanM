@@ -1491,11 +1491,12 @@ impl ClientScript {
     fn install_local_ped(&self) -> Result<()> {
         // What killed this player while it is dead: "self", or "player" with
         // the server id and whether their car hit; else nothing. Then the
-        // cause (a weapon hash), 0 when not known.
+        // cause (a weapon spec hash, signed as `GetHashKey` gives hashes), 0 when
+        // not known.
         let s = self.shared.clone();
         let killer = self.lua.create_function(move |_, ()| {
             let v = s.view.lock().unwrap().clone();
-            let cause = v.cause.filter(|_| v.dead).unwrap_or(0);
+            let cause = v.cause.filter(|_| v.dead).map_or(0, |c| c as i32);
             Ok(match v.killer.filter(|_| v.dead) {
                 Some(Killer::Itself) => (Some("self"), None, false, cause),
                 Some(Killer::Player { id, in_vehicle }) => {
@@ -2266,7 +2267,7 @@ mod tests {
         // A fall the game gave a cause for: the hash comes along.
         assert!(step(&alive).is_empty());
         let fell = GameView {
-            cause: Some(0xa2c1_1f2b),
+            cause: Some(0x4c9e_f866),
             ..fell
         };
         let with_cause = step(&fell);
@@ -2275,7 +2276,7 @@ mod tests {
             (
                 true,
                 "baseevents:onPlayerDied".to_owned(),
-                vec![Value::Int(-1), at.clone(), Value::Int(0xa2c1_1f2b)],
+                vec![Value::Int(-1), at.clone(), Value::Int(0x4c9e_f866)],
             )
         );
         // Run over by player 7's car, in scope.
@@ -2288,7 +2289,7 @@ mod tests {
                 id: 7,
                 in_vehicle: true,
             }),
-            cause: Some(0x1234),
+            cause: Some(0xcef2_385b),
             ..dead.clone()
         };
         let data = Value::Map(vec![
@@ -2302,7 +2303,7 @@ mod tests {
                     Value::Float(6.0),
                 ]),
             ),
-            (Value::Str("weaponhash".into()), Value::Int(0x1234)),
+            (Value::Str("weaponhash".into()), Value::Int(-822_986_661)),
         ]);
         let killed = step(&run_over);
         let names: Vec<&str> = killed.iter().map(|(_, n, _)| n.as_str()).collect();

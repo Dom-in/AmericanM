@@ -47,7 +47,7 @@ player until a resource does. AmericanM therefore needs its own default set:
    `onPlayerWasted` when the player dies (the client reads a dead flag), and
    `onPlayerKilled` instead of `onPlayerDied` when another player killed them
    (from what last hurt the character, see `GetPedSourceOfDeath`), with what
-   killed them (`GetPedCauseOfDeath`, 0 until the game test finds it).
+   killed them (`GetPedCauseOfDeath`).
 5. **`chat`**: belongs with the F8 console work (#3).
 
 The server should warn, not refuse, when `spawn` or `freeroam` is missing,

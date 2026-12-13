@@ -2086,13 +2086,13 @@ fn sync(
                         &vehicles::shown_handles(),
                     );
                     killer = Some(k);
-                    cause = death::cause_at().and_then(|at| death::cause(mem, image, at));
+                    cause = death::cause(mem, image);
                     log.line(&format!(
                         "the player died at ({:.1}, {:.1}, {:.1}); killed by {k:?} (handle {source:x?}), cause {cause:x?}",
                         r.pos[0], r.pos[1], r.pos[2]
                     ));
-                    // What the game keeps around the source of death, to
-                    // find the cause (weapon) in a game test.
+                    // What else the game keeps about the death, for
+                    // tests (+0x440 and +0x4d0 change with each death).
                     log.line(&format!(
                         "death record: {}",
                         death::damage_dump(mem, image).unwrap_or_else(|| "unreadable".into())

@@ -31,6 +31,8 @@ const DEAD_FLAG: usize = 0xbf4;
 /// Component with the handle of what last hurt the character, and where.
 const COMP_SOURCE: usize = 26;
 const SOURCE_HANDLE: usize = 0x470;
+/// Where the cause of death is in it (see [`cause`]).
+const CAUSE: usize = 0x4e8;
 /// Entity record: type byte (3 = character) and handle.
 const RECORD_TYPE: usize = 0x30;
 const RECORD_HANDLE: usize = 0x9c;
@@ -70,41 +72,22 @@ pub fn damage_source(mem: &dyn Memory, image: usize) -> Option<u32> {
     u32_at(mem, comp + SOURCE_HANDLE)
 }
 
-/// What the game keeps about the cause of death (in GTA V, the weapon hash
-/// next to the source of death): the u32 at `at` in the same component as
-/// [`damage_source`]; `None` for nothing (0) or when it can't be read.
+/// What the local player's character died of: the weapon spec hash the game
+/// keeps next to [`damage_source`] (as GTA V keeps the cause of death next
+/// to its source); `None` for nothing (0) or when it can't be read.
 ///
-/// Not yet found on build b99f876b: the getter of component 26 (0x4fdf400)
-/// has 562 callers and none of the ped natives' wrappers reads near +0x470
-/// in the 14 instructions after it, so they probably get there another way. The
-/// offset is taken from `AMERICANM_DEATH_CAUSE_AT` (hex) until a game test
-/// finds it with [`damage_dump`].
-pub fn cause(mem: &dyn Memory, image: usize, at: usize) -> Option<u32> {
-    let comp = component(mem, image, COMP_SOURCE, at + 4)?;
-    u32_at(mem, comp + at).filter(|c| *c != 0 && *c != u32::MAX)
+/// Found on build b99f876b in a game test: +0x4e8 of the same component
+/// was empty after a death by `SetEntityHealth(0)` and held 0x4c9ef866
+/// after a lethal fall, the spec hash of `weapon_fall` in the game's weapon
+/// data.
+pub fn cause(mem: &dyn Memory, image: usize) -> Option<u32> {
+    let comp = component(mem, image, COMP_SOURCE, CAUSE + 4)?;
+    u32_at(mem, comp + CAUSE).filter(|c| *c != 0 && *c != u32::MAX)
 }
 
-/// Where the cause of death is, from `AMERICANM_DEATH_CAUSE_AT` (hex, e.g.
-/// `0x474`); `None` when unset.
-pub fn cause_at() -> Option<usize> {
-    static AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| parse_offset(&std::env::var("AMERICANM_DEATH_CAUSE_AT").ok()?))
-}
-
-/// A component offset as hex (`0x474` or `474`), below 64 KiB and aligned.
-fn parse_offset(s: &str) -> Option<usize> {
-    let s = s.trim();
-    let s = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    usize::from_str_radix(s, 16)
-        .ok()
-        .filter(|v| *v < 0x1_0000 && v % 4 == 0)
-}
-
-/// The bytes around the source of death, for finding the cause in a game
-/// test: from [`DUMP_FROM`] up to [`DUMP_TO`] or the end of the component.
+/// The words around the source and cause of death, logged at each death to
+/// see what else the game keeps: from [`DUMP_FROM`] up to [`DUMP_TO`] or the
+/// end of the component.
 pub const DUMP_FROM: usize = 0x400;
 pub const DUMP_TO: usize = 0x500;
 
@@ -422,12 +405,14 @@ mod tests {
         assert_eq!(k(0x44_013c), Killer::Unknown);
         assert_eq!(k(0x46_0123), Killer::Unknown);
         assert_eq!(k(0), Killer::Unknown);
+        // Nothing hurt it (SetEntityHealth(0)): no handle.
+        assert_eq!(k(0x1_ffff), Killer::Unknown);
         assert_eq!(killer(None, own, &players, &cars), Killer::Unknown);
     }
 
-    /// [`world`] with component 26 too: what last hurt the character at
-    /// +0x470, and `word` at +0x474.
-    fn hurt(source: u32, word: u32, size: usize) -> Fake {
+    /// [`world`] with component 26 too, of `size` bytes: what last hurt the
+    /// character and the cause, as the game test saw them.
+    fn hurt(source: u32, cause: u32, size: usize) -> Fake {
         const POOL26: usize = 0x3_3000_0000;
         let mut m = world(1);
         m.put(
@@ -438,36 +423,38 @@ mod tests {
         m.put(POOLS + COMP_SOURCE * 16 + 8, &(size as u64).to_le_bytes());
         let comp = POOL26 + usize::from(SLOT) * size;
         m.put(comp, &vec![0; size]);
+        m.put(comp + 0x440, &0x20u32.to_le_bytes());
         m.put(comp + SOURCE_HANDLE, &source.to_le_bytes());
-        m.put(comp + SOURCE_HANDLE + 4, &word.to_le_bytes());
+        if CAUSE + 4 <= size {
+            m.put(comp + CAUSE, &cause.to_le_bytes());
+        }
         m
     }
 
     #[test]
     fn reads_the_source_the_cause_and_the_words_around() {
-        let m = hurt(0x46_0001, 0xa2c1_1f2b, 0x4c0);
+        // A lethal fall: its own handle, weapon_fall's spec hash.
+        let m = hurt(0x46_0001, 0x4c9e_f866, 0x600);
         assert_eq!(damage_source(&m, IMAGE), Some(0x46_0001));
-        assert_eq!(cause(&m, IMAGE, 0x474), Some(0xa2c1_1f2b));
-        // Nothing there, or past the component.
-        assert_eq!(cause(&m, IMAGE, 0x478), None);
-        assert_eq!(cause(&m, IMAGE, 0x4c0), None);
-        // The dump stops at the component's end and skips zeros.
+        assert_eq!(cause(&m, IMAGE), Some(0x4c9e_f866));
         assert_eq!(
             damage_dump(&m, IMAGE).as_deref(),
-            Some("470=00460001 474=a2c11f2b")
+            Some("440=00000020 470=00460001 4e8=4c9ef866")
         );
-        let m = hurt(0x46_0001, 0, 0x480);
-        assert_eq!(cause(&m, IMAGE, 0x474), None);
-        assert_eq!(damage_dump(&m, IMAGE).as_deref(), Some("470=00460001"));
-    }
-
-    #[test]
-    fn the_cause_offset_is_hex() {
-        assert_eq!(parse_offset("0x474"), Some(0x474));
-        assert_eq!(parse_offset(" 46C "), Some(0x46c));
-        assert_eq!(parse_offset("0x475"), None);
-        assert_eq!(parse_offset("0x10000"), None);
-        assert_eq!(parse_offset("x"), None);
+        // SetEntityHealth(0): nothing hurt it, no cause.
+        let m = hurt(0x1_ffff, 0, 0x600);
+        assert_eq!(cause(&m, IMAGE), None);
+        assert_eq!(
+            damage_dump(&m, IMAGE).as_deref(),
+            Some("440=00000020 470=0001ffff")
+        );
+        // A component too small to hold the cause; the dump stops at its end.
+        let m = hurt(0x46_0001, 0x4c9e_f866, 0x480);
+        assert_eq!(cause(&m, IMAGE), None);
+        assert_eq!(
+            damage_dump(&m, IMAGE).as_deref(),
+            Some("440=00000020 470=00460001")
+        );
     }
 
     #[test]
