@@ -3,7 +3,10 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The title's "health of an entity" (the entity record) -> f32.
+/// The title's "health of an entity" (the entity record) -> f32. Not for
+/// vehicles: on a car our client had just had made, it went through
+/// 0x88c0b0 and 0xb44f40, which read near null (+0x2b) and took the game
+/// down (#181's test).
 const GET_HEALTH: usize = 0x62_de50;
 
 /// The title's "set a character's health" (record, health, flags).
@@ -37,16 +40,6 @@ const NONE: u32 = 0x7fc0_0000;
 static HEALTH: AtomicU32 = AtomicU32::new(NONE);
 /// A health to set at the next frame (f32 bits); NaN for none.
 static SET: AtomicU32 = AtomicU32::new(NONE);
-
-/// Any entity's health ([`GET_HEALTH`] looks the entity's health part up
-/// by its handle at +0x9c, as GET_ENTITY_HEALTH does).
-///
-/// # Safety
-/// The title's main thread; `record` is a live entity of image `image`.
-pub unsafe fn of(image: usize, record: usize) -> f32 {
-    // SAFETY: the caller's promise.
-    unsafe { std::mem::transmute::<usize, extern "C" fn(usize) -> f32>(image + GET_HEALTH)(record) }
-}
 
 /// Reads the local player's health now.
 ///

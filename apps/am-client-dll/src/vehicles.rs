@@ -994,10 +994,9 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                     && alive(v, h)
                 {
                     // SAFETY: a live car of ours, on the main thread.
-                    let (wheels, health) =
-                        unsafe { (wheel_angle(h).map(|(_, a)| a), crate::health::of(image, v)) };
+                    let wheels = unsafe { wheel_angle(h) }.map(|(_, a)| a);
                     note(format!(
-                        "own car {id}: at {:?}, physics {:?}, health {health:.0}, +0x148 of its part {wheels:?}",
+                        "own car {id}: at {:?}, physics {:?}, +0x148 of its part {wheels:?}",
                         car::read(mem, v).map(|c| c.pos),
                         car::physics(mem, v),
                     ));
@@ -1049,10 +1048,8 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                     // SAFETY: as above.
                     .map(|a| (a, unsafe { set_steer(s.handle, a) }));
                 if status {
-                    // SAFETY: as above.
-                    let health = unsafe { crate::health::of(image, s.record) };
                     note(format!(
-                        "car {id}: {}; {}; physics {:?}, full body {}, health {health:.0}; turning {:.2} rad/s by its states; wheels {}",
+                        "car {id}: {}; {}; physics {:?}, full body {}; turning {:.2} rad/s by its states; wheels {}",
                         match &done {
                             Some(d) => now_line(d, want),
                             None => "not read".into(),
