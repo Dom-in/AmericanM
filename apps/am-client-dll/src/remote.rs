@@ -42,12 +42,12 @@ const MODEL_SLOT_BITS: usize = 0x076d_5cc0;
 const NO_MODEL: u32 = 0x3f_ffff;
 /// Where we stop looking for a model (the pool is far smaller).
 const MODEL_SCAN: u32 = 0x10_0000;
-/// Where a model info keeps its name hash.
+/// Where a model info keeps its key (low 32 bits: `am_protocol::model_key`).
 const MODEL_NAME: usize = 0x60;
 /// The player model whose characters are drawn when made by us (the other
 /// player model in this build, 0x01403c17 flags at +0x58 instead of
 /// 0x01403c8f, makes characters that never are).
-const REMOTE_MODEL_NAME: u32 = 0x3f95_9856;
+const REMOTE_MODEL_NAME: u32 = 0x3f95_9856; // model_key("player_story000_00")
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
@@ -1003,6 +1003,14 @@ pub fn summary() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_remote_model_is_keyed_by_name() {
+        assert_eq!(
+            am_protocol::model_key("player_story000_00"),
+            REMOTE_MODEL_NAME
+        );
+    }
 
     #[test]
     fn matrix_faces_the_heading() {

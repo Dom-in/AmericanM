@@ -279,6 +279,8 @@ fn tick() {
             unsafe { crate::health::tick(IMAGE.load(Ordering::Acquire)) };
             // SAFETY: as above.
             unsafe { crate::blips::tick(IMAGE.load(Ordering::Acquire)) };
+            // SAFETY: as above.
+            unsafe { crate::hud::tick(IMAGE.load(Ordering::Acquire)) };
             let image = IMAGE.load(Ordering::Acquire);
             crate::debug::tick(image, spawn_point(), |[x, y, z]| {
                 // SAFETY: this build's global and function, on the main thread.
@@ -563,6 +565,7 @@ pub fn install(image: usize) -> Result<(), String> {
     IMAGE.store(image, Ordering::Release);
     crate::language::init();
     crate::minimap::init();
+    crate::hud::init();
     let redirect = |site: usize, expected: usize, ours: usize, what: &str| {
         // SAFETY: sites of this build's code, checked by `redirect_call`;
         // the title has not reached them yet.

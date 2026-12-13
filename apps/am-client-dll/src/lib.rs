@@ -51,6 +51,8 @@ pub mod hook;
 #[cfg(windows)]
 mod horn_find;
 #[cfg(windows)]
+mod hud;
+#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 pub mod input;
@@ -748,6 +750,9 @@ pub fn run() {
                                     }
                                     if let Some(n) = minimap::take_note() {
                                         notes_log.line(&format!("minimap: {n}"));
+                                    }
+                                    for n in hud::take_notes() {
+                                        notes_log.line(&format!("hud: {n}"));
                                     }
                                     for n in input::take_notes() {
                                         notes_log.line(&format!("map mouse: {n}"));
@@ -1866,6 +1871,22 @@ impl Overlay {
                 ));
                 return;
             }
+            Effect::DisplayHud { resource, on } => {
+                hud::display_hud(resource, *on);
+                log.line(&format!(
+                    "{resource}: HUD {}",
+                    if *on { "on" } else { "off" }
+                ));
+                return;
+            }
+            Effect::DisplayRadar { resource, on } => {
+                hud::display_radar(resource, *on);
+                log.line(&format!(
+                    "{resource}: radar {}",
+                    if *on { "on" } else { "off" }
+                ));
+                return;
+            }
             Effect::DeathScreen { resource, on } => {
                 pmhook::want_death_screen(resource, *on);
                 log.line(&format!(
@@ -1878,6 +1899,7 @@ impl Overlay {
                 input::resource_stopped(resource);
                 pmhook::want_death_screen(resource, false);
                 health::want_auto_respawn(resource, true);
+                hud::resource_stopped(resource);
                 blips::request(blips::Request::RemoveAll {
                     resource: resource.clone(),
                 });
