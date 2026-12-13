@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "下一個分頁",
   "binds.action.menu_option": "選項",
   "tabs.off": "關",
-  "tabs.on": "開"
+  "tabs.on": "開",
+  "tabs.gone": "伺服器已移除此分頁"
 }

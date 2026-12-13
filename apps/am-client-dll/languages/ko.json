@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "다음 탭",
   "binds.action.menu_option": "옵션",
   "tabs.off": "끄기",
-  "tabs.on": "켜기"
+  "tabs.on": "켜기",
+  "tabs.gone": "서버에서 이 탭을 제거했습니다"
 }

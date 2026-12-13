@@ -25,6 +25,7 @@ pub mod words;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// The branch over the account tab's add (`jne +0x27`), and what it
 /// becomes (`jmp +0x27`).
@@ -119,9 +120,12 @@ fn tab_ids(id: &str) -> (u32, u32) {
 /// The title has added its tabs to `screen`: ours after them.
 extern "win64" fn tabs_added(screen: usize) -> u64 {
     let image = IMAGE.load(Ordering::Relaxed);
+    let mut bar = BAR.lock().unwrap_or_else(|e| e.into_inner());
+    bar.clear();
     let tabs: Vec<(u32, u32, u32)> = pages::with_pages(|ps| {
         ps.iter()
             .filter(|p| p.on.is_none())
+            .inspect(|p| bar.push((tab_ids(&p.id).0, p.label.clone())))
             .map(|p| {
                 let (id, page) = tab_ids(&p.id);
                 (
@@ -132,6 +136,7 @@ extern "win64" fn tabs_added(screen: usize) -> u64 {
             })
             .collect()
     });
+    drop(bar);
     for (id, page, label) in tabs {
         // SAFETY: the title's own add, called as its builder calls it, on
         // the thread building the screen.
@@ -144,6 +149,31 @@ extern "win64" fn tabs_added(screen: usize) -> u64 {
     0
 }
 
+/// Our tabs on the bar as it was built (id, label): the title builds it
+/// each time the screen opens and keeps it until the screen closes, so a
+/// page taken away meanwhile still has its tab there.
+static BAR: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+
+/// What the tab (`label`) of a page that is gone shows until the screen
+/// closes: one line that says so.
+fn gone_page(label: &str, w: &words::Words) -> pages::Page {
+    pages::Page {
+        id: "gone".into(),
+        label: label.to_owned(),
+        on: None,
+        sections: vec![pages::Section {
+            title: label.to_owned(),
+            rows: vec![pages::Row {
+                id: "gone".into(),
+                label: w.get("tabs.gone").to_owned(),
+                description: String::new(),
+                kind: pages::Kind::Button,
+                value: 0,
+            }],
+        }],
+    }
+}
+
 /// Our rows, by (page, row): made once, kept for the process.
 static ROWS: Mutex<Option<HashMap<(String, String), native::Row>>> = Mutex::new(None);
 
@@ -153,11 +183,24 @@ extern "win64" fn page_filled(model: usize) -> u64 {
     let image = IMAGE.load(Ordering::Relaxed);
     // SAFETY: called from the page fill with the screen's model.
     let tab = unsafe { native::tab(model) };
-    let Some(page) = pages::with_pages(|ps| {
+    // Built now: what changes from here on makes it stale again.
+    STALE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&t| t != tab);
+    let page = pages::with_pages(|ps| {
         ps.iter()
             .find(|p| p.on.unwrap_or(tab_ids(&p.id).0) == tab)
             .cloned()
-    }) else {
+    })
+    .or_else(|| {
+        let bar = BAR.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, label) = bar.iter().find(|(t, _)| *t == tab)?;
+        let page = gone_page(label, &words::for_language(language()));
+        pages::add_cells(&page);
+        Some(page)
+    });
+    let Some(page) = page else {
         return 0;
     };
     let text = |name: String, t: &str| crate::text::set(image, &name, t);
@@ -197,8 +240,21 @@ extern "win64" fn page_filled(model: usize) -> u64 {
                             Vec::new()
                         }
                     };
-                    let keys: Vec<u32> =
-                        words.iter().map(|w| text(format!("word:{w}"), w)).collect();
+                    // A resource's words go by their place in the row, so
+                    // that a server changing them does not fill the game's
+                    // text table.
+                    let theirs = server_tabs::is_resource_page(&page.id);
+                    let keys: Vec<u32> = words
+                        .iter()
+                        .enumerate()
+                        .map(|(i, w)| {
+                            if theirs {
+                                text(format!("{name}:o{i}"), w)
+                            } else {
+                                text(format!("word:{w}"), w)
+                            }
+                        })
+                        .collect();
                     let style = if matches!(r.kind, pages::Kind::Switch { .. }) {
                         native::Style::Switch
                     } else {
@@ -375,39 +431,149 @@ pub fn retext(page: &pages::Page) {
     }
 }
 
-/// The page shown is to be built again (its labels changed).
-static REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// A rebuild under way: the tab and the item the player was on.
-static REBUILDING: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+/// Our tabs whose pages changed since they were built (tab ids): a page
+/// that is up is built again, the others are when the player goes to them.
+static STALE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// A rebuild under way: the tab (index) and the item the player was on.
+static REBUILDING: Mutex<Option<(u32, u32, Instant)>> = Mutex::new(None);
+static PACE: Mutex<Pace> = Mutex::new(Pace::new());
 
-/// Has the screen build its page again, its labels new, the next time it
-/// is drawn.
-pub fn refresh() {
-    REFRESH.store(true, Ordering::Relaxed);
+/// Has `page` built again (its rows or labels changed, or it is gone), if
+/// it is the one the player looks at.
+pub fn refresh(page: &str) {
+    let tab = tab_ids(page).0;
+    let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+    if !stale.contains(&tab) {
+        stale.push(tab);
+    }
 }
 
-/// A rebuild's steps, on the UI thread: the player switches to the next
-/// tab and back (as with RB and LB: the title builds the page again just
-/// as it does then), then is put back on the item they were on.
+/// When the page the player looks at is built again: once its changes
+/// settle, and not again at once, so that a resource changing its tab all
+/// the time does not keep the player from using the screen.
+struct Pace {
+    /// The last call (calls stop while the screen is closed).
+    called: Option<Instant>,
+    /// The page has been stale since.
+    since: Option<Instant>,
+    /// The last rebuild.
+    last: Option<Instant>,
+}
+
+impl Pace {
+    /// Longer without a call: the screen was closed.
+    const CLOSED: Duration = Duration::from_millis(300);
+    const SETTLE: Duration = Duration::from_millis(400);
+    const BETWEEN: Duration = Duration::from_secs(3);
+
+    const fn new() -> Self {
+        Self {
+            called: None,
+            since: None,
+            last: None,
+        }
+    }
+
+    /// Whether to build the page shown again at `now` (`stale`: it changed
+    /// since it was built).
+    fn due(&mut self, now: Instant, stale: bool) -> bool {
+        let closed = self.called.is_none_or(|t| now - t > Self::CLOSED);
+        self.called = Some(now);
+        if !stale || closed {
+            self.since = None;
+        }
+        if !stale {
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let due = now - since >= Self::SETTLE && self.last.is_none_or(|t| now - t >= Self::BETWEEN);
+        if due {
+            self.last = Some(now);
+            self.since = None;
+        }
+        due
+    }
+}
+
+/// A rebuild's steps, on the UI thread: the player switches to the tab
+/// before and back (as with LB and RB: the title builds the page again just
+/// as it does then), then is put back on the item they were on. Ours come
+/// after the title's tabs, so there always is one before.
 fn refresh_step(image: usize) {
-    let mut g = REBUILDING.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the screen's panel is being called, on its UI thread.
-    let Some((tab, at)) = (unsafe { native::place(image) }) else {
+    // Held by this very thread when going to an item calls panels.
+    let Ok(mut g) = REBUILDING.try_lock() else {
         return;
     };
+    // SAFETY: the screen's panel is being called, on its UI thread.
+    let (Some((tab, at)), Some(shown)) =
+        (unsafe { (native::place(image), native::shown_tab(image)) })
+    else {
+        return;
+    };
+    let now = Instant::now();
     match *g {
-        None if REFRESH.swap(false, Ordering::Relaxed) => {
-            *g = Some((tab, at));
-            crate::input::tap(crate::input::RB);
-            crate::input::tap(crate::input::LB);
+        None => {
+            let stale = STALE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&shown);
+            if PACE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .due(now, stale)
+            {
+                *g = Some((tab, at, now));
+                crate::input::tap(crate::input::LB);
+                crate::input::tap(crate::input::RB);
+            }
         }
-        Some((was, item)) if crate::input::taps_done() => {
-            if tab == was {
+        Some((was, item, since)) if crate::input::taps_done() => {
+            // Not when the screen was closed and opened meanwhile.
+            if tab == was && now - since < Duration::from_secs(2) {
                 // SAFETY: as above.
                 unsafe { native::go_to(image, item) };
             }
             *g = None;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_built_again_once_its_changes_settle_and_not_at_once() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut p = Pace::new();
+        // Nothing changed.
+        assert!(!p.due(at(0), false));
+        // Changed: it settles first.
+        assert!((1..5).all(|i| !p.due(at(i * 100), true)));
+        assert!(p.due(at(500), true));
+        // Changed all the time: again only after a while.
+        let again = (6..60).map(|i| i * 100).find(|&ms| p.due(at(ms), true));
+        assert_eq!(again, Some(3500));
+        // Closed for long, opened again: the time before does not count
+        // (the title fills the page anew on opening).
+        assert!(!p.due(at(20_000), true));
+        assert!(!p.due(at(20_016), false));
+    }
+
+    #[test]
+    fn a_tab_whose_page_is_gone_says_so() {
+        for code in ["en", "pl"] {
+            let w = words::for_language(am_protocol::joaat(code));
+            let p = gone_page("HUD", &w);
+            let row = &p.sections[0].rows[0];
+            assert_eq!(p.sections[0].title, "HUD");
+            assert_eq!(row.kind, pages::Kind::Button);
+            assert!(!row.label.is_empty() && row.label != "tabs.gone");
+            assert!(!server_tabs::is_resource_page(&p.id));
+            pages::add_cells(&p);
+            assert_eq!(pages::value("gone", "gone"), Some(0));
+        }
     }
 }

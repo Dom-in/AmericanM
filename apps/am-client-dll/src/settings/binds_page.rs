@@ -250,7 +250,7 @@ pub fn run(mut log: impl FnMut(String)) -> ! {
             pages::set_page(p);
             if built.is_some() {
                 // New rows or words on a page that may be up.
-                super::refresh();
+                super::refresh(PAGE);
             }
             built = Some(s);
             shown.clone_from(&want);

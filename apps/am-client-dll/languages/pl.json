@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "Następna karta",
   "binds.action.menu_option": "Opcja",
   "tabs.off": "Wył.",
-  "tabs.on": "Wł."
+  "tabs.on": "Wł.",
+  "tabs.gone": "Tej karty już nie ma: serwer ją usunął"
 }

@@ -214,9 +214,23 @@ pub fn check_id(id: &str) -> Result<(), String> {
     }
 }
 
-/// `s` on one line, cut to `max` characters.
+/// `s` on one line, cut to `max` characters, without the game's markup:
+/// it reads `~...~` in its texts as codes (colours, key glyphs), which are
+/// not a server's to write. A code goes whole, a lone `~` alone.
 fn one_line(s: &str, max: usize) -> String {
-    s.chars()
+    let mut plain = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('~') {
+        plain.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        rest = match after.find('~') {
+            Some(j) if j <= 32 && !after[..j].contains(char::is_whitespace) => &after[j + 1..],
+            _ => after,
+        };
+    }
+    plain.push_str(rest);
+    plain
+        .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(max)
         .collect::<String>()
@@ -242,8 +256,9 @@ pub fn value_from_lua(kind: &RowKind, v: &mlua::Value) -> mlua::Result<u32> {
         (RowKind::Switch { .. }, mlua::Value::Boolean(b)) => u32::from(*b),
         (RowKind::Switch { .. }, _) => return bad("a switch's value is true or false"),
         (RowKind::List(options), mlua::Value::String(s)) => {
-            let s = s.to_str()?;
-            match options.iter().position(|o| *o == *s) {
+            // Cut as the options are.
+            let s = one_line(&s.to_str()?, LABEL_MAX);
+            match options.iter().position(|o| *o == s) {
                 Some(i) => i as u32,
                 None => return bad("not one of the list's options"),
             }
@@ -426,6 +441,20 @@ mod tests {
         let again = SavedValues::parse(&s.to_text());
         assert_eq!(again.get("hud", "main", "size"), Some(7));
         assert_eq!(again.to_text(), s.to_text());
+    }
+
+    #[test]
+    fn texts_are_one_short_line_without_markup() {
+        assert_eq!(one_line(" a\nb\u{7}~INPUT_JUMP~ ", 40), "a b");
+        assert_eq!(one_line("~r~Red~s~ car", 40), "Red car");
+        assert_eq!(one_line("5 ~ 6 ~ 7", 40), "5  6  7");
+        assert_eq!(one_line(&"ż".repeat(60), LABEL_MAX).chars().count(), 40);
+        // An option is found by its text as the script wrote it.
+        let long = "x".repeat(LABEL_MAX + 9);
+        let lua = mlua::Lua::new();
+        let kind = RowKind::List(vec!["y".into(), one_line(&long, LABEL_MAX)]);
+        let v = mlua::Value::String(lua.create_string(&long).unwrap());
+        assert_eq!(value_from_lua(&kind, &v).unwrap(), 1);
     }
 
     #[test]

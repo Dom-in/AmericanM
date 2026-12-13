@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "Scheda successiva",
   "binds.action.menu_option": "Opzione",
   "tabs.off": "No",
-  "tabs.on": "Sì"
+  "tabs.on": "Sì",
+  "tabs.gone": "Questa scheda non c'è più: il server l'ha tolta"
 }

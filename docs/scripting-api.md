@@ -674,8 +674,23 @@ and buttons, drawn and edited as the game's own rows. What the player picks
 is saved for the server they are on (`server-settings\<server>.txt` in the
 AmericanM folder) and comes back the next time the resource adds the tab,
 so `GetSettingsValue` right after `AddSettingsTab` already reads it. A
-stopped resource's tabs go. The screen builds its tab bar when it opens, so
-a tab added while it is open shows the next time it opens.
+stopped resource's tabs go.
+
+The game builds the tab bar each time the settings screen opens and keeps it
+until the screen closes. While it is open:
+
+- a tab added shows the next time the screen opens;
+- a tab taken away (or its resource stopped) stays on the bar until the
+  screen closes, with one line in place of its rows that says it is gone;
+  added again meanwhile, its rows are back;
+- a tab added again with other rows shows them within about half a second
+  (at most one such rebuild every 3 seconds), and its new label the next
+  time the screen opens. Values set with `SetSettingsValue` show at once.
+
+All resources together have at most 12 tabs and 512 rows; a tab over that is
+not shown, and the client's log says so (its values still read as usual).
+Labels, titles and options are cut to 40 characters and descriptions to 300,
+on one line, without the game's `~...~` text codes (colours, key glyphs).
 
 | Function | Notes |
 |---|---|

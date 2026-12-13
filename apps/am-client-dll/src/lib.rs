@@ -1911,7 +1911,9 @@ impl Overlay {
                 return;
             }
             Effect::Tab { resource, op } => {
-                settings::server_tabs::apply(resource, op);
+                if let Err(e) = settings::server_tabs::apply(resource, op) {
+                    log.line(&format!("{resource}: {e}"));
+                }
                 return;
             }
             Effect::Command(line) => {

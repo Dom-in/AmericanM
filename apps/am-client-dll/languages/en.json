@@ -83,5 +83,6 @@
   "binds.action.menu_tab_right": "Next tab",
   "binds.action.menu_option": "Option",
   "tabs.off": "Off",
-  "tabs.on": "On"
+  "tabs.on": "On",
+  "tabs.gone": "This tab is gone: the server took it away"
 }
