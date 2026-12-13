@@ -4,7 +4,7 @@
 -- A server resource gets them with
 --   RegisterNetEvent("baseevents:enteredVehicle", function(seat) ... end)
 --   RegisterNetEvent("baseevents:leftVehicle", function(seat) ... end)
---   RegisterNetEvent("baseevents:onPlayerDied", function(killerType, deathCoords) ... end)
+--   RegisterNetEvent("baseevents:onPlayerDied", function(killerType, deathCoords, weaponHash) ... end)
 --   RegisterNetEvent("baseevents:onPlayerKilled", function(killerId, data) ... end)
 --   RegisterNetEvent("baseevents:onPlayerWasted", function(deathCoords) ... end)
 -- where `source` is the player, `seat` is "driver", "passenger" or
@@ -14,9 +14,12 @@
 --
 -- A death caused by another player is `onPlayerKilled`, with the killer's
 -- server id and data = { killerinveh = whether their car hit,
--- deathCoords = ... }. Any other death (a fall, drowning, something that
--- is not a player) is `onPlayerDied` with killerType -1. `onPlayerWasted`
--- comes with every death.
+-- weaponhash = what killed (GetPedCauseOfDeath, 0 when not known),
+-- killerpos = { x, y, z } of the killer when known, deathCoords = ... }.
+-- Any other death (a fall, drowning, a car nobody plays, something that is
+-- not a player) is `onPlayerDied` with killerType -1; its third argument,
+-- the weapon hash, is AmericanM's own. `onPlayerWasted` comes with every
+-- death.
 
 CreateThread(function()
     local seat = nil
@@ -44,15 +47,23 @@ CreateThread(function()
         if now and not dead then
             local at = { table.unpack(GetEntityCoords(ped)) }
             local killer = GetPedSourceOfDeath(ped)
+            local weapon = GetPedCauseOfDeath(ped)
             local player = NetworkGetPlayerIndexFromPed(killer)
             if killer ~= ped and player ~= -1 then
                 local id = GetPlayerServerId(player)
-                local data = { killerinveh = IsPedInAnyVehicle(killer, false), deathCoords = at }
+                local data = {
+                    killerinveh = IsPedInAnyVehicle(killer, false),
+                    weaponhash = weapon,
+                    deathCoords = at,
+                }
+                if DoesEntityExist(killer) then
+                    data.killerpos = { table.unpack(GetEntityCoords(killer)) }
+                end
                 TriggerEvent("baseevents:onPlayerKilled", id, data)
                 TriggerServerEvent("baseevents:onPlayerKilled", id, data)
             else
-                TriggerEvent("baseevents:onPlayerDied", -1, at)
-                TriggerServerEvent("baseevents:onPlayerDied", -1, at)
+                TriggerEvent("baseevents:onPlayerDied", -1, at, weapon)
+                TriggerServerEvent("baseevents:onPlayerDied", -1, at, weapon)
             end
             TriggerEvent("baseevents:onPlayerWasted", at)
             TriggerServerEvent("baseevents:onPlayerWasted", at)

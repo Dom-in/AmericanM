@@ -31,6 +31,8 @@ const DEAD_FLAG: usize = 0xbf4;
 /// Component with the handle of what last hurt the character, and where.
 const COMP_SOURCE: usize = 26;
 const SOURCE_HANDLE: usize = 0x470;
+/// Where the cause of death is in it (see [`cause`]).
+const CAUSE: usize = 0x4e8;
 /// Entity record: type byte (3 = character) and handle.
 const RECORD_TYPE: usize = 0x30;
 const RECORD_HANDLE: usize = 0x9c;
@@ -70,6 +72,44 @@ pub fn damage_source(mem: &dyn Memory, image: usize) -> Option<u32> {
     u32_at(mem, comp + SOURCE_HANDLE)
 }
 
+/// What the local player's character died of: the weapon spec hash the game
+/// keeps next to [`damage_source`] (as GTA V keeps the cause of death next
+/// to its source); `None` for nothing (0) or when it can't be read.
+///
+/// Found on build b99f876b in a game test: +0x4e8 of the same component
+/// was empty after a death by `SetEntityHealth(0)` and held 0x4c9ef866
+/// after a lethal fall, the spec hash of `weapon_fall` in the game's weapon
+/// data.
+pub fn cause(mem: &dyn Memory, image: usize) -> Option<u32> {
+    let comp = component(mem, image, COMP_SOURCE, CAUSE + 4)?;
+    u32_at(mem, comp + CAUSE).filter(|c| *c != 0 && *c != u32::MAX)
+}
+
+/// The words around the source and cause of death, logged at each death to
+/// see what else the game keeps: from [`DUMP_FROM`] up to [`DUMP_TO`] or the
+/// end of the component.
+pub const DUMP_FROM: usize = 0x400;
+pub const DUMP_TO: usize = 0x500;
+
+/// The words of component 26 from [`DUMP_FROM`], as `offset=value` pairs in
+/// hex, skipping zeros (for the log at each death).
+pub fn damage_dump(mem: &dyn Memory, image: usize) -> Option<String> {
+    let (comp, size) = component_sized(mem, image, COMP_SOURCE, SOURCE_HANDLE + 4)?;
+    let mut out = String::new();
+    for at in (DUMP_FROM..DUMP_TO.min(size)).step_by(4) {
+        let Some(v) = u32_at(mem, comp + at) else {
+            break;
+        };
+        if v != 0 {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&format!("{at:x}={v:08x}"));
+        }
+    }
+    Some(out)
+}
+
 /// The local player's character's own handle.
 pub fn own_handle(mem: &dyn Memory, image: usize) -> Option<u32> {
     let record = ptr_at(mem, image + LOCAL_PLAYER)?;
@@ -82,6 +122,16 @@ pub fn own_handle(mem: &dyn Memory, image: usize) -> Option<u32> {
 /// Where component `which` of the local player's character is, if its
 /// elements are at least `min` bytes.
 fn component(mem: &dyn Memory, image: usize, which: usize, min: usize) -> Option<usize> {
+    component_sized(mem, image, which, min).map(|(at, _)| at)
+}
+
+/// [`component`], with the size of its elements.
+fn component_sized(
+    mem: &dyn Memory,
+    image: usize,
+    which: usize,
+    min: usize,
+) -> Option<(usize, usize)> {
     let index = (own_handle(mem, image)? & HANDLE_INDEX) as usize;
     if index == HANDLE_INDEX as usize {
         return None;
@@ -101,7 +151,10 @@ fn component(mem: &dyn Memory, image: usize, which: usize, min: usize) -> Option
     if !(min..=0x4_0000).contains(&size) {
         return None;
     }
-    pool.checked_add(usize::from(slot).checked_mul(size)?)
+    Some((
+        pool.checked_add(usize::from(slot).checked_mul(size)?)?,
+        size,
+    ))
 }
 
 /// How long the flag must stay set to count as a death: while the title
@@ -352,7 +405,56 @@ mod tests {
         assert_eq!(k(0x44_013c), Killer::Unknown);
         assert_eq!(k(0x46_0123), Killer::Unknown);
         assert_eq!(k(0), Killer::Unknown);
+        // Nothing hurt it (SetEntityHealth(0)): no handle.
+        assert_eq!(k(0x1_ffff), Killer::Unknown);
         assert_eq!(killer(None, own, &players, &cars), Killer::Unknown);
+    }
+
+    /// [`world`] with component 26 too, of `size` bytes: what last hurt the
+    /// character and the cause, as the game test saw them.
+    fn hurt(source: u32, cause: u32, size: usize) -> Fake {
+        const POOL26: usize = 0x3_3000_0000;
+        let mut m = world(1);
+        m.put(
+            MAP + (INDEX * STRIDE + COMP_SOURCE) * 2,
+            &SLOT.to_le_bytes(),
+        );
+        m.put(POOLS + COMP_SOURCE * 16, &(POOL26 as u64).to_le_bytes());
+        m.put(POOLS + COMP_SOURCE * 16 + 8, &(size as u64).to_le_bytes());
+        let comp = POOL26 + usize::from(SLOT) * size;
+        m.put(comp, &vec![0; size]);
+        m.put(comp + 0x440, &0x20u32.to_le_bytes());
+        m.put(comp + SOURCE_HANDLE, &source.to_le_bytes());
+        if CAUSE + 4 <= size {
+            m.put(comp + CAUSE, &cause.to_le_bytes());
+        }
+        m
+    }
+
+    #[test]
+    fn reads_the_source_the_cause_and_the_words_around() {
+        // A lethal fall: its own handle, weapon_fall's spec hash.
+        let m = hurt(0x46_0001, 0x4c9e_f866, 0x600);
+        assert_eq!(damage_source(&m, IMAGE), Some(0x46_0001));
+        assert_eq!(cause(&m, IMAGE), Some(0x4c9e_f866));
+        assert_eq!(
+            damage_dump(&m, IMAGE).as_deref(),
+            Some("440=00000020 470=00460001 4e8=4c9ef866")
+        );
+        // SetEntityHealth(0): nothing hurt it, no cause.
+        let m = hurt(0x1_ffff, 0, 0x600);
+        assert_eq!(cause(&m, IMAGE), None);
+        assert_eq!(
+            damage_dump(&m, IMAGE).as_deref(),
+            Some("440=00000020 470=0001ffff")
+        );
+        // A component too small to hold the cause; the dump stops at its end.
+        let m = hurt(0x46_0001, 0x4c9e_f866, 0x480);
+        assert_eq!(cause(&m, IMAGE), None);
+        assert_eq!(
+            damage_dump(&m, IMAGE).as_deref(),
+            Some("440=00000020 470=00460001")
+        );
     }
 
     #[test]
