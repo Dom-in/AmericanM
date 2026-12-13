@@ -350,6 +350,11 @@ pub fn drive(
     }
 }
 
+/// A place and rotation.
+pub type Pose = ([f32; 3], Rows);
+/// A velocity (m/s) and spin (rad/s) given to a car.
+pub type Given = ([f32; 3], [f32; 3]);
+
 /// What a remote car did over a few seconds, for the log: how often it was
 /// put in place and why, and how fast the game moved and turned it against
 /// what it was given.
@@ -362,13 +367,16 @@ pub struct Window {
     pub turned: u32,
     /// The largest gap a snap closed.
     pub worst: f32,
+    /// Frames the full body was asked for.
+    pub woke: u32,
     moved: f32,
     spun: f32,
     time: f32,
     sent_speed: f32,
     sent_turn: f32,
-    /// Where it was left last frame (after any snap).
-    last: Option<([f32; 3], Rows)>,
+    /// Where it was left last frame, and what it was given then (none just
+    /// after a snap).
+    last: Option<(Pose, Given)>,
 }
 
 impl Window {
@@ -396,17 +404,19 @@ impl Window {
         if snap.is_some() {
             self.worst = self.worst.max(gap);
         }
-        if let Some((p, r)) = self.last
+        // The motion since the last frame came from what was given then.
+        if let Some(((p, r), given)) = self.last
             && dt > 0.0
             && dt < 1.0
         {
             self.moved += (here.0[0] - p[0]).hypot(here.0[1] - p[1]);
             self.spun += rotvec(&r, &here.1)[2];
             self.time += dt;
-            self.sent_speed += sent.0[0].hypot(sent.0[1]) * dt;
-            self.sent_turn += sent.1[2] * dt;
+            self.sent_speed += given.0[0].hypot(given.0[1]) * dt;
+            self.sent_turn += given.1[2] * dt;
         }
-        self.last = Some(after);
+        // The game may apply a snap late, so the frame after one is left out.
+        self.last = snap.is_none().then_some((after, sent));
     }
 
     /// The flat speed (m/s) and turn (rad/s, counter-clockwise) the game
@@ -766,32 +776,38 @@ mod tests {
             false,
             sent,
         );
+        // The game applied the snap late: still where it was. The frame
+        // after a snap is left out either way.
         w.frame(
-            ([0.0, 10.4, 0.0], r1),
-            ([0.0, 10.4, 0.0], r1),
+            ([0.0, 0.4, 0.0], r1),
+            ([0.0, 0.4, 0.0], r1),
             0.1,
-            0.0,
+            10.0,
             None,
             true,
             sent,
         );
         assert_eq!((w.frames, w.fed, w.far, w.turned), (4, 3, 1, 0));
         assert_eq!(w.worst, 10.0);
-        assert!((w.rates().unwrap().0[0] - 0.4 / 0.3).abs() < 1e-3);
+        // 0.4 m in the two measured frames (0.2 s).
+        assert!((w.rates().unwrap().0[0] - 2.0).abs() < 1e-3);
         w.reset();
         assert_eq!((w.frames, w.far), (0, 0));
         assert!(w.rates().is_none());
-        // The place it was left is kept across windows.
+        // The place it was left, and what it was given, are kept across
+        // windows; the motion is set against what was given before it.
+        let faster = ([0.0, 20.0, 0.0], [0.0; 3]);
         w.frame(
-            ([0.0, 11.2, 0.0], r1),
-            ([0.0, 11.2, 0.0], r1),
+            ([0.0, 1.2, 0.0], r1),
+            ([0.0, 1.2, 0.0], r1),
             0.1,
             0.0,
             None,
             true,
-            sent,
+            faster,
         );
-        assert!((w.rates().unwrap().0[0] - 8.0).abs() < 1e-3);
+        let ([speed, _], [given, _]) = w.rates().unwrap();
+        assert!((speed - 8.0).abs() < 1e-3 && (given - 8.0).abs() < 1e-3);
     }
 
     #[test]

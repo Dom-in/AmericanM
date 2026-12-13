@@ -547,6 +547,7 @@ pub unsafe fn follow(
         here: (here.pos, here.rows),
         after: (here.pos, here.rows),
         sent: ([0.0; 3], [0.0; 3]),
+        woke: false,
     };
     let asleep = car::physics(&am_memscan::SelfProcess, veh) == Some(car::Physics::Asleep);
     if asleep && car::resting(gap, vel, &here.rows, rows) {
@@ -561,6 +562,18 @@ pub unsafe fn follow(
             set_rows(veh, rows);
             teleport(veh, want);
             step.after = (want, *rows);
+        }
+        // The velocity wake below makes the instance active but gives it no
+        // full body (instance +0x28): run 8 showed such a car keeping only
+        // about 40% of its velocity, as a bare box sliding on the ground.
+        // The title's own wake gives it the body; asked again while it has
+        // none, at most every WAKE_TIME (it may take a few frames).
+        if car::body(&am_memscan::SelfProcess, veh).is_none()
+            && wakes.at.is_none_or(|t| t.elapsed() >= WAKE_TIME)
+        {
+            wakes.at = Some(std::time::Instant::now());
+            wake(veh);
+            step.woke = true;
         }
         step.feed = feed(veh, handle, d.vel, d.spin);
         if step.feed == Feed::Fed {
@@ -594,6 +607,39 @@ fn now_line(d: &Step, want: [f32; 3]) -> String {
     )
 }
 
+/// Every vehicle in the pool within 30 m of `at` but `except`: record,
+/// model, where and its physics, to tell which car is which on screen.
+fn nearby(image: usize, at: [f32; 3], except: usize) -> String {
+    let mem = &am_memscan::SelfProcess;
+    let near: Vec<String> = live(image)
+        .into_iter()
+        .filter(|(v, _)| *v != except)
+        .filter_map(|(v, _)| {
+            let c = car::read(mem, v)?;
+            (car::dist(c.pos, at) < 30.0).then(|| {
+                format!(
+                    "{v:#x} model {:08x} at [{:.1}, {:.1}, {:.1}] {:?}{}",
+                    c.model,
+                    c.pos[0],
+                    c.pos[1],
+                    c.pos[2],
+                    car::physics(mem, v),
+                    if car::body(mem, v).is_some() {
+                        " full body"
+                    } else {
+                        ""
+                    }
+                )
+            })
+        })
+        .collect();
+    if near.is_empty() {
+        "none".into()
+    } else {
+        near.join("; ")
+    }
+}
+
 /// A shown car's last few seconds, for its status line.
 fn window_line(w: &car::Window) -> String {
     let rates = match w.rates() {
@@ -603,8 +649,8 @@ fn window_line(w: &car::Window) -> String {
         None => "no motion measured".into(),
     };
     format!(
-        "{} frames: velocity taken {}, put in place {} far + {} turned (largest gap {:.1} m), {rates}",
-        w.frames, w.fed, w.far, w.turned, w.worst
+        "{} frames: velocity taken {}, full body asked {}, put in place {} far + {} turned (largest gap {:.1} m), {rates} (frames after a snap left out)",
+        w.frames, w.fed, w.woke, w.far, w.turned, w.worst
     )
 }
 
@@ -620,6 +666,8 @@ pub struct Step {
     pub after: ([f32; 3], car::Rows),
     /// The velocity and spin given.
     pub sent: ([f32; 3], [f32; 3]),
+    /// Whether the title was asked for its full body.
+    pub woke: bool,
 }
 
 /// [`follow`] for a car the game will not give a velocity: placed and
@@ -1043,13 +1091,16 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                         matches!(d.feed, Feed::Fed | Feed::Rest),
                         d.sent,
                     );
+                    s.window.woke += u32::from(d.woke);
                 }
                 let wheels = car::steer(vel, &rows, turn)
                     // SAFETY: as above.
                     .map(|a| (a, unsafe { set_steer(s.handle, a) }));
                 if status {
                     note(format!(
-                        "car {id}: {}; {}; physics {:?}, full body {}; turning {:.2} rad/s by its states; wheels {}",
+                        "car {id} (record {:#x}, handle {:#x}): {}; {}; physics {:?}, full body {}; turning {:.2} rad/s by its states; wheels {}; other cars within 30 m: {}",
+                        s.record,
+                        s.handle,
                         match &done {
                             Some(d) => now_line(d, want),
                             None => "not read".into(),
@@ -1066,7 +1117,8 @@ pub fn tick(image: usize, settled: bool, teleport: &dyn Fn(usize, [f32; 3])) {
                             Some((a, true)) => format!("at {a:+.2} rad"),
                             Some((a, false)) => format!("would be {a:+.2} rad (not written)"),
                             None => "left".into(),
-                        }
+                        },
+                        nearby(image, want, s.record),
                     ));
                     s.window.reset();
                 }
