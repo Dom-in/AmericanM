@@ -211,47 +211,62 @@ pub fn set_label(place: usize, label: &str) {
 /// game's plain container with two of its subclasses (0x178 and 0x180
 /// bytes; their constructors call the plain container's, which clears the
 /// children at +0x168). Seen under a pause menu entry on build b99f876b.
+/// The walk enters these only, and calls nothing of the game's: other
+/// objects are only noted (a child of an unknown class crashed the game
+/// when asked for its type).
 const CONTAINERS: [usize; 5] = [PANEL_VT.0, ROW_VT.0, 0x61a_2120, 0x61a_0f90, 0x61a_7660];
-/// Classes known to hold none: the icons and the image under them.
-const LEAVES: [usize; 3] = [ICON_VT.0, 0x61a_2c90, TEXT_VT];
-/// The game's "this object as a container, or null" (it asks the object's
-/// own type check): for the classes not known above. Its first bytes,
-/// checked before it is used.
-const AS_CONTAINER: usize = 0x0232_8ed0;
-const AS_CONTAINER_BYTES: [u8; 11] = [
-    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x28,
-];
-/// [`AS_CONTAINER`] was found as expected.
-static AS_CONTAINER_OK: AtomicBool = AtomicBool::new(false);
+/// How far past the image base its code and data go (generously): a
+/// "child" there is no heap object.
+const IMAGE_SPAN: usize = 0x1000_0000;
+/// The smallest of the objects the walk reads: the containers are 0x178
+/// bytes or more, the text 0x260.
+const OBJECT_MIN: usize = 0x178;
 
-/// Whether the object `p` (its vtable `vt`, an rva) holds children.
-///
-/// # Safety
-/// `p` is a live object of the game's UI, on its UI thread.
-unsafe fn is_container(image: usize, p: usize, vt: usize) -> bool {
-    if CONTAINERS.contains(&vt) {
-        return true;
+/// Whether `len` bytes at `p` are committed, readable memory.
+fn readable(p: usize, len: usize) -> bool {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let mut at = p;
+    while at < p + len {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query; `mbi` is ours.
+        let n = unsafe {
+            VirtualQuery(
+                Some(at as *const _),
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if n == 0
+            || mbi.State != MEM_COMMIT
+            || mbi.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0) != 0
+            || mbi.Protect.0 == 0
+        {
+            return false;
+        }
+        at = mbi.BaseAddress as usize + mbi.RegionSize;
     }
-    if LEAVES.contains(&vt) || !AS_CONTAINER_OK.load(Ordering::Relaxed) {
-        return false;
-    }
-    // SAFETY: the game's own check, on its UI thread, for its object.
-    unsafe {
-        let f: extern "win64" fn(usize) -> usize = std::mem::transmute(image + AS_CONTAINER);
-        f(p) == p
-    }
+    true
+}
+
+/// A child pointer worth reading: a heap address outside the image, its
+/// object readable.
+fn child_ok(image: usize, c: usize) -> bool {
+    heap(c) && !(image..image + IMAGE_SPAN).contains(&c) && readable(c, OBJECT_MIN)
 }
 
 /// The first text object under `panel` (depth first, in the children's
-/// order): the object and what was walked (vtable rvas), for the log when
-/// there is none. `container(p, vt)` says whether `p` holds children.
+/// order): the object and what was walked (vtable rvas; 0 for a vtable
+/// outside the image), for the log when there is none. Only
+/// [`CONTAINERS`] are entered; at most 8 deep and 96 objects.
 ///
 /// # Safety
 /// `panel` is a live panel the game is calling, on its UI thread.
 unsafe fn text_under(
     image: usize,
     panel: usize,
-    container: impl Fn(usize, usize) -> bool,
+    readable: impl Fn(usize) -> bool,
 ) -> (Option<usize>, Vec<usize>) {
     let mut seen = Vec::new();
     let mut todo = vec![(panel, 0)];
@@ -259,35 +274,46 @@ unsafe fn text_under(
         if seen.len() >= 96 {
             break;
         }
-        // SAFETY: `p` is the panel or a child the game lists; checked to be
-        // a heap address.
+        // SAFETY: the panel, or a child checked by `readable`.
         let vt = unsafe { (p as *const usize).read() }.wrapping_sub(image);
-        seen.push(vt);
-        if vt == TEXT_VT {
-            return (Some(p), seen);
-        }
-        if depth >= 8 || !container(p, vt) {
+        if vt >= IMAGE_SPAN {
+            seen.push(0);
             continue;
         }
-        // SAFETY: a container: it holds its children here.
+        seen.push(vt);
+        if vt == TEXT_VT {
+            if readable(p) {
+                return (Some(p), seen);
+            }
+            continue;
+        }
+        if depth >= 8 || !CONTAINERS.contains(&vt) {
+            continue;
+        }
+        // SAFETY: a container of a known class: it holds its children here.
         let (n, kids) = unsafe {
             (
                 ((p + CHILD_COUNT) as *const u32).read().min(32) as usize,
                 ((p + CHILDREN) as *const usize).read(),
             )
         };
-        if !heap(kids) {
+        if n == 0 || !heap(kids) || !readable_array(kids, n) {
             continue;
         }
         for i in (0..n).rev() {
-            // SAFETY: the array holds `n` pointers.
+            // SAFETY: the array holds `n` pointers, checked readable.
             let c = unsafe { ((kids + i * 8) as *const usize).read() };
-            if heap(c) {
+            if readable(c) {
                 todo.push((c, depth + 1));
             }
         }
     }
     (None, seen)
+}
+
+/// Whether an array of `n` pointers at `p` can be read.
+fn readable_array(p: usize, n: usize) -> bool {
+    readable(p, n * 8)
 }
 
 /// The game's heap: `alloc(size, align)` and `free(p)` (what its objects
@@ -355,10 +381,9 @@ fn relabel(place: usize, panel: usize) {
     else {
         return;
     };
-    // SAFETY: a child the game lists, on its UI thread.
-    let container = |p, vt| unsafe { is_container(image, p, vt) };
-    // SAFETY: on the UI thread, inside the game's call on the panel.
-    let (text, walked) = unsafe { text_under(image, panel, container) };
+    // SAFETY: on the UI thread, inside the game's call on the panel; every
+    // child checked before it is read.
+    let (text, walked) = unsafe { text_under(image, panel, |c| child_ok(image, c)) };
     let Some(text) = text else {
         if TRIES[place].load(Ordering::Relaxed) >= TEXT_TRIES {
             note_once(
@@ -686,9 +711,6 @@ pub fn install_entries(image: usize) -> Result<(), String> {
     if !trimmed() {
         return Err("the pause menu is the game's".into());
     }
-    // SAFETY: this build's code, read only.
-    let found = unsafe { std::slice::from_raw_parts((image + AS_CONTAINER) as *const u8, 11) };
-    AS_CONTAINER_OK.store(found == AS_CONTAINER_BYTES, Ordering::Relaxed);
     // SAFETY: this build's code, checked before it is changed; called
     // while the title is mapped, before any menu is up.
     unsafe { hook_dispatch(image) }
@@ -881,7 +903,7 @@ mod tests {
         let _b = link(&mut row, &[&icon, &inner]);
         let _c = link(&mut outer, &[&row]);
         let _d = link(&mut panel, &[&outer]);
-        let known = |_: usize, vt: usize| CONTAINERS.contains(&vt);
+        let known = heap;
         // SAFETY: our own objects, laid out as the game's.
         let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize, known) };
         assert_eq!(found, Some(text.as_ptr() as usize));
@@ -891,12 +913,22 @@ mod tests {
                 PANEL_VT.0, 0x61a_0f90, ROW_VT.0, ICON_VT.0, 0x61a_7660, 0x61a_2c90, TEXT_VT
             ]
         );
-        // With the inner container not known as one: no text, and what was
-        // walked.
-        let rows_only = |_: usize, vt: usize| vt != 0x61a_7660 && CONTAINERS.contains(&vt);
+        // The inner container of a class not known: not entered, so no
+        // text; and a child pointer that fails the check is left out.
+        inner[0] = (image + 0x61a_9990) as u64;
+        let rows_only = heap;
         // SAFETY: as above.
         let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize, rows_only) };
         assert_eq!((found, walked.len()), (None, 5));
+        let no_row = |c: usize| c != row.as_ptr() as usize;
+        // SAFETY: as above.
+        let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize, no_row) };
+        assert_eq!((found, walked), (None, vec![PANEL_VT.0, 0x61a_0f90]));
+        // A vtable outside the image: noted as 0, not entered.
+        panel[0] = 5;
+        // SAFETY: as above.
+        let (found, walked) = unsafe { text_under(image, panel.as_ptr() as usize, heap) };
+        assert_eq!((found, walked), (None, vec![0]));
     }
 
     #[test]
